@@ -7,13 +7,15 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::accounts::{AccountError, Database, NowRow};
+use crate::accounts::{AccountError, Accounts, Database, MatchRow, NowRow};
+use crate::replay;
 use crate::server::Config;
 use crate::stats::ModeCounts;
 
@@ -162,6 +164,90 @@ struct DayView {
 struct StatisticsView {
     now: Option<NowView>,
     days: Vec<DayView>,
+}
+
+#[derive(Serialize)]
+struct MatchPlayerView {
+    pid: u32,
+    name: String,
+    car: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MatchView {
+    id: i64,
+    lobby: u32,
+    host: String,
+    mode: Option<i16>,
+    visibility: Option<i16>,
+    track: Option<i16>,
+    #[serde(rename = "startedAt")]
+    started_at: String,
+    #[serde(rename = "hasReplay")]
+    has_replay: bool,
+    players: Vec<MatchPlayerView>,
+}
+
+fn match_view(row: MatchRow) -> MatchView {
+    MatchView {
+        id: row.id,
+        lobby: row.lobby,
+        host: row.host,
+        mode: row.mode,
+        visibility: row.visibility,
+        track: row.track,
+        started_at: row.started_at,
+        has_replay: row.has_replay,
+        players: row
+            .players
+            .into_iter()
+            .map(|player| MatchPlayerView {
+                pid: player.pid,
+                name: player.name,
+                car: player.car,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+struct ReplayFrameView {
+    t: u32,
+    sender: u32,
+    car: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    steering: u8,
+    place: u8,
+    /// The tile variant; the same `place` can occur more than once per lap.
+    extra: u8,
+}
+
+#[derive(Serialize)]
+struct ReplayEventView {
+    t: u32,
+    kind: &'static str,
+    car: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct ReplayCarView {
+    number: u8,
+    object: u32,
+    sender: u32,
+}
+
+#[derive(Serialize)]
+struct ReplayView {
+    id: i64,
+    cell: f32,
+    players: Vec<MatchPlayerView>,
+    frames: Vec<ReplayFrameView>,
+    events: Vec<ReplayEventView>,
+    cars: Vec<ReplayCarView>,
 }
 
 fn json<T: Serialize>(status: u16, value: &T) -> (u16, String) {
@@ -345,6 +431,131 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                     json(200, &serde_json::json!({ "ok": true }))
                 }
                 Err(error) => account_error(error),
+            }
+        }
+        ("GET", ["api", "v1", "matches"]) => {
+            let limit = request
+                .query
+                .split('&')
+                .find_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    (key == "limit")
+                        .then(|| value.parse::<i64>().ok())
+                        .flatten()
+                })
+                .unwrap_or(20)
+                .clamp(1, 100);
+            match state.database.matches(limit) {
+                Ok(matches) => json(
+                    200,
+                    &serde_json::json!({
+                        "matches": matches.into_iter().map(match_view).collect::<Vec<_>>()
+                    }),
+                ),
+                Err(message) => account_error(AccountError::Database(message)),
+            }
+        }
+        ("GET", ["api", "v1", "matches", id, "replay"]) => {
+            let Ok(id) = id.parse::<i64>() else {
+                return error(400, "invalid", "invalid match ID");
+            };
+            let row = match state.database.match_replay(id) {
+                Ok(row) => row,
+                Err(message) => return account_error(AccountError::Database(message)),
+            };
+            let Some(row) = row else {
+                return error(404, "not_found", "No replay for that match.");
+            };
+            let Some(directory) = std::env::var("SPLITSECPC_REPLAY_DIR")
+                .ok()
+                .filter(|directory| !directory.is_empty())
+            else {
+                return error(404, "not_found", "No replay is stored.");
+            };
+            if row.file.contains(['/', '\\']) || row.file.contains("..") {
+                return error(500, "unavailable", "The replay file name is invalid.");
+            }
+            let cell = request
+                .query
+                .split('&')
+                .find_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    (key == "cell").then(|| value.parse::<f32>().ok()).flatten()
+                })
+                .unwrap_or(replay::DEFAULT_CELL)
+                .clamp(0.0, 100_000.0);
+            let path = Path::new(&directory).join(&row.file);
+            match replay::read_with_cell(&path, cell) {
+                Ok(replay) => json(
+                    200,
+                    &ReplayView {
+                        id,
+                        cell,
+                        players: row
+                            .players
+                            .into_iter()
+                            .map(|player| MatchPlayerView {
+                                pid: player.pid,
+                                name: player.name,
+                                car: player.car,
+                            })
+                            .collect(),
+                        frames: replay
+                            .frames
+                            .into_iter()
+                            .map(|frame| ReplayFrameView {
+                                t: frame.time_ms,
+                                sender: frame.sender,
+                                car: frame.object,
+                                x: frame.position[0],
+                                y: frame.position[1],
+                                z: frame.position[2],
+                                steering: frame.steering,
+                                place: frame.place,
+                                extra: frame.extra,
+                            })
+                            .collect(),
+                        events: replay
+                            .events
+                            .into_iter()
+                            .map(|event| {
+                                let (kind, car, by) = match event.event {
+                                    crate::raceprotocol::RaceEvent::PowerPlay { car } => {
+                                        ("powerplay", car, None)
+                                    }
+                                    crate::raceprotocol::RaceEvent::Wreck { car } => {
+                                        ("wreck", car, None)
+                                    }
+                                    crate::raceprotocol::RaceEvent::Reset { car } => {
+                                        ("reset", car, None)
+                                    }
+                                    crate::raceprotocol::RaceEvent::Takedown { by, car } => {
+                                        ("takedown", car, Some(by))
+                                    }
+                                };
+                                ReplayEventView {
+                                    t: event.time_ms,
+                                    kind,
+                                    car,
+                                    by,
+                                }
+                            })
+                            .collect(),
+                        cars: replay
+                            .cars
+                            .into_iter()
+                            .map(|car| ReplayCarView {
+                                number: car.number,
+                                object: car.object,
+                                sender: car.sender,
+                            })
+                            .collect(),
+                    },
+                ),
+                Err(cause) => {
+                    log_warn!("API: reading the replay for match {id} failed: {cause}");
+                    error(500, "unavailable", "The replay could not be read.")
+                }
             }
         }
         ("GET", ["api", "v1", "statistics"]) => match state.database.statistics() {

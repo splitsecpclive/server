@@ -53,6 +53,36 @@ pub struct NowRow {
     pub modes: [ModeCounts; 3],
 }
 
+/// A player in a stored match, as the public history shows them.
+#[derive(Debug, Clone)]
+pub struct MatchPlayerRow {
+    pub pid: u32,
+    pub name: String,
+    pub car: Option<String>,
+}
+
+/// One started match, for the public history page.
+#[derive(Debug, Clone)]
+pub struct MatchRow {
+    pub id: i64,
+    pub lobby: u32,
+    pub host: String,
+    pub mode: Option<i16>,
+    pub visibility: Option<i16>,
+    pub track: Option<i16>,
+    /// ISO 8601 in UTC, as PostgreSQL formats it.
+    pub started_at: String,
+    pub players: Vec<MatchPlayerRow>,
+    /// Whether a private replay file was stored.
+    pub has_replay: bool,
+}
+
+/// A match's private replay file and the players it belongs to.
+pub struct ReplayRow {
+    pub file: String,
+    pub players: Vec<MatchPlayerRow>,
+}
+
 const NOW_QUERY: &str = "SELECT players, lobbies, lobby_players,
         race_public, race_private,
         elimination_public, elimination_private,
@@ -134,6 +164,55 @@ pub trait Accounts: Send + Sync {
 
     fn set_block(&self, _pid: u32, _other: u32, _blocked: bool) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Stores a match that just started, and returns its ID. The mode and
+    /// visibility are from the lobby; the track and cars arrive later.
+    fn match_started(
+        &self,
+        _lobby: u32,
+        _host: u32,
+        _mode: Option<u8>,
+        _visibility: Option<u8>,
+        _participants: &[u32],
+    ) -> Result<i64, String> {
+        Ok(0)
+    }
+
+    /// The track and mode the tunnel saw, once the host sends them.
+    fn match_track(&self, _id: i64, _mode: u8, _track: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A player's car, once the tunnel sees their player-data message.
+    fn match_car(&self, _id: i64, _pid: u32, _car: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Marks the match as over and records the private replay file.
+    fn match_ended(&self, _id: i64, _replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Drops a match row that never carried a race, so opening a lobby does not
+    /// leave an empty entry in the history.
+    fn match_discarded(&self, _id: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Recent matches, newest first.
+    fn matches(&self, _limit: i64) -> Result<Vec<MatchRow>, String> {
+        Ok(Vec::new())
+    }
+
+    /// A player who joined the lobby after the launch.
+    fn match_player(&self, _id: i64, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A match's private replay file and its players, if it has one.
+    fn match_replay(&self, _id: i64) -> Result<Option<ReplayRow>, String> {
+        Ok(None)
     }
 }
 
@@ -656,6 +735,185 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
+    fn match_started(
+        &self,
+        lobby: u32,
+        host: u32,
+        mode: Option<u8>,
+        visibility: Option<u8>,
+        participants: &[u32],
+    ) -> Result<i64, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let error = |e: postgres::Error| e.to_string();
+        let lobby = i32::try_from(lobby).map_err(|e| e.to_string())?;
+        let host = i32::try_from(host).map_err(|e| e.to_string())?;
+        let mode = mode.map(i16::from);
+        let visibility = visibility.map(i16::from);
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let mut transaction = client.transaction().map_err(error)?;
+        let id: i64 = transaction
+            .query_one(
+                "INSERT INTO matches (lobby_id, host_pid, mode, visibility)
+                 VALUES ($1, $2, $3, $4) RETURNING id",
+                &[&lobby, &host, &mode, &visibility],
+            )
+            .map_err(error)?
+            .get(0);
+        for pid in participants {
+            let pid = i32::try_from(*pid).map_err(|e| e.to_string())?;
+            transaction
+                .execute(
+                    "INSERT INTO match_players (match_id, pid) VALUES ($1, $2)
+                     ON CONFLICT DO NOTHING",
+                    &[&id, &pid],
+                )
+                .map_err(error)?;
+        }
+        transaction.commit().map_err(error)?;
+        Ok(id)
+    }
+
+    fn match_track(&self, id: i64, mode: u8, track: u8) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "UPDATE matches SET mode = $2, track = $3 WHERE id = $1",
+                &[&id, &i16::from(mode), &i16::from(track)],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn match_car(&self, id: i64, pid: u32, car: &str) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "UPDATE match_players SET car = $3 WHERE match_id = $1 AND pid = $2",
+                &[&id, &pid, &car],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn match_ended(&self, id: i64, replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        match replay {
+            Some((file, bytes, hash)) => client.execute(
+                "UPDATE matches
+                 SET ended_at = now(), replay_file = $2, replay_bytes = $3, replay_sha256 = $4
+                 WHERE id = $1",
+                &[&id, &file, &bytes, &&hash[..]],
+            ),
+            None => client.execute("UPDATE matches SET ended_at = now() WHERE id = $1", &[&id]),
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    fn match_discarded(&self, id: i64) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute("DELETE FROM matches WHERE id = $1", &[&id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn matches(&self, limit: i64) -> Result<Vec<MatchRow>, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let rows = client
+            .query(
+                "SELECT m.id, m.lobby_id, COALESCE(host.username, m.host_pid::text),
+                        m.mode, m.visibility, m.track,
+                        to_char(m.started_at AT TIME ZONE 'UTC',
+                                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                        p.pid, COALESCE(a.username, p.pid::text), p.car,
+                        m.replay_file IS NOT NULL
+                 FROM (SELECT * FROM matches ORDER BY started_at DESC, id DESC LIMIT $1) m
+                 JOIN match_players p ON p.match_id = m.id
+                 LEFT JOIN accounts host ON host.pid = m.host_pid
+                 LEFT JOIN accounts a ON a.pid = p.pid
+                 ORDER BY m.started_at DESC, m.id DESC, p.pid",
+                &[&limit],
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out: Vec<MatchRow> = Vec::new();
+        for row in rows {
+            let id: i64 = row.get(0);
+            if out.last().map(|match_row| match_row.id) != Some(id) {
+                out.push(MatchRow {
+                    id,
+                    lobby: row.get::<_, i32>(1).unsigned_abs(),
+                    host: row.get(2),
+                    mode: row.get(3),
+                    visibility: row.get(4),
+                    track: row.get(5),
+                    started_at: row.get(6),
+                    players: Vec::new(),
+                    has_replay: row.get(10),
+                });
+            }
+            out.last_mut()
+                .expect("just pushed")
+                .players
+                .push(MatchPlayerRow {
+                    pid: row.get::<_, i32>(7).unsigned_abs(),
+                    name: row.get(8),
+                    car: row.get(9),
+                });
+        }
+        Ok(out)
+    }
+
+    fn match_player(&self, id: i64, pid: u32) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "INSERT INTO match_players (match_id, pid) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
+                &[&id, &pid],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn match_replay(&self, id: i64) -> Result<Option<ReplayRow>, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let rows = client
+            .query(
+                "SELECT m.replay_file, p.pid, COALESCE(a.username, p.pid::text), p.car
+                 FROM matches m
+                 JOIN match_players p ON p.match_id = m.id
+                 LEFT JOIN accounts a ON a.pid = p.pid
+                 WHERE m.id = $1 AND m.replay_file IS NOT NULL
+                 ORDER BY p.pid",
+                &[&id],
+            )
+            .map_err(|e| e.to_string())?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(ReplayRow {
+            file: first.get(0),
+            players: rows
+                .iter()
+                .map(|row| MatchPlayerRow {
+                    pid: row.get::<_, i32>(1).unsigned_abs(),
+                    name: row.get(2),
+                    car: row.get(3),
+                })
+                .collect(),
+        }))
+    }
+
     fn create(&self, name: &str, hash: [u8; 16]) -> Result<bool, String> {
         let _timer = Timer::start("splitsecpc_database_query_seconds", "");
         let error = |e: postgres::Error| e.to_string();
@@ -793,6 +1051,37 @@ mod tests {
         assert_eq!(stored.iter().filter(|&&b| b == pair).count(), 1);
         database.set_block(pair.0, pair.1, false).unwrap();
         assert!(!database.blocks().unwrap().contains(&pair));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_started_match_is_stored_with_its_cars_and_track() {
+        let database = Database::connect(&test_database()).unwrap();
+        let (lobby, host, guest) = (9_000_000, 2_000_000_003, 2_000_000_004);
+        let id = database
+            .match_started(lobby, host, Some(0), Some(2), &[host, guest])
+            .unwrap();
+        database.match_track(id, 3, 4).unwrap();
+        database.match_car(id, host, "Musclecar_01").unwrap();
+        database
+            .match_ended(id, Some(("match-test.race", 123, [7; 32])))
+            .unwrap();
+        let found = database.matches(100).unwrap();
+        let row = found.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.mode, Some(3));
+        assert_eq!(row.track, Some(4));
+        assert_eq!(row.visibility, Some(2));
+        assert_eq!(row.players.len(), 2);
+        assert!(row
+            .players
+            .iter()
+            .any(|player| player.pid == host && player.car.as_deref() == Some("Musclecar_01")));
+        database
+            .client
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM matches WHERE id = $1", &[&id])
+            .unwrap();
     }
 
     #[test]

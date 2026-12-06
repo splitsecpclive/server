@@ -1407,6 +1407,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         log_info!("Metrics on http://{address}/metrics");
     }
     let mut matchmaking = Matchmaking::default();
+    matchmaking.accounts = Some(Arc::clone(&accounts) as Arc<dyn Accounts>);
     if let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") {
         let ip = ip.parse().map_err(|_| {
             io::Error::new(
@@ -1415,7 +1416,9 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             )
         })?;
         log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
-        matchmaking.race_tunnel = Some(RaceTunnel::new(ip, RACE_TUNNEL_PORT));
+        let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        matchmaking.race_tunnel = Some(tunnel);
     }
     matchmaking.blocks = accounts
         .blocks()
@@ -1509,6 +1512,16 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let authentication_server = Server::new(Service::Authentication, Arc::clone(&config));
     serve(authentication, authentication_server, &stop)?;
     let secure_server = handle.join().expect("secure server panicked")?;
+
+    if let Some(tunnel) = config
+        .matchmaking
+        .lock()
+        .expect("lobby lock")
+        .race_tunnel
+        .as_mut()
+    {
+        tunnel.finish_matches();
+    }
 
     let state = SavedState {
         ticket_key,

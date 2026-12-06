@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
+use crate::accounts::Accounts;
 use crate::metrics;
 use crate::racetunnel::RaceTunnel;
 use crate::rmc::{Reader, Writer};
@@ -195,6 +197,10 @@ pub struct Matchmaking {
     /// Players whose patched game uses a virtual address, and the IP address
     /// they signed in from.
     tunnelled: HashMap<u32, (VirtualAddress, IpAddr)>,
+    /// The accounts store, for recording the matches that are started.
+    pub accounts: Option<Arc<dyn Accounts>>,
+    /// Lobby ID to the match row its last launch created.
+    matches: HashMap<u32, i64>,
 }
 
 impl Matchmaking {
@@ -493,6 +499,18 @@ impl Matchmaking {
 
     /// Removes a gathering and tells those who had joined it.
     fn remove(&mut self, id: u32) {
+        if let Some(match_id) = self.matches.remove(&id) {
+            match &mut self.race_tunnel {
+                Some(tunnel) => tunnel.end_match(match_id),
+                None => {
+                    if let Some(accounts) = &self.accounts {
+                        if let Err(error) = accounts.match_ended(match_id, None) {
+                            log_warn!("Match history: ending match {match_id} failed: {error}");
+                        }
+                    }
+                }
+            }
+        }
         let Some(gathering) = self.gatherings.remove(&id) else {
             return;
         };
@@ -522,6 +540,7 @@ impl Matchmaking {
         if !self.same_pool(pid, owner) {
             return Err(ERROR_ACCESS_DENIED);
         }
+        let match_id = self.matches.get(&id).copied();
         let gathering = self.gatherings.get_mut(&id).ok_or(ERROR_INVALID_GID)?;
         if gathering.participants.contains(&pid) {
             return Ok(());
@@ -531,6 +550,16 @@ impl Matchmaking {
             return Err(ERROR_SESSION_FULL);
         }
         gathering.participants.push(pid);
+        if let Some(match_id) = match_id {
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.add_player(match_id, pid);
+            }
+            if let Some(accounts) = &self.accounts {
+                if let Err(error) = accounts.match_player(match_id, pid) {
+                    log_warn!("Match history: adding a late player failed: {error}");
+                }
+            }
+        }
         let owner = gathering.owner;
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
@@ -815,7 +844,54 @@ impl Matchmaking {
             // LaunchSession
             26 => {
                 let id = reader.u32()?;
-                boolean(self.gatherings.get(&id).is_some_and(|g| g.owner == pid))
+                let Some(gathering) = self
+                    .gatherings
+                    .get(&id)
+                    .filter(|gathering| gathering.owner == pid)
+                else {
+                    return Some(Ok(boolean(false)));
+                };
+                let lobby = gathering.id;
+                let host = gathering.host;
+                let mode = gathering.attribute(1).and_then(|mode| match mode {
+                    0 | 3 | 7 => Some(mode as u8),
+                    _ => None,
+                });
+                let visibility = gathering
+                    .attribute(0)
+                    .and_then(|visibility| match visibility {
+                        1 | 2 => Some(visibility as u8),
+                        _ => None,
+                    });
+                let players = gathering.participants.clone();
+                if let Some(previous) = self.matches.remove(&lobby) {
+                    if let Some(tunnel) = &mut self.race_tunnel {
+                        tunnel.end_match(previous);
+                    }
+                }
+                let mut match_id = None;
+                if let Some(accounts) = &self.accounts {
+                    match accounts.match_started(lobby, host, mode, visibility, &players) {
+                        Ok(id) => match_id = Some(id),
+                        Err(error) => log_error!("Match history: starting match failed: {error}"),
+                    }
+                }
+                if let Some(id) = match_id {
+                    self.matches.insert(lobby, id);
+                    if let Some(tunnel) = &mut self.race_tunnel {
+                        tunnel.start_match(
+                            id,
+                            &players,
+                            crate::racetunnel::MatchInfo {
+                                lobby,
+                                host,
+                                mode,
+                                visibility,
+                            },
+                        );
+                    }
+                }
+                boolean(true)
             }
             // SetState
             30 => {
@@ -857,6 +933,65 @@ mod tests {
                 .0,
             participants: players.to_vec(),
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingAccounts(std::sync::Mutex<Vec<String>>);
+
+    impl crate::accounts::Accounts for RecordingAccounts {
+        fn by_name(&self, _name: &str) -> Result<Option<crate::accounts::Account>, String> {
+            Ok(None)
+        }
+
+        fn by_pid(&self, _pid: u32) -> Result<Option<crate::accounts::Account>, String> {
+            Ok(None)
+        }
+
+        fn match_started(
+            &self,
+            lobby: u32,
+            host: u32,
+            mode: Option<u8>,
+            visibility: Option<u8>,
+            players: &[u32],
+        ) -> Result<i64, String> {
+            self.0.lock().unwrap().push(format!(
+                "start {lobby} {host} {mode:?} {visibility:?} {players:?}"
+            ));
+            Ok(7)
+        }
+
+        fn match_ended(
+            &self,
+            id: i64,
+            replay: Option<(&str, i64, [u8; 32])>,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!(
+                "end {id} {}",
+                replay.map(|r| r.0).unwrap_or("none")
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_launch_records_the_match_and_its_end() {
+        let mut lobby = Matchmaking::default();
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        let accounts = Arc::new(RecordingAccounts::default());
+        lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
+        let launch = Writer::default().u32(1).0;
+        assert_eq!(lobby.call(1000, 26, &launch), Some(Ok(vec![1])));
+        lobby.remove(1);
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            [
+                "start 1 1000 Some(0) Some(1) [1000, 1001]".to_string(),
+                "end 7 none".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -21,6 +21,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0003_stats_ignored",
         include_str!("../migrations/0003_stats_ignored.sql"),
     ),
+    (
+        "0004_matches",
+        include_str!("../migrations/0004_matches.sql"),
+    ),
 ];
 
 /// The lock both a deploy hook and a manual run take, so that two of them
@@ -145,5 +149,21 @@ mod tests {
         for table in ["stats_ignored_users", "stats_ignored_pids"] {
             assert!(sql.contains(&format!("CREATE TABLE {table}")), "{table}");
         }
+    }
+
+    #[test]
+    fn the_match_tables_are_created() {
+        let sql = MIGRATIONS[3].1;
+        for table in ["matches", "match_players"] {
+            assert!(sql.contains(&format!("CREATE TABLE {table}")), "{table}");
+        }
+        // The public side must never get an address from these. Ignore the
+        // comments, which say so in words.
+        let schema: String = sql
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect();
+        assert!(!schema.contains("address"));
+        assert!(!schema.contains("inet"));
     }
 }

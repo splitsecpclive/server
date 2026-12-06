@@ -43,6 +43,263 @@ pub struct Findings {
     pub events: Vec<Event>,
 }
 
+/// What a race datagram says about the match itself: the host's mode and track
+/// choice, and a player's car. Only the first of each is taken.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MatchInfo {
+    /// `(mode, track)`, from the host's nine-byte setup message.
+    pub setup: Option<(u8, u8)>,
+    /// The first `(Musclecar|Supercar|Truck|Unique)_...` string in a player
+    /// message.
+    pub car: Option<String>,
+}
+
+/// One car update, as the replay viewer needs it: which car, where it was and
+/// what it was doing. The velocity in the packet is not decoded yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarSample {
+    pub object: u32,
+    pub position: [f32; 3],
+    pub clock: u16,
+    pub steering: u8,
+    pub place: u8,
+    /// The last byte of the car state, still not understood; maybe the cell.
+    pub extra: u8,
+}
+
+/// Reads every car update out of one datagram. It never fails.
+pub fn car_samples(datagram: &[u8]) -> Vec<CarSample> {
+    let mut out = Vec::new();
+    let mut rest = datagram;
+    while let Some((packet, after)) = split_packet(rest) {
+        rest = after;
+        if let Some(payload) = packet {
+            bundle_cars(payload, &mut out);
+        }
+    }
+    out
+}
+
+fn bundle_cars(payload: &[u8], out: &mut Vec<CarSample>) {
+    let mut data = payload;
+    let Some(size) = number(&mut data) else {
+        return;
+    };
+    if size as usize + 5 != payload.len() || take(&mut data, 1) != Some(&[0x0f]) {
+        return;
+    }
+    loop {
+        let message = match number(&mut data) {
+            Some(0) | None => return,
+            Some(length) => match take(&mut data, length as usize) {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        // A 29-byte car update: type 0x02, object ID, 0x01, then the state.
+        if message.len() != 29 || message[0] != 0x02 || message[5] != 0x01 {
+            continue;
+        }
+        let object = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let position = [
+            half_to_f32(u16::from_le_bytes([message[6], message[7]])),
+            half_to_f32(u16::from_le_bytes([message[8], message[9]])),
+            half_to_f32(u16::from_le_bytes([message[10], message[11]])),
+        ];
+        out.push(CarSample {
+            object,
+            position,
+            clock: u16::from_le_bytes([message[24], message[25]]),
+            steering: message[26],
+            place: message[27],
+            extra: message[28],
+        });
+    }
+}
+
+/// A half-precision float from the car state, as a normal `f32`.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let fraction = u32::from(bits & 0x03ff);
+    match exponent {
+        0 if fraction == 0 => f32::from_bits(sign),
+        0 => {
+            // A subnormal: shift the fraction up and lower the exponent.
+            let mut fraction = fraction;
+            let mut exponent = -14;
+            while fraction & 0x400 == 0 {
+                fraction <<= 1;
+                exponent -= 1;
+            }
+            f32::from_bits(sign | (((exponent + 127) as u32) << 23) | ((fraction & 0x3ff) << 13))
+        }
+        31 => f32::from_bits(sign | 0x7f80_0000 | (fraction << 13)),
+        _ => f32::from_bits(sign | (((exponent - 15 + 127) as u32) << 23) | (fraction << 13)),
+    }
+}
+
+/// Reads the setup and car messages out of one datagram. It never fails: an
+/// unreadable datagram simply has nothing to report.
+pub fn match_info(datagram: &[u8]) -> MatchInfo {
+    let mut info = MatchInfo::default();
+    let mut rest = datagram;
+    while let Some((packet, after)) = split_packet(rest) {
+        rest = after;
+        if let Some(payload) = packet {
+            bundle_info(payload, &mut info);
+            if info.setup.is_some() && info.car.is_some() {
+                break;
+            }
+        }
+    }
+    info
+}
+
+fn bundle_info(payload: &[u8], info: &mut MatchInfo) {
+    let mut data = payload;
+    let Some(size) = number(&mut data) else {
+        return;
+    };
+    if size as usize + 5 != payload.len() || take(&mut data, 1) != Some(&[0x0f]) {
+        return;
+    }
+    loop {
+        let message = match number(&mut data) {
+            Some(0) | None => return,
+            Some(length) => match take(&mut data, length as usize) {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        message_info(message, info);
+    }
+}
+
+fn message_info(message: &[u8], info: &mut MatchInfo) {
+    // `02 05 00 00 06 01 20/21 <mode> <track>`.
+    if info.setup.is_none()
+        && message.len() == 9
+        && message.starts_with(&[0x02, 0x05, 0x00, 0x00, 0x06, 0x01])
+        && matches!(message[6], 0x20 | 0x21)
+    {
+        info.setup = Some((message[7], message[8]));
+    }
+    if info.car.is_none() {
+        info.car = car_name(message);
+    }
+}
+
+/// The first car model ID in a message, as a player-data message carries it.
+fn car_name(message: &[u8]) -> Option<String> {
+    const PREFIXES: [&[u8]; 4] = [b"Musclecar_", b"Supercar_", b"Truck_", b"Unique_"];
+    for prefix in PREFIXES {
+        let Some(at) = message
+            .windows(prefix.len())
+            .position(|window| window == prefix)
+        else {
+            continue;
+        };
+        let rest = &message[at..];
+        let end = rest
+            .iter()
+            .position(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+            .unwrap_or(rest.len())
+            .min(64);
+        if end > prefix.len() {
+            return Some(String::from_utf8_lossy(&rest[..end]).into_owned());
+        }
+    }
+    None
+}
+
+/// One event in a race, with the game's car numbers (0-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaceEvent {
+    PowerPlay { car: u8 },
+    Wreck { car: u8 },
+    Reset { car: u8 },
+    Takedown { by: u8, car: u8 },
+}
+
+/// Every event in one datagram, with a key for removing repeated copies.
+/// It never fails.
+pub fn race_events(datagram: &[u8]) -> Vec<(RaceEvent, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut rest = datagram;
+    while let Some((packet, after)) = split_packet(rest) {
+        rest = after;
+        if let Some(payload) = packet {
+            bundle_events(payload, &mut out);
+        }
+    }
+    out
+}
+
+fn bundle_events(payload: &[u8], out: &mut Vec<(RaceEvent, Vec<u8>)>) {
+    let mut data = payload;
+    let Some(size) = number(&mut data) else {
+        return;
+    };
+    if size as usize + 5 != payload.len() || take(&mut data, 1) != Some(&[0x0f]) {
+        return;
+    }
+    loop {
+        let message = match number(&mut data) {
+            Some(0) | None => return,
+            Some(length) => match take(&mut data, length as usize) {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        event_message(message, out);
+    }
+}
+
+fn event_message(message: &[u8], out: &mut Vec<(RaceEvent, Vec<u8>)>) {
+    if message.len() < 20 || message[0] != 0x0a {
+        return;
+    }
+    let (header, body) = message.split_at(20);
+    if usize::from(u16::from_le_bytes([header[18], header[19]])) != body.len() {
+        return;
+    }
+    let word = |at: usize| u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+    let event = match (header[17], body.len()) {
+        (0x64, 20) => {
+            let car = word(12);
+            if car > 7 {
+                return;
+            }
+            RaceEvent::PowerPlay { car: car as u8 }
+        }
+        (0x67, 12) => {
+            let car = word(0);
+            if car > 7 {
+                return;
+            }
+            match word(4) {
+                1 => RaceEvent::Wreck { car: car as u8 },
+                2 => RaceEvent::Reset { car: car as u8 },
+                _ => return,
+            }
+        }
+        (0x68, 16) => {
+            if body[0] > 7 || body[1] > 7 {
+                return;
+            }
+            RaceEvent::Takedown {
+                by: body[0],
+                car: body[1],
+            }
+        }
+        _ => return,
+    };
+    let mut key = vec![header[17]];
+    key.extend_from_slice(body);
+    out.push((event, key));
+}
+
 #[derive(Default)]
 pub struct Inspector {
     /// By sender and event message, when it was last counted.
@@ -272,6 +529,50 @@ mod tests {
             inspector.inspect(1, &datagram, now + REPEATS).events.len(),
             3
         );
+    }
+
+    #[test]
+    fn reads_the_hosts_setup_and_a_car() {
+        let setup = [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x20, 4, 6];
+        let car = b"..\0Musclecar_01\0..";
+        let datagram = packet(&bundle(&[&setup, car]));
+        let info = match_info(&datagram);
+        assert_eq!(info.setup, Some((4, 6)));
+        assert_eq!(info.car.as_deref(), Some("Musclecar_01"));
+
+        let car = b"Supercar_04\0extra";
+        assert_eq!(
+            match_info(&packet(&bundle(&[car]))).car.as_deref(),
+            Some("Supercar_04")
+        );
+        assert_eq!(match_info(b"not a packet"), MatchInfo::default());
+    }
+
+    #[test]
+    fn reads_car_positions_as_floats() {
+        let mut car = vec![0; 29];
+        car[0] = 0x02;
+        car[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        car[5] = 0x01;
+        car[6..8].copy_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+        car[8..10].copy_from_slice(&0x4000u16.to_le_bytes()); // 2.0
+        car[10..12].copy_from_slice(&0xc200u16.to_le_bytes()); // -3.0
+        car[24..26].copy_from_slice(&0x1234u16.to_le_bytes());
+        car[26] = 127;
+        car[27] = 4;
+        let samples = car_samples(&packet(&bundle(&[&car])));
+        assert_eq!(
+            samples,
+            [CarSample {
+                object: 0x1234_5678,
+                position: [1.0, 2.0, -3.0],
+                clock: 0x1234,
+                steering: 127,
+                place: 4,
+                extra: 0,
+            }]
+        );
+        assert_eq!(car_samples(b"not a packet"), []);
     }
 
     #[test]

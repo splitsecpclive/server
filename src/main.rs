@@ -9,6 +9,7 @@ mod metrics;
 mod migrate;
 mod raceprotocol;
 mod racetunnel;
+mod replay;
 mod server;
 mod stats;
 mod tunnel;
@@ -27,6 +28,8 @@ const USAGE: &str = "Usage:
   splitsecpclive account <username> [-]   create or reset a game password;
                                           with -, read it from standard input
   splitsecpclive migrate                  create or update the game database
+  splitsecpclive replay <file> [cell]     decoded car frames as CSV;
+                                          default cell 512, 0 for raw
 
 Addresses are host:port. The secure server uses the next port up.
 
@@ -83,6 +86,34 @@ fn server(listen: &str) -> io::Result<()> {
     )
 }
 
+/// Writes a replay's decoded car frames as CSV, for track work. No packet,
+/// address or station URL is printed.
+fn replay_csv(path: &str, cell: Option<f32>) -> io::Result<()> {
+    let path = std::path::Path::new(path);
+    let replay = match cell {
+        Some(cell) => replay::read_with_cell(path, cell),
+        None => replay::read(path),
+    }
+    .map_err(io::Error::other)?;
+    println!("match,time_ms,sender,car,x,y,z,steering,place,extra");
+    for frame in replay.frames {
+        println!(
+            "{},{},{},{},{},{},{},{},{},{}",
+            replay.match_id,
+            frame.time_ms,
+            frame.sender,
+            frame.object,
+            frame.position[0],
+            frame.position[1],
+            frame.position[2],
+            frame.steering,
+            frame.place,
+            frame.extra
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -94,6 +125,10 @@ fn main() -> ExitCode {
         ["server", listen] => server(listen),
         ["relay", remote] => relay::run(&format!("127.0.0.1:{DEFAULT_PORT}"), remote),
         ["relay", remote, listen] => relay::run(listen, remote),
+        ["replay", file] => replay_csv(file, None),
+        ["replay", file, cell] => {
+            replay_csv(file, Some(cell.parse().unwrap_or(replay::DEFAULT_CELL)))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

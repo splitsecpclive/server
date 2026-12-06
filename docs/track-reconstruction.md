@@ -192,6 +192,20 @@ Committed under `docs/track/`:
 
 The raw `match-24.race` is **not** committed. It holds the private race traffic.
 
+## Cross-checking against the retail game files
+
+The retail level `.ark` files contain the track world data and physics data
+(`.track`, `.checkpoints`, `.sectorinfo`, Havok `.maincoll`/`.hkcoll`). They are
+useful for **offline validation only**: the art, meshes, textures and collision
+data are copyrighted and must not be committed, served or redistributed.
+
+Use them privately to check the reconstruction — the `.track` route and
+`.checkpoints` against the centreline, `.sectorinfo` against the `place` order,
+and the collision mesh against the measured width. If anything derived from
+them is ever rendered, keep it to coarse hitboxes/occlusion boxes, not the
+original geometry. The public viewer and the files in `docs/track/` are built
+only from our own race telemetry.
+
 ## Caveats and next steps
 
 - The driver did not touch the exact wall in every corner, so the width has

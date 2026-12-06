@@ -62,6 +62,7 @@ Two databases on the existing CNPG cluster, each with its own owner role:
 | `blocks` | game | game server and API | API only |
 | `server_state` | game | game server | never |
 | `daily_players`, `daily_stats`, `server_now` | game | game server | API only |
+| `matches`, `match_players` | game | game server | API only |
 | `stats_ignored_users`, `stats_ignored_pids` | game | an operator, by hand | never |
 | `users`, sessions, cache, jobs, password resets, 2FA, passkeys, Steam links | web | web app and worker | direct |
 | `account_pid` sequence | game | game server and API | API only |
@@ -98,10 +99,17 @@ Endpoints (implemented in `src/api.rs`):
 | `POST /api/v1/blocks/unblock` `{user_id, pid, blocked_pid}` | lift a block; takes effect at once |
 | `GET /api/v1/statistics` | `server_now` and the last 30 days, for the public page |
 | `GET /api/v1/statistics/now` | only the current numbers, for the page's live updates |
+| `GET /api/v1/matches?limit=N` | the most recent started matches, with host, mode, map, players and cars |
+| `GET /api/v1/matches/{id}/replay` | decoded car frames for the viewer: time, sender, car, position, steering and place; no packets, addresses or station URLs |
 
 `now` holds `players`, `lobbies`, `lobby_players`, `modes` (`race`,
 `elimination` and `survival`, each with `public` and `private` player counts)
 and `capacity`, the players the race tunnel's ports can carry.
+
+`matches` holds only a match ID, lobby ID, host name, mode, visibility, track,
+start time and each player's PID, name and car. It never holds an IP address or
+a station URL. A race's raw datagrams stay in a private file on the game server
+(`SPLITSECPC_REPLAY_DIR`); the API serves neither the file nor any packet.
 
 The daily figures leave out the accounts in `stats_ignored_users` (by website
 user ID) and `stats_ignored_pids` (by game account). That keeps the operator's

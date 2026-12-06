@@ -44,6 +44,8 @@ On `SIGTERM`/`SIGINT` the server saves sessions and lobbies to `server_state` an
 
 Not verified: public (3 player) races, whether notifications are required, lobby-closed notifications, and the matchmaking methods neither game has called.
 
+Match history: `LaunchSession` stores a row in `matches` with the lobby, host, mode and visibility, and one `match_players` row per participant. The race tunnel reads the host's `02 05 00 00 06 01 20/21 <mode> <track>` message and each player's `Musclecar_/Supercar_/Truck_/Unique_` model string, and updates the row. With `SPLITSECPC_REPLAY_DIR` set, each match also gets a private `.race` file of its datagrams (header plus `time, sender, length, bytes`), whose size and SHA-256 go in the row. `src/replay.rs` decodes the car updates into positions; `GET /api/v1/matches?limit=N` lists the matches and `GET /api/v1/matches/{id}/replay` returns only the decoded frames. The website's `/matches` page lists recent matches and `/matches/{id}` draws them on a timeline. No IP address or station URL is stored for the public side; the raw files are never served.
+
 Constraints:
 
  * The game's password field takes at most 16 characters, rejects some special characters and can't be pasted into.
@@ -75,10 +77,10 @@ Agreed order:
  * `protocol/`: the crate shared with the tray app: `prudp` (packets), `rmc` (calls), `crypto`, `relay`, `describe` and `logging`
  * `src/server.rs`: authentication and secure servers
  * `src/matchmaking.rs`: lobbies, in memory
- * `src/accounts.rs`: game database accounts, game passwords, blocks and statistics
+ * `src/accounts.rs`: game database accounts, game passwords, blocks, statistics and match history
  * `src/limits.rs`: rate limits
  * `src/tunnel.rs`: tunnel for patched games (`SPLITSECPC_TUNNEL=1`)
- * `src/racetunnel.rs`: tunnel for unpatched games
+ * `src/racetunnel.rs`: tunnel for unpatched games; records matches and their private replay files
  * `src/raceprotocol.rs`: reads what the race tunnel carries, to count events and note anomalies; it must never hold traffic back. Format in `docs/race-protocol.md`
  * Tray app: github.com/splitsecpclive/desktop, its own repository and releases; uses the protocol crate from here by git tag
  * `src/metrics.rs`: Prometheus metrics (`SPLITSECPC_METRICS`); label values must stay fixed strings, never anything about a player
