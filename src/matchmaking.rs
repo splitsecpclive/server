@@ -1019,6 +1019,17 @@ impl Matchmaking {
                         gathering.participants.clone(),
                     )
                 };
+                // A public lobby's timer can call this before anyone has joined.
+                // Keep it open until there are two real players (the stand-in,
+                // if present, is not one of them); otherwise the first client
+                // starts a one-player race and nobody else can join.
+                let real = players
+                    .iter()
+                    .filter(|player| !self.is_standin(**player))
+                    .count();
+                if visibility == Some(1) && real < 2 {
+                    return Some(Ok(boolean(false)));
+                }
                 // The stand-in has done its job once the game launches. It must
                 // not be in the stored match or the race tunnel's player list.
                 self.remove_standin(id, true);
@@ -1301,6 +1312,17 @@ mod tests {
         lobby.player_gone(1000);
         assert_eq!(lobby.call(1001, 11, &id), Some(Err(ERROR_INVALID_GID)));
         assert_eq!(lobby.call(1001, 1, &[1, 2]), None);
+    }
+
+    #[test]
+    fn a_public_lobby_does_not_launch_with_one_player() {
+        let mut lobby = Matchmaking::default();
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+
+        let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
+        assert_eq!(launched, Ok(vec![0]));
+        assert!(!lobby.matches.contains_key(&1));
     }
 
     #[test]
