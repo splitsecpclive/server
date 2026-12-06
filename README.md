@@ -97,7 +97,7 @@ Optional switches, each enabled by setting it to `1`:
 | `SPLITSECPC_TUNNEL` | Tunnel race traffic for games patched with Back on Air (their `online_relay` setting), two ports above the main one (`31122`) |
 | `SPLITSECPC_TUNNEL_ONLY` | With the above: never tell patched games where each other are, so all their traffic goes through the server. Not tried with the game yet |
 
-`SPLITSECPC_STANDIN` takes a name rather than a switch (set it to `1` for `Stand-in`). It adds a fake third player to a public lobby that has exactly two real players, so the game sees the three it wants, then removes it at launch; the match and its replay keep only the two real players. Its address is the host's (the host's race-tunnel port with the tunnel), so the game's probe reaches a real answering game. A public launch with fewer than two real players is refused with an error, since the game would otherwise start a one-player race that nobody can join. Tried with the game: the stand-in is listed and probed as a third participant; a whole two-player public race is still unverified.
+`SPLITSECPC_STANDIN` takes a name rather than a switch (set it to `1` for `Stand-in`). It adds a fake third player to a public lobby that has exactly two real players, so the game sees the three it wants, then removes it at launch; the match and its replay keep only the two real players. Its address is the host's (the host's race-tunnel port with the tunnel), so the game's probe reaches a real answering game. It turns join notifications on, since that notice is how the game learns about it. A public launch with fewer than two real players is refused with an error, since the game would otherwise start a one-player race that nobody can join. Tried with the game: the stand-in is listed and probed as a third participant; a whole two-player public race is still unverified.
 
 With both on, two games patched with Back on Air signed in automatically and joined a private lobby. The tunnel carried traffic only briefly before the games connected directly, so a race through it is untested.
 
@@ -109,7 +109,7 @@ Set `SPLITSECPC_RACE_PORTS` to how many of those ports the deployment exposes, s
 
 Set `SPLITSECPC_REPLAY_DIR` to a private directory to record each tunneled race there. The server writes each datagram to one private file per match as it arrives, so an interrupted match still leaves a readable recording; the database stores the match's mode, map, players, cars and the file's size and SHA-256, and the website's `/matches` page shows them. A match with a replay also gets a `/matches/{id}` viewer: the server decodes the car updates into positions and the page draws them on a timeline. The files never contain an IP address and are never served; the API returns only the metadata and decoded frames. Without this variable, matches are still recorded, but without a replay file. Keep the directory private: it holds the players' own race traffic.
 
-Set `SPLITSECPC_NOTIFICATIONS=1` to tell players when others join or leave their lobby. It is off by default because the message layout is unverified.
+Set `SPLITSECPC_NOTIFICATIONS=1` to tell players when others join or leave their lobby. It is off by default because the message layout is unverified, but `SPLITSECPC_STANDIN` turns it on: the stand-in exists for the game only as a join notice.
 
 Players connect to each other directly for races, on UDP port `9103` in the LAN setup tested so far, so their firewalls must allow it.
 

@@ -1408,6 +1408,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     }
     let mut matchmaking = Matchmaking::default();
     matchmaking.accounts = Some(Arc::clone(&accounts) as Arc<dyn Accounts>);
+    let mut notifications = switched_on("SPLITSECPC_NOTIFICATIONS");
     if let Ok(name) = std::env::var("SPLITSECPC_STANDIN") {
         let name = if name == "1" {
             "Stand-in".to_string()
@@ -1415,7 +1416,11 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             name
         };
         matchmaking.set_standin(&name);
-        log_info!("Public lobby stand-in: {name}");
+        // The game only learns about the stand-in from its join notification;
+        // without notifications the host still sees one player and its launch
+        // is refused.
+        notifications = true;
+        log_info!("Public lobby stand-in: {name}, with join notifications on");
     }
     if let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") {
         let ip = ip.parse().map_err(|_| {
@@ -1446,7 +1451,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         ticket_key,
         matchmaking: Mutex::new(matchmaking),
         signed_out: Mutex::default(),
-        notifications: switched_on("SPLITSECPC_NOTIFICATIONS"),
+        notifications,
         open_registration: switched_on("SPLITSECPC_OPEN_REGISTRATION"),
         capacity: race_capacity(),
     });
