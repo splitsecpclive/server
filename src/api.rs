@@ -301,6 +301,18 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
     let path = request.path.trim_matches('/');
     let parts: Vec<&str> = path.split('/').collect();
     match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["api", "v1", "status"]) => {
+            let (lobbies, players, _) = state
+                .config
+                .matchmaking
+                .lock()
+                .expect("matchmaking lock")
+                .totals();
+            json(
+                200,
+                &serde_json::json!({ "lobbies": lobbies, "players": players }),
+            )
+        }
         ("POST", ["api", "v1", "shutdown"]) => {
             log_info!("API: asked to stop and save");
             state
