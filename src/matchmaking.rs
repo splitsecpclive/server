@@ -210,7 +210,6 @@ pub struct Matchmaking {
 struct Standin {
     pid: u32,
     name: String,
-    url: String,
 }
 
 /// A PID no real account reaches in practice. The accounts sequence starts at
@@ -220,11 +219,10 @@ const STANDIN_PID: u32 = 0x00FF_FFFF;
 impl Matchmaking {
     /// Enables the public-lobby stand-in with a display name and the station
     /// URL the game is given for it. Its own traffic never arrives.
-    pub fn set_standin(&mut self, name: &str, url: String) {
+    pub fn set_standin(&mut self, name: &str) {
         self.standin = Some(Standin {
             pid: STANDIN_PID,
             name: name.to_string(),
-            url,
         });
     }
 
@@ -659,12 +657,6 @@ impl Matchmaking {
                     .participants
                     .insert(at.min(gathering.participants.len()), standin.pid);
             }
-            self.stations
-                .entry(standin.pid)
-                .or_insert_with(|| vec![standin.url.clone()]);
-            self.names
-                .entry(standin.pid)
-                .or_insert_with(|| standin.name.clone());
             for other in real {
                 self.notify(
                     other,
@@ -1308,7 +1300,7 @@ mod tests {
     #[test]
     fn a_public_lobby_of_two_gets_a_standin_until_launch() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby.set_standin("Stand-in");
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -1317,7 +1309,7 @@ mod tests {
 
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
-        assert!(lobby.stations.contains_key(&STANDIN_PID));
+        assert!(!lobby.stations.contains_key(&STANDIN_PID));
         let urls = lobby
             .call(1001, 16, &Writer::default().u32(1).0)
             .unwrap()
@@ -1325,9 +1317,10 @@ mod tests {
         let mut urls = Reader(&urls);
         let count = urls.u32().unwrap();
         let seen: Vec<String> = (0..count).filter_map(|_| urls.string()).collect();
-        assert!(seen
+        assert_eq!(count, 2);
+        assert!(!seen
             .iter()
-            .any(|url| url.ends_with(&format!("PID={STANDIN_PID};RVCID={STANDIN_PID}"))));
+            .any(|url| url.contains(&format!("PID={STANDIN_PID}"))));
         let notices = lobby.take_notices();
         assert_eq!(notices.len(), 2);
         assert!(notices
@@ -1347,7 +1340,7 @@ mod tests {
     #[test]
     fn a_third_real_player_replaces_the_standin() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby.set_standin("Stand-in");
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -1366,7 +1359,7 @@ mod tests {
     #[test]
     fn a_private_lobby_gets_no_standin() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby.set_standin("Stand-in");
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 2, &[1000, 1001]));

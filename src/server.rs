@@ -1414,11 +1414,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         } else {
             name
         };
-        let url = format!(
-            "prudp:/address={public_address};port={};type=2",
-            address.port()
-        );
-        matchmaking.set_standin(&name, url);
+        matchmaking.set_standin(&name);
         log_info!("Public lobby stand-in: {name}");
     }
     if let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") {
