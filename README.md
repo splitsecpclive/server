@@ -97,6 +97,8 @@ Optional switches, each enabled by setting it to `1`:
 | `SPLITSECPC_TUNNEL` | Tunnel race traffic for games patched with Back on Air (their `online_relay` setting), two ports above the main one (`31122`) |
 | `SPLITSECPC_TUNNEL_ONLY` | With the above: never tell patched games where each other are, so all their traffic goes through the server. Not tried with the game yet |
 
+`SPLITSECPC_STANDIN` takes a name rather than a switch (set it to `1` for `Stand-in`). It adds a fake third player to a public lobby that has exactly two real players, so the game's automatic countdown can start, then removes it at launch; the match and its replay keep only the two real players. The stand-in has no connection of its own, so a race that uses it is still unverified.
+
 With both on, two games patched with Back on Air signed in automatically and joined a private lobby. The tunnel carried traffic only briefly before the games connected directly, so a race through it is untested.
 
 Stop the server with Ctrl+C or `SIGTERM` and it saves its sessions and lobbies to the database; started again within five minutes, it carries on with them. A server that is killed or crashes loses them, and signed-in games hang until closed.
@@ -203,7 +205,7 @@ RECV <<< 3f31310c04eb55f6010004eb55f6f5
 
 ## Roadmap
 
- * Two-player public races. A public lobby starts its countdown by itself only with enough players (reportedly 3), and public races are unverified. Tried: showing a host's private lobby to public searches. The second game joined and a race started, but it adds no countdown to public lobbies, so it was removed. Next idea, not built: a server-side stand-in as the third player
+ * Two-player public races. A public lobby starts its countdown by itself only with enough players (reportedly 3), and public races are unverified. Tried: showing a host's private lobby to public searches. The second game joined and a race started, but it adds no countdown to public lobbies, so it was removed. Built but not tried with the game: a server-side stand-in as the third player (`SPLITSECPC_STANDIN`), which joins a public lobby with two real players and leaves at launch
  * Verify notifications (the game answers them; whether they are required is untested), and a stored friends list (Add and Remove currently block and unblock)
  * Test the race tunnel with more than two players
  * The game's leaderboards (protocols 101 and 102, currently refused)

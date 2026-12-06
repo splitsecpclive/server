@@ -1408,6 +1408,19 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     }
     let mut matchmaking = Matchmaking::default();
     matchmaking.accounts = Some(Arc::clone(&accounts) as Arc<dyn Accounts>);
+    if let Ok(name) = std::env::var("SPLITSECPC_STANDIN") {
+        let name = if name == "1" {
+            "Stand-in".to_string()
+        } else {
+            name
+        };
+        let url = format!(
+            "prudp:/address={public_address};port={};type=2",
+            address.port()
+        );
+        matchmaking.set_standin(&name, url);
+        log_info!("Public lobby stand-in: {name}");
+    }
     if let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") {
         let ip = ip.parse().map_err(|_| {
             io::Error::new(

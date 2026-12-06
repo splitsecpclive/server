@@ -201,9 +201,39 @@ pub struct Matchmaking {
     pub accounts: Option<Arc<dyn Accounts>>,
     /// Lobby ID to the match row its last launch created.
     matches: HashMap<u32, i64>,
+    /// A fake third player for public lobbies, so their automatic countdown
+    /// starts with only two real players. It has no connection of its own.
+    standin: Option<Standin>,
 }
 
+#[derive(Clone)]
+struct Standin {
+    pid: u32,
+    name: String,
+    url: String,
+}
+
+/// A PID no real account reaches in practice. The accounts sequence starts at
+/// 1000 and would need millions of registrations to get here.
+const STANDIN_PID: u32 = 0x00FF_FFFF;
+
 impl Matchmaking {
+    /// Enables the public-lobby stand-in with a display name and the station
+    /// URL the game is given for it. Its own traffic never arrives.
+    pub fn set_standin(&mut self, name: &str, url: String) {
+        self.standin = Some(Standin {
+            pid: STANDIN_PID,
+            name: name.to_string(),
+            url,
+        });
+    }
+
+    fn is_standin(&self, pid: u32) -> bool {
+        self.standin
+            .as_ref()
+            .is_some_and(|standin| standin.pid == pid)
+    }
+
     /// For `Register`: if one of the game's URLs is a virtual address, returns
     /// the URL by which alone others are to know the player.
     pub fn bind_tunnel(&mut self, pid: u32, from: IpAddr, urls: &[String]) -> Option<String> {
@@ -520,6 +550,7 @@ impl Matchmaking {
                 self.notify(pid, gathering.owner, NOTIFY_GONE, [id, 0], "");
             }
         }
+        self.remove_standin(id, false);
     }
 
     fn remove_owned_by(&mut self, pid: u32) {
@@ -539,6 +570,14 @@ impl Matchmaking {
         let owner = self.gatherings.get(&id).ok_or(ERROR_INVALID_GID)?.owner;
         if !self.same_pool(pid, owner) {
             return Err(ERROR_ACCESS_DENIED);
+        }
+        // A real third player must be able to take the slot the stand-in holds.
+        if self.gatherings.get(&id).is_some_and(|gathering| {
+            self.standin
+                .as_ref()
+                .is_some_and(|standin| gathering.participants.contains(&standin.pid))
+        }) {
+            self.remove_standin(id, true);
         }
         let match_id = self.matches.get(&id).copied();
         let gathering = self.gatherings.get_mut(&id).ok_or(ERROR_INVALID_GID)?;
@@ -564,6 +603,7 @@ impl Matchmaking {
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
         }
+        self.refresh_standin(id);
         Ok(())
     }
 
@@ -579,7 +619,101 @@ impl Matchmaking {
         if left && owner != pid {
             self.notify(owner, pid, NOTIFY_LEAVE, [id, pid], "");
         }
+        if left {
+            self.refresh_standin(id);
+        }
         left
+    }
+
+    /// Adds or removes the stand-in so a public lobby with two real players
+    /// presents a third to the game's automatic countdown. It leaves again when
+    /// a third real player joins, when the lobby stops being public, or at the
+    /// launch.
+    fn refresh_standin(&mut self, id: u32) {
+        let Some(standin) = self.standin.clone() else {
+            return;
+        };
+        let (at, need, has, real) = {
+            let Some(gathering) = self.gatherings.get(&id) else {
+                return;
+            };
+            let real: Vec<u32> = gathering
+                .participants
+                .iter()
+                .copied()
+                .filter(|&p| p != standin.pid)
+                .collect();
+            let has = gathering.participants.len() != real.len();
+            let room = gathering.max == 0 || (real.len() as u16) < gathering.max;
+            let need = gathering.is_public() == Some(true) && real.len() == 2 && room;
+            let at = gathering
+                .participants
+                .iter()
+                .position(|&p| p == gathering.host)
+                .map_or(0, |index| index + 1);
+            (at, need, has, real)
+        };
+        if need && !has {
+            if let Some(gathering) = self.gatherings.get_mut(&id) {
+                gathering
+                    .participants
+                    .insert(at.min(gathering.participants.len()), standin.pid);
+            }
+            self.stations
+                .entry(standin.pid)
+                .or_insert_with(|| vec![standin.url.clone()]);
+            self.names
+                .entry(standin.pid)
+                .or_insert_with(|| standin.name.clone());
+            for other in real {
+                self.notify(
+                    other,
+                    standin.pid,
+                    NOTIFY_JOIN,
+                    [id, standin.pid],
+                    &standin.name,
+                );
+            }
+        } else if !need && has {
+            self.remove_standin(id, true);
+        }
+    }
+
+    /// Removes the stand-in from one lobby and, if no lobby has it any more,
+    /// its station and name.
+    fn remove_standin(&mut self, id: u32, announce: bool) {
+        let Some(standin) = self.standin.clone() else {
+            return;
+        };
+        let removed = self
+            .gatherings
+            .get_mut(&id)
+            .and_then(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .position(|&p| p == standin.pid)
+                    .map(|index| gathering.participants.remove(index))
+            })
+            .is_some();
+        if removed && announce {
+            let others = self
+                .gatherings
+                .get(&id)
+                .map(|gathering| gathering.participants.clone())
+                .unwrap_or_default();
+            for other in others {
+                self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
+            }
+        }
+        if self
+            .gatherings
+            .values()
+            .all(|gathering| !gathering.participants.contains(&standin.pid))
+        {
+            self.stations.remove(&standin.pid);
+            self.names.remove(&standin.pid);
+        }
     }
 
     /// A player left: their gatherings go and their participations end.
@@ -602,6 +736,7 @@ impl Matchmaking {
             .gatherings
             .values()
             .flat_map(|g| g.participants.iter().copied())
+            .filter(|&pid| !self.is_standin(pid))
             .collect();
         players.sort_unstable();
         (self.gatherings.len(), players, self.last_id)
@@ -626,17 +761,31 @@ impl Matchmaking {
                 continue;
             };
             let counts = &mut modes[mode];
+            let real = gathering
+                .participants
+                .iter()
+                .filter(|&&pid| !self.is_standin(pid))
+                .count();
             if public {
-                counts.public += gathering.participants.len();
+                counts.public += real;
             } else {
-                counts.private += gathering.participants.len();
+                counts.private += real;
             }
         }
         modes
     }
 
     pub fn report_gauges(&self) {
-        let players = self.gatherings.values().map(|g| g.participants.len()).sum();
+        let players = self
+            .gatherings
+            .values()
+            .map(|g| {
+                g.participants
+                    .iter()
+                    .filter(|&&p| !self.is_standin(p))
+                    .count()
+            })
+            .sum();
         metrics::set("splitsecpc_lobbies", "", self.gatherings.len());
         metrics::set("splitsecpc_lobby_players", "", players);
         let ports = self.race_tunnel.as_ref().map_or(0, RaceTunnel::ports);
@@ -684,6 +833,7 @@ impl Matchmaking {
                 self.last_id += 1;
                 (gathering.id, gathering.owner, gathering.host) = (self.last_id, pid, pid);
                 self.gatherings.insert(self.last_id, gathering);
+                self.refresh_standin(self.last_id);
                 Writer::default().u32(self.last_id).0
             }
             // UnregisterGathering
@@ -698,7 +848,8 @@ impl Matchmaking {
             // UpdateGathering
             4 => {
                 let new = Gathering::read(&mut reader)?;
-                match self.gatherings.get_mut(&new.id) {
+                let id = new.id;
+                let result = match self.gatherings.get_mut(&new.id) {
                     Some(old) if old.owner == pid && old.kind == new.kind => {
                         *old = Gathering {
                             owner: old.owner,
@@ -711,7 +862,9 @@ impl Matchmaking {
                     // Joiners send it back unchanged after joining.
                     Some(old) => boolean(old.participants.contains(&pid)),
                     None => boolean(false),
-                }
+                };
+                self.refresh_standin(id);
+                result
             }
             // Invite: only those already in the gathering, or its owner, may.
             5 => {
@@ -844,26 +997,34 @@ impl Matchmaking {
             // LaunchSession
             26 => {
                 let id = reader.u32()?;
-                let Some(gathering) = self
-                    .gatherings
-                    .get(&id)
-                    .filter(|gathering| gathering.owner == pid)
-                else {
-                    return Some(Ok(boolean(false)));
+                let (lobby, host, mode, visibility, mut players) = {
+                    let Some(gathering) = self
+                        .gatherings
+                        .get(&id)
+                        .filter(|gathering| gathering.owner == pid)
+                    else {
+                        return Some(Ok(boolean(false)));
+                    };
+                    (
+                        gathering.id,
+                        gathering.host,
+                        gathering.attribute(1).and_then(|mode| match mode {
+                            0 | 3 | 7 => Some(mode as u8),
+                            _ => None,
+                        }),
+                        gathering
+                            .attribute(0)
+                            .and_then(|visibility| match visibility {
+                                1 | 2 => Some(visibility as u8),
+                                _ => None,
+                            }),
+                        gathering.participants.clone(),
+                    )
                 };
-                let lobby = gathering.id;
-                let host = gathering.host;
-                let mode = gathering.attribute(1).and_then(|mode| match mode {
-                    0 | 3 | 7 => Some(mode as u8),
-                    _ => None,
-                });
-                let visibility = gathering
-                    .attribute(0)
-                    .and_then(|visibility| match visibility {
-                        1 | 2 => Some(visibility as u8),
-                        _ => None,
-                    });
-                let players = gathering.participants.clone();
+                // The stand-in has done its job once the game launches. It must
+                // not be in the stored match or the race tunnel's player list.
+                self.remove_standin(id, true);
+                players.retain(|player| !self.is_standin(*player));
                 if let Some(previous) = self.matches.remove(&lobby) {
                     if let Some(tunnel) = &mut self.race_tunnel {
                         tunnel.end_match(previous);
@@ -1142,5 +1303,65 @@ mod tests {
         lobby.player_gone(1000);
         assert_eq!(lobby.call(1001, 11, &id), Some(Err(ERROR_INVALID_GID)));
         assert_eq!(lobby.call(1001, 1, &[1, 2]), None);
+    }
+
+    #[test]
+    fn a_public_lobby_of_two_gets_a_standin_until_launch() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
+        assert!(lobby.stations.contains_key(&STANDIN_PID));
+        let notices = lobby.take_notices();
+        assert_eq!(notices.len(), 2);
+        assert!(notices
+            .iter()
+            .all(|notice| notice.kind == NOTIFY_JOIN && notice.source == STANDIN_PID));
+
+        // The launch starts the match with the two real players and drops it.
+        let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
+        assert_eq!(launched, Ok(vec![1]));
+        assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
+        let notices = lobby.take_notices();
+        assert!(notices
+            .iter()
+            .any(|notice| notice.kind == NOTIFY_LEAVE && notice.source == STANDIN_PID));
+    }
+
+    #[test]
+    fn a_third_real_player_replaces_the_standin() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.register_stations(1002, vec!["prudp:/address=10.0.0.3;port=3".into()]);
+
+        lobby.refresh_standin(1);
+        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
+
+        lobby.join(1002, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
+        assert!(!lobby.stations.contains_key(&STANDIN_PID));
+    }
+
+    #[test]
+    fn a_private_lobby_gets_no_standin() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in", "prudp:/address=127.0.0.1;port=1".into());
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 2, &[1000, 1001]));
+
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
     }
 }
