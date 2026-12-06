@@ -631,7 +631,7 @@ impl Matchmaking {
         let Some(standin) = self.standin.clone() else {
             return;
         };
-        let (at, need, has, real) = {
+        let (host, at, need, has, real) = {
             let Some(gathering) = self.gatherings.get(&id) else {
                 return;
             };
@@ -649,13 +649,19 @@ impl Matchmaking {
                 .iter()
                 .position(|&p| p == gathering.host)
                 .map_or(0, |index| index + 1);
-            (at, need, has, real)
+            (gathering.host, at, need, has, real)
         };
         if need && !has {
             if let Some(gathering) = self.gatherings.get_mut(&id) {
                 gathering
                     .participants
                     .insert(at.min(gathering.participants.len()), standin.pid);
+            }
+            // Give it a real, answering address: the host's own. A synthetic
+            // URL here made the game ask the stand-in to probe and, with no
+            // game behind it, the real clients left the lobby.
+            if let Some(urls) = self.stations.get(&host).cloned() {
+                self.stations.insert(standin.pid, urls);
             }
             for other in real {
                 self.notify(
@@ -1309,7 +1315,7 @@ mod tests {
 
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
-        assert!(!lobby.stations.contains_key(&STANDIN_PID));
+        assert_eq!(lobby.stations[&STANDIN_PID], lobby.stations[&1000]);
         let urls = lobby
             .call(1001, 16, &Writer::default().u32(1).0)
             .unwrap()
@@ -1317,10 +1323,10 @@ mod tests {
         let mut urls = Reader(&urls);
         let count = urls.u32().unwrap();
         let seen: Vec<String> = (0..count).filter_map(|_| urls.string()).collect();
-        assert_eq!(count, 2);
-        assert!(!seen
+        assert_eq!(count, 3);
+        assert!(seen
             .iter()
-            .any(|url| url.contains(&format!("PID={STANDIN_PID}"))));
+            .any(|url| url.ends_with(&format!("PID={STANDIN_PID};RVCID={STANDIN_PID}"))));
         let notices = lobby.take_notices();
         assert_eq!(notices.len(), 2);
         assert!(notices
