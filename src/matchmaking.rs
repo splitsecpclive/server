@@ -232,40 +232,6 @@ impl Matchmaking {
             .is_some_and(|standin| standin.pid == pid)
     }
 
-    /// How many participants are real players, without the stand-in.
-    fn real_players(&self, gathering: &Gathering) -> usize {
-        gathering
-            .participants
-            .iter()
-            .filter(|&&pid| !self.is_standin(pid))
-            .count()
-    }
-
-    /// Whether a public launch must wait for a second real player. The caller
-    /// holds the game's LaunchSession reply until then: refusing it leaves the
-    /// client on "Please wait", while answering it starts a one-player race.
-    pub fn defer_launch(&self, pid: u32, id: u32) -> bool {
-        self.gatherings.get(&id).is_some_and(|gathering| {
-            gathering.owner == pid
-                && gathering.attribute(0) == Some(1)
-                && self.real_players(gathering) < 2
-        })
-    }
-
-    /// Whether a held public launch can go ahead now.
-    pub fn launch_ready(&self, id: u32) -> bool {
-        self.gatherings.get(&id).is_some_and(|gathering| {
-            gathering.attribute(0) == Some(1) && self.real_players(gathering) >= 2
-        })
-    }
-
-    /// Whether a held launch still belongs to `host` (it may have left).
-    pub fn launch_wanted(&self, host: u32, id: u32) -> bool {
-        self.gatherings
-            .get(&id)
-            .is_some_and(|gathering| gathering.owner == host)
-    }
-
     /// For `Register`: if one of the game's URLs is a virtual address, returns
     /// the URL by which alone others are to know the player.
     pub fn bind_tunnel(&mut self, pid: u32, from: IpAddr, urls: &[String]) -> Option<String> {
@@ -690,11 +656,6 @@ impl Matchmaking {
         let Some(standin) = self.standin.clone() else {
             return;
         };
-        // A launched race is loading. A fake third player reappearing now
-        // makes the games wait for it; it comes back with a new lobby.
-        if self.matches.contains_key(&id) {
-            return;
-        }
         let (host, at, need, has, real) = {
             let Some(gathering) = self.gatherings.get(&id) else {
                 return;
@@ -1099,24 +1060,10 @@ impl Matchmaking {
                         gathering.participants.clone(),
                     )
                 };
-                // A public lobby's timer can call this before anyone has joined.
-                // Keep it open until there are two real players (the stand-in,
-                // if present, is not one of them); otherwise the first client
-                // starts a one-player race and nobody else can join.
-                let real = players
-                    .iter()
-                    .filter(|player| !self.is_standin(**player))
-                    .count();
-                if visibility == Some(1) && real < 2 {
-                    // The server holds this call before it gets here, until a
-                    // second real player joins; this is the fallback. Calling
-                    // it a refusal is no good either way for the client: false
-                    // still launches, and an error leaves it on "Please wait".
-                    log_info!(
-                        "Lobby {id}: not launching a public race with {real} real player(s); waiting for two"
-                    );
-                    return Some(Err(ERROR_ACCESS_DENIED));
-                }
+                // The game calls this as soon as a public lobby exists, before
+                // anyone has joined, so it is session registration, not the
+                // start signal. Answer it and leave the lobby open; the race
+                // starts between the games when enough players are in it.
                 // The stand-in stays: the game must still count three while it
                 // starts. It is left out of the match and the race tunnel.
                 players.retain(|player| !self.is_standin(*player));
@@ -1401,53 +1348,17 @@ mod tests {
     }
 
     #[test]
-    fn a_public_lobby_does_not_launch_with_one_player() {
+    fn a_public_lobby_accepts_the_early_launch_call() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
 
-        let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
-        assert_eq!(launched, Err(ERROR_ACCESS_DENIED));
-        assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
-        assert!(!lobby.matches.contains_key(&1));
-    }
-
-    #[test]
-    fn a_public_launch_waits_for_a_second_real_player() {
-        let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
-        assert!(lobby.defer_launch(1000, 1));
-        assert!(!lobby.launch_ready(1));
-        assert!(lobby.launch_wanted(1000, 1));
-
-        lobby.join(1001, 1, "").unwrap();
-        assert!(!lobby.defer_launch(1000, 1));
-        assert!(lobby.launch_ready(1));
-
-        // A private lobby is never held: its host starts when they like.
-        lobby.gatherings.insert(2, gathering(2, 0, 2, &[1000]));
-        assert!(!lobby.defer_launch(1000, 2));
-    }
-
-    #[test]
-    fn a_refused_public_launch_succeeds_once_a_second_player_joins() {
-        let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
-        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
-        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
-
-        let refused = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
-        assert_eq!(refused, Err(ERROR_ACCESS_DENIED));
-
-        lobby.join(1001, 1, "").unwrap();
-        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
-
+        // The game calls this as soon as a public lobby exists, before anyone
+        // has joined; it is registration, so it is answered and the lobby stays.
         let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
         assert_eq!(launched, Ok(vec![1]));
-        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
+        assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
     }
 
     #[test]
@@ -1492,16 +1403,17 @@ mod tests {
     }
 
     #[test]
-    fn a_launched_lobby_does_not_get_the_standin_back() {
+    fn a_lobby_that_already_launched_gets_the_standin_back() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        // A previous launch left a match record, e.g. the first, failed attempt.
         lobby.matches.insert(1, 1);
 
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
     }
 
     #[test]
