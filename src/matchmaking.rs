@@ -1028,7 +1028,9 @@ impl Matchmaking {
                     .filter(|player| !self.is_standin(**player))
                     .count();
                 if visibility == Some(1) && real < 2 {
-                    return Some(Ok(boolean(false)));
+                    // An error, not a false boolean: the game ignored the false
+                    // and went on to launch its one-player lobby anyway.
+                    return Some(Err(ERROR_ACCESS_DENIED));
                 }
                 // The stand-in has done its job once the game launches. It must
                 // not be in the stored match or the race tunnel's player list.
@@ -1321,7 +1323,7 @@ mod tests {
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
 
         let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
-        assert_eq!(launched, Ok(vec![0]));
+        assert_eq!(launched, Err(ERROR_ACCESS_DENIED));
         assert!(!lobby.matches.contains_key(&1));
     }
 
