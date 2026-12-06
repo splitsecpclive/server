@@ -690,6 +690,11 @@ impl Matchmaking {
         let Some(standin) = self.standin.clone() else {
             return;
         };
+        // A launched race is loading. A fake third player reappearing now
+        // makes the games wait for it; it comes back with a new lobby.
+        if self.matches.contains_key(&id) {
+            return;
+        }
         let (host, at, need, has, real) = {
             let Some(gathering) = self.gatherings.get(&id) else {
                 return;
@@ -722,6 +727,9 @@ impl Matchmaking {
             if let Some(urls) = self.stations.get(&host).cloned() {
                 self.stations.insert(standin.pid, urls);
             }
+            // The game resolves a participant's name through the player list;
+            // a PID with no name is not counted as a player.
+            self.names.insert(standin.pid, standin.name.clone());
             let players = real.len();
             for other in real {
                 self.notify(
@@ -1481,6 +1489,19 @@ mod tests {
         assert!(notices
             .iter()
             .any(|notice| notice.kind == NOTIFY_LEAVE && notice.source == STANDIN_PID));
+    }
+
+    #[test]
+    fn a_launched_lobby_does_not_get_the_standin_back() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        lobby.matches.insert(1, 1);
+
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
     }
 
     #[test]
