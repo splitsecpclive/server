@@ -416,19 +416,44 @@ impl Matchmaking {
 
     /// What `viewer` is told about where `target` is.
     pub fn stations_for(&mut self, viewer: u32, target: u32) -> Option<Vec<String>> {
-        let direct = self.stations_of(target)?;
-        let ours = viewer != target && !self.tunnelled.contains_key(&target);
+        // The stand-in has no game of its own: point at the lobby's host, which
+        // does answer, but keep the stand-in's PID in the URL. On the race
+        // tunnel that is a port to the host; otherwise the host's own address.
+        let station = self
+            .standin
+            .as_ref()
+            .filter(|standin| standin.pid == target)
+            .and_then(|_| {
+                self.gatherings.values().find_map(|gathering| {
+                    (gathering.participants.contains(&viewer)
+                        && gathering.participants.contains(&target))
+                    .then_some(gathering.host)
+                })
+            })
+            .unwrap_or(target);
+        let direct = self.stations_of(station)?;
+        let ours = viewer != station && !self.tunnelled.contains_key(&station);
         let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| ours) else {
-            return Some(direct);
+            return Some(
+                direct
+                    .into_iter()
+                    .map(|url| tag_url(&url, target))
+                    .collect(),
+            );
         };
-        match tunnel.port(viewer, target) {
+        match tunnel.port(viewer, station) {
             Ok(port) => {
                 let url = format!("prudp:/address={};port={port};sid=15", tunnel.ip());
                 Some(vec![tag_url(&url, target)])
             }
             Err(error) => {
                 log_warn!("Race tunnel: {error}");
-                Some(direct)
+                Some(
+                    direct
+                        .into_iter()
+                        .map(|url| tag_url(&url, target))
+                        .collect(),
+                )
             }
         }
     }
@@ -663,6 +688,7 @@ impl Matchmaking {
             if let Some(urls) = self.stations.get(&host).cloned() {
                 self.stations.insert(standin.pid, urls);
             }
+            let players = real.len();
             for other in real {
                 self.notify(
                     other,
@@ -672,6 +698,11 @@ impl Matchmaking {
                     &standin.name,
                 );
             }
+            log_info!(
+                "Lobby {id}: added the stand-in {} (PID {}) for {players} real players",
+                standin.name,
+                standin.pid
+            );
         } else if !need && has {
             self.remove_standin(id, true);
         }
@@ -703,6 +734,13 @@ impl Matchmaking {
             for other in others {
                 self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
             }
+        }
+        if removed {
+            log_info!(
+                "Lobby {id}: removed the stand-in {} (PID {})",
+                standin.name,
+                standin.pid
+            );
         }
         if self
             .gatherings
@@ -1030,6 +1068,9 @@ impl Matchmaking {
                 if visibility == Some(1) && real < 2 {
                     // An error, not a false boolean: the game ignored the false
                     // and went on to launch its one-player lobby anyway.
+                    log_info!(
+                        "Lobby {id}: not launching a public race with {real} real player(s); waiting for two"
+                    );
                     return Some(Err(ERROR_ACCESS_DENIED));
                 }
                 // The stand-in has done its job once the game launches. It must
@@ -1319,12 +1360,33 @@ mod tests {
     #[test]
     fn a_public_lobby_does_not_launch_with_one_player() {
         let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
 
         let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
         assert_eq!(launched, Err(ERROR_ACCESS_DENIED));
+        assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
         assert!(!lobby.matches.contains_key(&1));
+    }
+
+    #[test]
+    fn a_refused_public_launch_succeeds_once_a_second_player_joins() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+
+        let refused = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
+        assert_eq!(refused, Err(ERROR_ACCESS_DENIED));
+
+        lobby.join(1001, 1, "").unwrap();
+        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
+
+        let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
+        assert_eq!(launched, Ok(vec![1]));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
     }
 
     #[test]

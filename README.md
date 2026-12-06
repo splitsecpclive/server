@@ -97,7 +97,7 @@ Optional switches, each enabled by setting it to `1`:
 | `SPLITSECPC_TUNNEL` | Tunnel race traffic for games patched with Back on Air (their `online_relay` setting), two ports above the main one (`31122`) |
 | `SPLITSECPC_TUNNEL_ONLY` | With the above: never tell patched games where each other are, so all their traffic goes through the server. Not tried with the game yet |
 
-`SPLITSECPC_STANDIN` takes a name rather than a switch (set it to `1` for `Stand-in`). It adds a fake third player to a public lobby that has exactly two real players, so the game's automatic countdown can start, then removes it at launch; the match and its replay keep only the two real players. The stand-in has no connection of its own, so a race that uses it is still unverified.
+`SPLITSECPC_STANDIN` takes a name rather than a switch (set it to `1` for `Stand-in`). It adds a fake third player to a public lobby that has exactly two real players, so the game sees the three it wants, then removes it at launch; the match and its replay keep only the two real players. Its address is the host's (the host's race-tunnel port with the tunnel), so the game's probe reaches a real answering game. A public launch with fewer than two real players is refused with an error, since the game would otherwise start a one-player race that nobody can join. Tried with the game: the stand-in is listed and probed as a third participant; a whole two-player public race is still unverified.
 
 With both on, two games patched with Back on Air signed in automatically and joined a private lobby. The tunnel carried traffic only briefly before the games connected directly, so a race through it is untested.
 
@@ -205,7 +205,7 @@ RECV <<< 3f31310c04eb55f6010004eb55f6f5
 
 ## Roadmap
 
- * Two-player public races. A public lobby starts its countdown by itself only with enough players (reportedly 3), and public races are unverified. Tried: showing a host's private lobby to public searches. The second game joined and a race started, but it adds no countdown to public lobbies, so it was removed. Built but not tried with the game: a server-side stand-in as the third player (`SPLITSECPC_STANDIN`), which joins a public lobby with two real players and leaves at launch
+ * Two-player public races. A public lobby starts its countdown by itself, even with one player, so a launch below two real players is refused with an error; a second player can then join and start. `SPLITSECPC_STANDIN` adds a fake third participant to a public lobby with exactly two real players and removes it at launch, so the game's count reaches three. Tried with the game: the stand-in is listed and probed, but a whole two-player public race is still unverified
  * Verify notifications (the game answers them; whether they are required is untested), and a stored friends list (Add and Remove currently block and unblock)
  * Test the race tunnel with more than two players
  * The game's leaderboards (protocols 101 and 102, currently refused)
