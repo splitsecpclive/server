@@ -1318,6 +1318,16 @@ mod tests {
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
         assert!(lobby.stations.contains_key(&STANDIN_PID));
+        let urls = lobby
+            .call(1001, 16, &Writer::default().u32(1).0)
+            .unwrap()
+            .unwrap();
+        let mut urls = Reader(&urls);
+        let count = urls.u32().unwrap();
+        let seen: Vec<String> = (0..count).filter_map(|_| urls.string()).collect();
+        assert!(seen
+            .iter()
+            .any(|url| url.ends_with(&format!("PID={STANDIN_PID};RVCID={STANDIN_PID}"))));
         let notices = lobby.take_notices();
         assert_eq!(notices.len(), 2);
         assert!(notices
