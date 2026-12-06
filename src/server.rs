@@ -225,6 +225,19 @@ pub struct Server {
     limits: Limits,
     /// Number of our latest call to a client.
     calls: u32,
+    /// Public launches held back until a second real player joins.
+    pending_launches: Vec<PendingLaunch>,
+    /// Set by the call being handled when its reply has to wait.
+    defer_reply: bool,
+}
+
+/// The call to answer once a held public launch has a second real player.
+struct PendingLaunch {
+    host: u32,
+    lobby: u32,
+    protocol: u8,
+    call: u32,
+    method: u32,
 }
 
 fn unix_time() -> u32 {
@@ -288,6 +301,8 @@ impl Server {
             outbox: Vec::new(),
             limits: Limits::default(),
             calls: 0,
+            pending_launches: Vec::new(),
+            defer_reply: false,
         }
     }
 
@@ -828,6 +843,7 @@ impl Server {
         if request.is_some() && !self.limits.calls.allow(&key, Instant::now()) {
             return vec![ack];
         }
+        self.defer_reply = false;
         let response = match &request {
             Some(request)
                 if self.service == Service::Secure
@@ -840,6 +856,10 @@ impl Server {
             Some(request) => self.call(peer, pid, request),
             None => None,
         };
+        if self.defer_reply {
+            // Answered when a second real player joins (see finish_launch).
+            return vec![ack];
+        }
         // A call left unanswered freezes the game for good.
         let answered = response.is_some();
         let response =
@@ -887,6 +907,8 @@ impl Server {
             None => log_warn!("{:?}: TODO unknown message {}", self.service, hex(&message)),
         }
 
+        self.send_notices();
+        self.finish_pending_launch();
         self.send_notices();
         // The message may be the client's answer to a call of ours.
         let Some(connection) = self.connections.get_mut(&key) else {
@@ -1175,7 +1197,33 @@ impl Server {
                 Some(request.success(&friends))
             }
             (Service::Secure, PROTOCOL_MATCHMAKING, method) => {
-                let answer = self.lobbies().call(pid?, method, &request.parameters)?;
+                let pid = pid?;
+                if method == 26 {
+                    // A public launch with one real player is held, not
+                    // refused: the game does not recover from the error and
+                    // sits on "Please wait" forever.
+                    if let Some(lobby) = Reader(&request.parameters)
+                        .u32()
+                        .filter(|&lobby| self.lobbies().defer_launch(pid, lobby))
+                    {
+                        self.pending_launches.retain(|pending| pending.host != pid);
+                        self.pending_launches.push(PendingLaunch {
+                            host: pid,
+                            lobby,
+                            protocol: request.protocol,
+                            call: request.call,
+                            method,
+                        });
+                        self.defer_reply = true;
+                        log_info!(
+                            "Lobby {lobby}: holding the public launch until a second real player joins"
+                        );
+                        return Some(Vec::new());
+                    }
+                    // A launch that goes ahead (or a private one) replaces a held one.
+                    self.pending_launches.retain(|pending| pending.host != pid);
+                }
+                let answer = self.lobbies().call(pid, method, &request.parameters)?;
                 Some(match answer {
                     Ok(data) => request.success(&data),
                     Err(code) => request.error(code),
@@ -1183,6 +1231,61 @@ impl Server {
             }
             _ => None,
         }
+    }
+
+    /// Answers held public launches once a second real player has joined.
+    fn finish_pending_launch(&mut self) {
+        let mut index = 0;
+        while index < self.pending_launches.len() {
+            let (host, lobby) = (
+                self.pending_launches[index].host,
+                self.pending_launches[index].lobby,
+            );
+            if !self.lobbies().launch_wanted(host, lobby) {
+                self.pending_launches.remove(index);
+                continue;
+            }
+            if !self.lobbies().launch_ready(lobby) {
+                index += 1;
+                continue;
+            }
+            let pending = self.pending_launches.remove(index);
+            self.answer_launch(pending);
+        }
+    }
+
+    fn answer_launch(&mut self, pending: PendingLaunch) {
+        let PendingLaunch {
+            host,
+            lobby,
+            protocol,
+            call,
+            method,
+        } = pending;
+        let parameters = Writer::default().u32(lobby).0;
+        let Some(answer) = self.lobbies().call(host, 26, &parameters) else {
+            log_warn!("Lobby {lobby}: a held launch could not be started");
+            return;
+        };
+        let request = Request {
+            protocol,
+            call,
+            method,
+            parameters: Vec::new(),
+        };
+        let response = match answer {
+            Ok(data) => request.success(&data),
+            Err(code) => request.error(code),
+        };
+        for (&(peer, _), connection) in &mut self.connections {
+            if connection.pid == Some(host) {
+                for datagram in connection.send(&response) {
+                    self.outbox.push((peer, datagram));
+                }
+                break;
+            }
+        }
+        log_info!("Lobby {lobby}: launched after a second real player joined");
     }
 
     /// Queues a call of our own on a player's secure connection. The answer

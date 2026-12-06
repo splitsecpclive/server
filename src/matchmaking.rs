@@ -232,6 +232,40 @@ impl Matchmaking {
             .is_some_and(|standin| standin.pid == pid)
     }
 
+    /// How many participants are real players, without the stand-in.
+    fn real_players(&self, gathering: &Gathering) -> usize {
+        gathering
+            .participants
+            .iter()
+            .filter(|&&pid| !self.is_standin(pid))
+            .count()
+    }
+
+    /// Whether a public launch must wait for a second real player. The caller
+    /// holds the game's LaunchSession reply until then: refusing it leaves the
+    /// client on "Please wait", while answering it starts a one-player race.
+    pub fn defer_launch(&self, pid: u32, id: u32) -> bool {
+        self.gatherings.get(&id).is_some_and(|gathering| {
+            gathering.owner == pid
+                && gathering.attribute(0) == Some(1)
+                && self.real_players(gathering) < 2
+        })
+    }
+
+    /// Whether a held public launch can go ahead now.
+    pub fn launch_ready(&self, id: u32) -> bool {
+        self.gatherings.get(&id).is_some_and(|gathering| {
+            gathering.attribute(0) == Some(1) && self.real_players(gathering) >= 2
+        })
+    }
+
+    /// Whether a held launch still belongs to `host` (it may have left).
+    pub fn launch_wanted(&self, host: u32, id: u32) -> bool {
+        self.gatherings
+            .get(&id)
+            .is_some_and(|gathering| gathering.owner == host)
+    }
+
     /// For `Register`: if one of the game's URLs is a virtual address, returns
     /// the URL by which alone others are to know the player.
     pub fn bind_tunnel(&mut self, pid: u32, from: IpAddr, urls: &[String]) -> Option<String> {
@@ -1066,8 +1100,10 @@ impl Matchmaking {
                     .filter(|player| !self.is_standin(**player))
                     .count();
                 if visibility == Some(1) && real < 2 {
-                    // An error, not a false boolean: the game ignored the false
-                    // and went on to launch its one-player lobby anyway.
+                    // The server holds this call before it gets here, until a
+                    // second real player joins; this is the fallback. Calling
+                    // it a refusal is no good either way for the client: false
+                    // still launches, and an error leaves it on "Please wait".
                     log_info!(
                         "Lobby {id}: not launching a public race with {real} real player(s); waiting for two"
                     );
@@ -1368,6 +1404,24 @@ mod tests {
         assert_eq!(launched, Err(ERROR_ACCESS_DENIED));
         assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
         assert!(!lobby.matches.contains_key(&1));
+    }
+
+    #[test]
+    fn a_public_launch_waits_for_a_second_real_player() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        assert!(lobby.defer_launch(1000, 1));
+        assert!(!lobby.launch_ready(1));
+        assert!(lobby.launch_wanted(1000, 1));
+
+        lobby.join(1001, 1, "").unwrap();
+        assert!(!lobby.defer_launch(1000, 1));
+        assert!(lobby.launch_ready(1));
+
+        // A private lobby is never held: its host starts when they like.
+        lobby.gatherings.insert(2, gathering(2, 0, 2, &[1000]));
+        assert!(!lobby.defer_launch(1000, 2));
     }
 
     #[test]
