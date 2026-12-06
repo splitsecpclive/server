@@ -117,6 +117,8 @@ pub struct Config {
     /// How many players the race tunnel can carry at once, from the ports the
     /// deployment exposes. Zero when it is unknown.
     pub capacity: usize,
+    /// Set by a signal or the API to stop and save.
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Per source address unless said otherwise.
@@ -1547,6 +1549,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let saved = saved.as_deref().and_then(SavedState::read);
     let ticket_key = saved.as_ref().map_or_else(crypto::random, |s| s.ticket_key);
     let race_tunnel = matchmaking.race_tunnel.is_some();
+    let stop = Arc::new(AtomicBool::new(false));
     let config = Arc::new(Config {
         accounts: Arc::clone(&accounts) as Arc<dyn Accounts>,
         secure_address: public_address.to_string(),
@@ -1557,6 +1560,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         notifications,
         open_registration: switched_on("SPLITSECPC_OPEN_REGISTRATION"),
         capacity: race_capacity(),
+        stop: Arc::clone(&stop),
     });
     if config.capacity > 0 {
         log_info!("Race tunnel capacity: {} players", config.capacity);
@@ -1602,7 +1606,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         }
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&config.stop);
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
@@ -1716,6 +1720,7 @@ mod tests {
             notifications: false,
             open_registration: false,
             capacity: 0,
+            stop: Arc::new(AtomicBool::new(false)),
         })
     }
 

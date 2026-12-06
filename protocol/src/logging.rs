@@ -10,9 +10,16 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 static DEFAULT: OnceLock<Level> = OnceLock::new();
 static FILE: OnceLock<Mutex<File>> = OnceLock::new();
+
+/// Seconds since the first log line, so a live session can be timed.
+fn stamp() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -67,11 +74,11 @@ pub fn write(level: Level, message: std::fmt::Arguments) {
         Some(file) => {
             if let Ok(mut file) = file.lock() {
                 // Nowhere to report a failure to.
-                let _ = writeln!(file, "{level:?}: {message}");
+                let _ = writeln!(file, "{:>9.3} {level:?}: {message}", stamp());
             }
         }
-        None if level <= Level::Warn => eprintln!("{message}"),
-        None => println!("{message}"),
+        None if level <= Level::Warn => eprintln!("{:>9.3} {message}", stamp()),
+        None => println!("{:>9.3} {message}", stamp()),
     }
 }
 

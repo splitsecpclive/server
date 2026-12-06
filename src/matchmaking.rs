@@ -1117,9 +1117,8 @@ impl Matchmaking {
                     );
                     return Some(Err(ERROR_ACCESS_DENIED));
                 }
-                // The stand-in has done its job once the game launches. It must
-                // not be in the stored match or the race tunnel's player list.
-                self.remove_standin(id, true);
+                // The stand-in stays: the game must still count three while it
+                // starts. It is left out of the match and the race tunnel.
                 players.retain(|player| !self.is_standin(*player));
                 if let Some(previous) = self.matches.remove(&lobby) {
                     if let Some(tunnel) = &mut self.race_tunnel {
@@ -1448,11 +1447,11 @@ mod tests {
 
         let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
         assert_eq!(launched, Ok(vec![1]));
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
     }
 
     #[test]
-    fn a_public_lobby_of_two_gets_a_standin_until_launch() {
+    fn a_public_lobby_of_two_keeps_the_standin_through_the_launch() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby
@@ -1481,12 +1480,13 @@ mod tests {
             .iter()
             .all(|notice| notice.kind == NOTIFY_JOIN && notice.source == STANDIN_PID));
 
-        // The launch starts the match with the two real players and drops it.
+        // The launch starts the match with the two real players, but the
+        // stand-in stays so the game still counts three while starting.
         let launched = lobby.call(1000, 26, &Writer::default().u32(1).0).unwrap();
         assert_eq!(launched, Ok(vec![1]));
-        assert!(!lobby.gatherings[&1].participants.contains(&STANDIN_PID));
+        assert!(lobby.gatherings[&1].participants.contains(&STANDIN_PID));
         let notices = lobby.take_notices();
-        assert!(notices
+        assert!(!notices
             .iter()
             .any(|notice| notice.kind == NOTIFY_LEAVE && notice.source == STANDIN_PID));
     }

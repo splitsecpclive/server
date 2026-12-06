@@ -301,6 +301,14 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
     let path = request.path.trim_matches('/');
     let parts: Vec<&str> = path.split('/').collect();
     match (request.method.as_str(), parts.as_slice()) {
+        ("POST", ["api", "v1", "shutdown"]) => {
+            log_info!("API: asked to stop and save");
+            state
+                .config
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            json(200, &serde_json::json!({ "ok": true, "stopping": true }))
+        }
         ("GET", ["api", "v1", "accounts"]) => {
             let Some(user_id) = user_id(&request.query) else {
                 return error(400, "invalid", "user_id is required");
