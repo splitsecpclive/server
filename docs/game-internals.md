@@ -234,13 +234,19 @@ stops matching works. Node data (`[entry+4]`):
 |---|---|
 | orientation quaternion x, y, z, w (its z axis points along the track, x across) | `+0x00` |
 | position x, y, z | `+0x10` |
-| road width, metres (5–24, median 13) | `+0x40` |
+| width of the AI's corridor, metres (5–24, median 13) | `+0x40` |
 
 Link data starts with its two node entries (from, to), then a bounding box,
 an orientation and directions; `+0xC0` looked like its length (57.3 m for one
-link). The width is the full width: over 984 samples of all eight cars, the
-distance from the link's centreline was within 0.44 of the width 90% of the
-time and 0.55 98% of the time.
+link). The width is the full width of the corridor the AI keeps to: over 984
+samples of all eight cars, the distance from the link's centreline was within
+0.44 of the width 90% of the time and 0.55 98% of the time. It is **not the
+road's edge**: checked by eye on Downtown (nodes 304–309, under the bridge), the
+corridor sits off-centre, reaching past a row of posts on one side while the
+real drivable edge on the other is several metres beyond it. The road's edges
+are better taken from where the cars drive (the website's model) than from
+these nodes; the node positions themselves are exact (the car updates are
+encoded against them).
 
 **Sections.** Every link's data holds at `+0xCC` a pointer to its section's
 entry (8 bytes: vtable `0xC64E58`, data); Downtown has 24 sections in one
