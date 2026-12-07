@@ -116,6 +116,11 @@ V    = [[G+0x20+0x20n] + 4 + 4*slot]
 track = [[G+0x18+0x20n] + 0xF4]
 ```
 
+The player record holds the car model as text at `P+0x48` (for example
+`Musclecar_01`, `Supercar_04`) and the driver's name at `P+0x78`: the
+signed-in name for humans, the AI driver's (`ROBINSON`, `HAYTON`, ...) for AI
+cars (**Checked**, all eight slots of one race).
+
 Byte `[P+0x6C]` holds the player's flags: bit 4 set means the car is driven by
 another machine (`0x78F780`, the gate in `0xAB8CB0`), bit 3 set means AI.
 Seen: `0x42` local human, `0x52` remote human, `0x08` local AI, `0x18` remote
