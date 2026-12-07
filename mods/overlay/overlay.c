@@ -1278,16 +1278,94 @@ static void bar(float x, float y, float w, float ui, const char *label, float va
 #define C_RED_ON COL(244, 63, 70, 240)
 #define C_RED_OFF COL(244, 63, 70, 45)
 
-/* A lit arc segment: soft halo behind, then its body. */
-static void lit_arc(float cx, float cy, float r0, float r1, float a0, float a1, DWORD body, DWORD rim,
-                    DWORD glow, float ui) {
-    static const float spread[3] = {3, 7, 12};
-    for (int g = 0; g < 3; g++) {
-        DWORD a = ((glow >> 24) >> g) << 24;
-        arc(L_BG, cx, cy, r0 - spread[g] * ui, r1 + spread[g] * ui, a0, a1, (glow & 0x00FFFFFF) | a);
+/* Shapes with rounded corners: the shape inset by r, drawn again shifted
+   by r in 16 directions (a disc swept around it). The colour must be opaque,
+   or the copies show where they overlap. */
+static const float g_ring16[16][2] = {
+    {1, 0}, {0.924f, 0.383f}, {0.707f, 0.707f}, {0.383f, 0.924f}, {0, 1}, {-0.383f, 0.924f},
+    {-0.707f, 0.707f}, {-0.924f, 0.383f}, {-1, 0}, {-0.924f, -0.383f}, {-0.707f, -0.707f},
+    {-0.383f, -0.924f}, {0, -1}, {0.383f, -0.924f}, {0.707f, -0.707f}, {0.924f, -0.383f}};
+
+/* A convex quad (xy: 4 corners in order) with its edges moved in by r. */
+static void inset_quad(const float *xy, float r, float *out) {
+    float area = 0;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        area += xy[2 * i] * xy[2 * j + 1] - xy[2 * j] * xy[2 * i + 1];
     }
-    arc(L_FG, cx, cy, r0, r1, a0, a1, body);
-    (void)rim; /* a lighter rim read as dots at the slices' ends */
+    float sign = area > 0 ? 1.0f : -1.0f;
+    float px[4], py[4], dx[4], dy[4]; /* each edge, moved in */
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        float ex = xy[2 * j] - xy[2 * i], ey = xy[2 * j + 1] - xy[2 * i + 1], l = sqrtf(ex * ex + ey * ey);
+        if (l < 1e-4f) l = 1e-4f;
+        float nx = -ey / l * sign, ny = ex / l * sign; /* inward normal */
+        px[i] = xy[2 * i] + nx * r, py[i] = xy[2 * i + 1] + ny * r, dx[i] = ex, dy[i] = ey;
+    }
+    for (int i = 0; i < 4; i++) { /* corner i: edges i-1 and i meet */
+        int h = (i + 3) % 4;
+        float den = dx[h] * dy[i] - dy[h] * dx[i];
+        float t = fabsf(den) < 1e-6f ? 0 : ((px[i] - px[h]) * dy[i] - (py[i] - py[h]) * dx[i]) / den;
+        out[2 * i] = px[h] + dx[h] * t, out[2 * i + 1] = py[h] + dy[h] * t;
+    }
+}
+
+static void rounded_quad(int layer, const float *xy, float r, DWORD c) {
+    float in[8], moved[8];
+    inset_quad(xy, r, in);
+    quad(layer, in, c);
+    for (int k = 0; k < 16; k++) {
+        for (int q = 0; q < 4; q++)
+            moved[2 * q] = in[2 * q] + g_ring16[k][0] * r, moved[2 * q + 1] = in[2 * q + 1] + g_ring16[k][1] * r;
+        quad(layer, moved, c);
+    }
+}
+
+/* A ring segment with rounded corners. */
+static void rounded_arc(int layer, float cx, float cy, float r0, float r1, float a0, float a1, float r, DWORD c) {
+    float d = r / ((r0 + r1) * 0.5f);
+    if (a1 - a0 <= 2 * d) return;
+    for (int k = -1; k < 16; k++) {
+        float ox = k < 0 ? 0 : g_ring16[k][0] * r, oy = k < 0 ? 0 : g_ring16[k][1] * r;
+        arc(layer, cx + ox, cy + oy, r0 + r, r1 - r, a0 + d, a1 - d, c);
+    }
+}
+
+/* One zone of the gauge, a0 to a1, lit up to a_lit: one solid glowing arc
+   once full; while filling, slanted stripes up to a_lit like the power
+   bar's; a faint dotted line where it is empty. */
+static void gauge_zone(float cx, float cy, float r0, float r1, float a0, float a1, float a_lit, DWORD body,
+                       DWORD glow, DWORD dots, float ui) {
+    float rr = 3 * ui, rm = (r0 + r1) * 0.5f;
+    static const float spread[3] = {3, 7, 12};
+    if (a_lit >= a1 - 1e-3f) {
+        for (int g = 0; g < 3; g++)
+            arc(L_BG, cx, cy, r0 - spread[g] * ui, r1 + spread[g] * ui, a0, a1,
+                (glow & 0x00FFFFFF) | (((glow >> 24) >> g) << 24));
+        rounded_arc(L_FG, cx, cy, r0, r1, a0, a1, rr, body);
+        return;
+    }
+    const float w = 13 * ui / rm, pitch = 22 * ui / rm, slant = 9 * ui / rm;
+    int stripes = (int)((a1 - a0 - w - slant) / pitch) + 1;
+    for (int k = 0; k < stripes; k++) {
+        float s0 = a0 + pitch * k, s1 = s0 + w;
+        if (s1 + slant <= a_lit) {
+            /* inner edge s0..s1, outer edge shifted on by the slant */
+            float xy[8] = {cx + cosf(s0) * r0, cy + sinf(s0) * r0, cx + cosf(s0 + slant) * r1, cy + sinf(s0 + slant) * r1,
+                           cx + cosf(s1 + slant) * r1, cy + sinf(s1 + slant) * r1, cx + cosf(s1) * r0, cy + sinf(s1) * r0};
+            float mx = (xy[0] + xy[2] + xy[4] + xy[6]) / 4, my = (xy[1] + xy[3] + xy[5] + xy[7]) / 4, halo[8];
+            for (int q = 0; q < 8; q += 2)
+                halo[q] = mx + (xy[q] - mx) * 1.6f, halo[q + 1] = my + (xy[q + 1] - my) * 1.6f;
+            quad(L_BG, halo, glow);
+            rounded_quad(L_FG, xy, rr, body);
+        } else {
+            /* the empty path: a dot under each stripe's place */
+            float a = s0 + (w + slant) * 0.5f, d = 2.5f * ui;
+            float x = cx + cosf(a) * rm, y = cy + sinf(a) * rm;
+            float xy[8] = {x - d, y - d, x + d, y - d, x + d, y + d, x - d, y + d};
+            quad(L_FG, xy, dots);
+        }
+    }
 }
 
 static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
@@ -1319,28 +1397,17 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
         rpm = has ? e.rpm : 0;
         revs = rpm > 1000 ? rpm : 1000;
     }
-    float top = ceilf((max_rpm + 500) / 1000.0f) * 1000.0f;
+    float top = max_rpm; /* the rev limiter: the red zone fills when the engine hits it */
     float red = max_rpm * 0.9f;
     float lit = clampf(rpm / top, 0, 1);
 
-    /* Up to the red line: thin slices with small gaps, lit up to the revs;
-       past it one continuous red arc, like the power bar's notches and its
-       full bar. */
-    float t_red = clampf(red / top, 0, 1), a_red = A0 + SWEEP * t_red;
-    const float PITCH = 0.13f, SLICE = 0.095f; /* radians per slice and of it */
-    int slices = (int)((a_red - A0) / PITCH);
-    float a_lit = A0 + SWEEP * lit;
-    for (int k = 0; k < slices; k++) {
-        float a0 = A0 + PITCH * k + (PITCH - SLICE) * 0.5f, a1 = a0 + SLICE;
-        if (a_lit >= a1)
-            lit_arc(cx, cy, R - band, R, a0, a1, C_SEG, C_SEG_HI, COL(47, 211, 245, 70), ui);
-        else
-            arc(L_FG, cx, cy, R - band, R, a0, a1, C_SEG_OFF);
-    }
-    float r0 = A0 + PITCH * slices + 0.01f;
-    arc(L_FG, cx, cy, R - band, R, r0, A0 + SWEEP, C_RED_OFF);
-    if (a_lit > r0)
-        lit_arc(cx, cy, R - band, R, r0, a_lit, C_RED_ON, COL(255, 190, 190, 255), COL(244, 63, 70, 70), ui);
+    /* Two zones, blue to the red line and red to the limiter, each filling
+       in stripes and turning solid once full, like the power bar */
+    float a_red = A0 + SWEEP * clampf(red / top, 0, 1), a_lit = A0 + SWEEP * lit, gap = 0.035f;
+    gauge_zone(cx, cy, R - band, R, A0, a_red - gap * 0.5f, a_lit, COL(47, 211, 245, 255), COL(47, 211, 245, 30),
+               COL(47, 211, 245, 90), ui);
+    gauge_zone(cx, cy, R - band, R, a_red + gap * 0.5f, A0 + SWEEP, a_lit >= A0 + SWEEP * 0.995f ? A0 + SWEEP : a_lit,
+               COL(244, 63, 70, 255), COL(244, 63, 70, 36), COL(244, 63, 70, 110), ui);
 
     /* The frame: a thin offset arc outside, a shorter one inside */
     arc(L_FG, cx, cy, R + 7 * ui, R + 9 * ui, A0, A0 + SWEEP, COL(47, 211, 245, 120));
