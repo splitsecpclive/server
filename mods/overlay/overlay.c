@@ -188,8 +188,8 @@ static int read_progress(Progress *out, int max) {
 #define ENGINE_STATES 0x00D8CD50u
 #define ENGINE_STRIDE 0x7C8u
 typedef struct {
-    int gear, gears;
-    float rpm, shift_rpm, max_rpm;
+    int gear, gears, shown; /* shown: the gear as heard, counting top-gear loops */
+    float rpm, shift_rpm, max_rpm, input, band_low, band_high;
 } Engine;
 
 static int read_engine(float mph, Engine *e) {
@@ -208,7 +208,10 @@ static int read_engine(float mph, Engine *e) {
     e->gears = (int)word(base + 0x33C);
     e->gear = (int)word(base + 0x698);
     if (e->gears < 1 || e->gears > 7 || e->gear < 1 || e->gear > e->gears) return 0;
-    if (!peek(base + 0x684, &e->rpm, 4) || !peek(base + 0x6B4, &e->shift_rpm, 4)) return 0;
+    if (!peek(base + 0x684, &e->rpm, 4) || !peek(base + 0x6B4, &e->shift_rpm, 4) ||
+        !peek(base + 0x758, &e->input, 4) || !peek(base + 0x6C4, &e->band_low, 4) ||
+        !peek(base + 0x6C8, &e->band_high, 4))
+        return 0;
     if (!isfinite(e->rpm) || e->rpm < 0 || e->rpm > 20000) return 0;
     e->max_rpm = 0;
     for (int g = 1; g <= e->gears; g++) {
@@ -218,6 +221,19 @@ static int read_engine(float mph, Engine *e) {
     }
     if (e->max_rpm < 3000) e->max_rpm = 6000;
     if (e->rpm > e->max_rpm) e->max_rpm = e->rpm;
+
+    /* Past the top of the last gear's band the sound shifts up again without
+       a new gear: the gear-up callback (0x85EF00) takes the band's width off
+       its speed input and keeps the gear number. Count those loops, so the
+       gear shown is the one heard (a 4-gear set gives 5, 6, ... at speed). */
+    static int loops, last_gear;
+    static float last_input;
+    float width = e->band_high - e->band_low;
+    if (e->gear < e->gears) loops = 0;
+    else if (last_gear == e->gears && width > 1 && last_input - e->input > width * 0.6f) loops++;
+    last_gear = e->gear;
+    last_input = e->input;
+    e->shown = e->gear + loops;
     return 1;
 }
 
@@ -1250,10 +1266,10 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
 
     /* Gear: R when rolling backwards, flashing red at the shift point */
     float along = dot3(you->vel, you->rot[2]);
-    int shift = has && e.gear < e.gears && e.rpm >= e.shift_rpm * 0.97f;
+    int shift = has && e.rpm >= e.shift_rpm * 0.97f; /* the top gear shifts too: it loops */
     int blink = (GetTickCount64() / 120) & 1;
     if (along < -1.0f) snprintf(buf, sizeof buf, "R");
-    else if (has) snprintf(buf, sizeof buf, "%d", e.gear);
+    else if (has) snprintf(buf, sizeof buf, "%d", e.shown);
     else snprintf(buf, sizeof buf, "-");
     float gs = 120 * ui;
     glow_text(cx - text_width(gs, buf) * 0.5f, cy - gs * 0.78f, gs, shift && blink ? C_RED : C_WHITE,
@@ -1284,7 +1300,7 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
         snprintf(buf, sizeof buf, "SLIP %.1f DEG", angle);
         bar(x, y + 40 * ui, w, ui, buf, angle / 60.0f, you->drifting ? C_DRIFT : C_WHITE, 1);
         if (has) {
-            snprintf(buf, sizeof buf, "%.0f RPM  %d/%d", e.rpm, e.gear, e.gears);
+            snprintf(buf, sizeof buf, "%.0f RPM  %d/%d (+%d)", e.rpm, e.gear, e.gears, e.shown - e.gear);
             text(x, y + 84 * ui, 20 * ui, C_LABEL, buf);
         }
     }

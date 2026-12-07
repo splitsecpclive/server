@@ -217,6 +217,18 @@ braking; over three minutes of racing it went 1 → 4 and back down to 2. The
 other seven entries (AI cars) stayed in gear 1 and did not change: only the
 player's engine runs the gearbox. Reverse is not represented here.
 
+**Top gear loops.** There is no gear past the count, yet the sound keeps
+shifting up: when the speed input reaches the top of the last gear's band,
+the gear-up callback (`0x85EF00`, its branch for gear ≥ count) plays an
+upshift (`+0x650` goes 0 → 1) and takes the band's width (`[+0x74C] -
+[+0x6C4]`, 34.5 on that car) off its speed fields (`+0x474`, `+0x74C`,
+`+0x750`, `+0x758`, `+0x7AC`), keeping the gear at the count. Over 45 s of
+racing a 4-gear set did that three times (heard as 5th, then 5th and 6th
+after a downshift), the speed input dropping 129.9 → 95.4 each time. The
+input is not plain road speed (it runs ahead of it under load): one loop came
+at 81 mph, another at 100. The overlay counts these loops to show the gear
+as heard.
+
 The engine sound's player objects (`Audio::Tonic::Grain::Playback::
 cPlaybackEnginePlayer`, vtable `0xC32278`, four of them for the nearest cars)
 smooth a target RPM at `+0x20` into `+0x298` for the grain playback
