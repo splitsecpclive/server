@@ -182,6 +182,22 @@ static int read_progress(Progress *out, int max) {
             !peek(laps + 0xBC, &p->time, 4))
             p->laps = -1;
     }
+    /* The local player's own cLaps can hold 0xDEADBEEF for the lap count
+       and garbage for the timer (seen online, 2026-12-07): take the race's
+       lap count, and the longest timer, from the cars that have them. */
+    int total = 0;
+    float longest = 0;
+    for (DWORD i = 0; i < n; i++) {
+        if (out[i].laps < 0) continue;
+        if (out[i].total_laps > 0 && out[i].total_laps < 100) total = out[i].total_laps;
+        if (isfinite(out[i].time) && out[i].time > longest && out[i].time < 100000.0f) longest = out[i].time;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        if (out[i].laps < 0) continue;
+        if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
+        if (!isfinite(out[i].time) || out[i].time < 0 || out[i].time >= 100000.0f) out[i].time = longest;
+        if (out[i].laps > 99) out[i].laps = -1;
+    }
     return (int)n;
 }
 
@@ -1479,8 +1495,8 @@ static int race_running(const Car *you) {
         if (running) {
             Progress progress[16];
             int n = read_progress(progress, 16);
-            if (you->slot < n && progress[you->slot].total_laps > 0 &&
-                progress[you->slot].laps >= progress[you->slot].total_laps)
+            int total = you->slot < n ? progress[you->slot].total_laps : 0;
+            if (total > 0 && progress[you->slot].laps >= total)
                 running = 0; /* finished: the results screen */
         }
     }
