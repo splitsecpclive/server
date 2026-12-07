@@ -95,10 +95,15 @@ Creating `build\x86\capture.request` makes the overlay save the next finished
 frame (with the overlay) to `build\x86\capture.bmp`, which works while the
 game is in exclusive fullscreen.
 
-The text uses the game's own HUD font, PositecBold-Italic, read from a
-Scaleform font library (`make_data.py --gfx`; by default the Hungarian
-translation's copy in `D:/Git/WentTheFox/SplitSecondMagyaritas/res`, the
-originals being in `data/resident.ark`).
+The text uses the game's own HUD font, PositecBold-Italic, read from the
+game's memory: the DLL finds the font object the game loaded
+(`docs/game-internals.md`, "Fonts"), decodes the outlines of its ASCII
+glyphs and draws them into an atlas itself, on its own thread at injection
+(and again at a race's start if the game had not loaded it yet). No game
+file is read or shipped. Until then, `overlay-font.bin` stands in if present
+(`make_data.py --gfx` draws it from a Scaleform font library; by default the
+Hungarian translation's copy in `D:/Git/WentTheFox/SplitSecondMagyaritas/res`);
+without either there is no text.
 
 ## How it hooks
 

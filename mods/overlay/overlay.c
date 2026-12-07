@@ -13,8 +13,10 @@
  * field of view), so they sit on the real road if the projection is exact.
  * The map panel is a top-down view centred on you, the camera's heading up.
  *
+ * Text is drawn in the game's own HUD font, read from the game's memory
+ * (game_font()); overlay-font.bin, if present, stands in until it is found.
  * Data files, next to the DLL (make_data.py writes them):
- *   overlay-font.bin   glyph atlas (required for text)
+ *   overlay-font.bin   glyph atlas (optional, see above)
  *   overlay-track.bin  track centreline in game coordinates (optional)
  * Log: overlay.log next to the DLL.
  *
@@ -337,11 +339,13 @@ static void line(int layer, float x0, float y0, float x1, float y1, float width,
 
 /* ---- Text ---------------------------------------------------------------- */
 
-static struct {
+typedef struct {
     int cell_w, cell_h, cols, rows, w, h, pad;
     WORD advance[95];
     BYTE *alpha;
-} g_font;
+} Font;
+static Font g_font, g_game_atlas; /* g_game_atlas: filled by game_font_thread */
+static volatile LONG g_game_font; /* 0 not tried, 1 searching, 2 found, 3 not found, 4 in use */
 static IDirect3DTexture9 *g_texture;
 static IDirect3DDevice9 *g_texture_device;
 
@@ -390,7 +394,295 @@ static void load_font(void) {
     say("font: cells %dx%d, atlas %dx%d", g_font.cell_w, g_font.cell_h, g_font.w, g_font.h);
 }
 
+/* ---- The game's own font, from its memory -------------------------------
+
+   The game's Scaleform fonts are objects with the vtable GAME_FONT_VTABLE,
+   one per loaded font (found 2026-12-07; docs/game-internals.md, "Fonts"):
+     +0x10 ascent, +0x14 descent, +0x18 leading (floats, 1024 units an em)
+     +0x20 the name (char *)
+     +0x28 glyphs (pointer array), +0x2C their count
+     +0x34 code table: u32 count, u32 mask, then mask+1 entries of
+           {s32 next (-2 empty), u16 code, u16 glyph}
+     +0x38 per glyph 12 bytes: f32 advance (em/1024), then the bounds
+   A glyph object holds at +0x30 a pointer to its outline, a SWF DefineFont3
+   shape (twentieths of the em/1024 units) after a 2-byte header, 3 bytes
+   if the first byte has bit 3 set. Every ASCII glyph of PositecBold-Italic
+   matched the font file byte for byte. */
+
+#define GAME_FONT_VTABLE 0x00C3CA7Cu
+#define GAME_FONT_NAME "PositecBold-Italic"
+#define ATLAS_SIZE 64 /* em height (ascent + descent) of a cell, pixels */
+
+typedef struct {
+    const BYTE *p;
+    size_t bit, bits;
+    int bad;
+} Bits;
+
+static unsigned bits_u(Bits *b, int n) {
+    unsigned v = 0;
+    for (int i = 0; i < n; i++) {
+        if (b->bit >= b->bits) {
+            b->bad = 1;
+            return 0;
+        }
+        v = v << 1 | (b->p[b->bit >> 3] >> (7 - (b->bit & 7)) & 1);
+        b->bit++;
+    }
+    return v;
+}
+
+static int bits_s(Bits *b, int n) {
+    unsigned v = bits_u(b, n);
+    return n && v >> (n - 1) ? (int)v - (1 << n) : (int)v;
+}
+
+typedef struct {
+    float x0, y0, x1, y1;
+} Edge;
+
+typedef struct {
+    Edge *e;
+    int n, cap;
+} Edges;
+
+static void edge_add(Edges *es, float x0, float y0, float x1, float y1) {
+    if (y0 == y1) return;
+    if (es->n == es->cap) {
+        int cap = es->cap ? es->cap * 2 : 256;
+        Edge *e = (Edge *)realloc(es->e, cap * sizeof *e);
+        if (!e) return;
+        es->e = e;
+        es->cap = cap;
+    }
+    es->e[es->n++] = (Edge){x0, y0, x1, y1};
+}
+
+/* A glyph's outline as closed edges, in pixels: (ox, oy) is the origin on
+   the baseline, k pixels per shape unit. */
+static int glyph_edges(const BYTE *shape, size_t len, float ox, float oy, float k, Edges *es) {
+    Bits b = {shape, 0, len * 8, 0};
+    int fill_bits = (int)bits_u(&b, 4), line_bits = (int)bits_u(&b, 4);
+    float x = 0, y = 0, sx = 0, sy = 0;
+    int open = 0;
+    for (int guard = 0; guard < 4096 && !b.bad; guard++) {
+        if (!bits_u(&b, 1)) {
+            unsigned flags = bits_u(&b, 5);
+            if (!flags) break;
+            if (flags & 1) {
+                int n = (int)bits_u(&b, 5);
+                if (open) edge_add(es, ox + x * k, oy + y * k, ox + sx * k, oy + sy * k);
+                x = sx = (float)bits_s(&b, n);
+                y = sy = (float)bits_s(&b, n);
+                open = 1;
+            }
+            if (flags & 2) bits_u(&b, fill_bits);
+            if (flags & 4) bits_u(&b, fill_bits);
+            if (flags & 8) bits_u(&b, line_bits);
+            if (flags & 16) return 0; /* new styles: never in a font */
+        } else if (bits_u(&b, 1)) { /* straight */
+            int n = (int)bits_u(&b, 4) + 2;
+            float nx = x, ny = y;
+            if (bits_u(&b, 1)) {
+                nx += (float)bits_s(&b, n);
+                ny += (float)bits_s(&b, n);
+            } else if (bits_u(&b, 1)) {
+                ny += (float)bits_s(&b, n);
+            } else {
+                nx += (float)bits_s(&b, n);
+            }
+            edge_add(es, ox + x * k, oy + y * k, ox + nx * k, oy + ny * k);
+            x = nx;
+            y = ny;
+        } else { /* quadratic */
+            int n = (int)bits_u(&b, 4) + 2;
+            float cx = x + (float)bits_s(&b, n), cy = y + (float)bits_s(&b, n);
+            float ax = cx + (float)bits_s(&b, n), ay = cy + (float)bits_s(&b, n);
+            float px = x, py = y;
+            for (int i = 1; i <= 8; i++) {
+                float t = i / 8.0f, u = 1 - t;
+                float qx = u * u * x + 2 * u * t * cx + t * t * ax, qy = u * u * y + 2 * u * t * cy + t * t * ay;
+                edge_add(es, ox + px * k, oy + py * k, ox + qx * k, oy + qy * k);
+                px = qx;
+                py = qy;
+            }
+            x = ax;
+            y = ay;
+        }
+    }
+    if (open) edge_add(es, ox + x * k, oy + y * k, ox + sx * k, oy + sy * k);
+    return !b.bad;
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float d = *(const float *)a - *(const float *)b;
+    return (d > 0) - (d < 0);
+}
+
+/* Even-odd fill of the edges into an alpha image: 8 rows a pixel, exact
+   coverage across. */
+static void fill_edges(const Edges *es, BYTE *alpha, int stride, int w, int h) {
+    enum { SUB = 8 };
+    float *cover = (float *)calloc((size_t)w, sizeof *cover);
+    float *xs = (float *)malloc((size_t)(es->n + 1) * sizeof *xs);
+    if (!cover || !xs) {
+        free(cover);
+        free(xs);
+        return;
+    }
+    for (int py = 0; py < h; py++) {
+        memset(cover, 0, (size_t)w * sizeof *cover);
+        for (int sub = 0; sub < SUB; sub++) {
+            float y = py + (sub + 0.5f) / SUB;
+            int n = 0;
+            for (int i = 0; i < es->n; i++) {
+                const Edge *e = &es->e[i];
+                if ((e->y0 <= y) != (e->y1 <= y))
+                    xs[n++] = e->x0 + (y - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
+            }
+            qsort(xs, (size_t)n, sizeof *xs, cmp_float);
+            for (int i = 0; i + 1 < n; i += 2) {
+                float a = xs[i] < 0 ? 0 : xs[i], z = xs[i + 1] > w ? (float)w : xs[i + 1];
+                for (int px = (int)a; px < w && px < z; px++) {
+                    float l = px > a ? (float)px : a, r = px + 1 < z ? (float)(px + 1) : z;
+                    if (r > l) cover[px] += (r - l) / SUB;
+                }
+            }
+        }
+        for (int px = 0; px < w; px++) {
+            float c = cover[px] > 1 ? 1 : cover[px];
+            alpha[py * stride + px] = (BYTE)(c * 255 + 0.5f);
+        }
+    }
+    free(cover);
+    free(xs);
+}
+
+static int power_of_two(int n) {
+    int p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+/* The game's font object, or 0: a scan of the game's writable memory. */
+static DWORD find_game_font(void) {
+    MEMORY_BASIC_INFORMATION mbi;
+    for (BYTE *a = (BYTE *)0x10000; a < (BYTE *)0x7FFF0000; a = (BYTE *)mbi.BaseAddress + mbi.RegionSize) {
+        if (!VirtualQuery(a, &mbi, sizeof mbi)) break;
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.Protect != PAGE_READWRITE) continue;
+        const DWORD *p = (const DWORD *)mbi.BaseAddress;
+        size_t n = mbi.RegionSize / 4;
+        __try {
+            for (size_t i = 0; i + 20 <= n; i++) {
+                if (p[i] != GAME_FONT_VTABLE) continue;
+                char name[sizeof GAME_FONT_NAME];
+                if (peek(p[i + 8], name, sizeof name) && memcmp(name, GAME_FONT_NAME, sizeof name) == 0)
+                    return (DWORD)(UINT_PTR)&p[i];
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return 0;
+}
+
+/* Draws the game font's ASCII glyphs into an atlas laid out like
+   overlay-font.bin's (make_data.py's font_atlas). */
+static int load_game_font(void) {
+    DWORD font = find_game_font();
+    if (!font) return 0;
+    float ascent = 0, descent = 0;
+    DWORD glyphs = word(font + 0x28), count = word(font + 0x2C), table = word(font + 0x34),
+          advances = word(font + 0x38);
+    if (!peek(font + 0x10, &ascent, 4) || !peek(font + 0x14, &descent, 4) || !(ascent > 0) ||
+        !(descent >= 0) || ascent + descent > 1e5f || !count || count > 0xFFFF)
+        return 0;
+    DWORD mask = word(table + 4);
+    if (mask > 0xFFFF) return 0;
+    int index[95];
+    float advance[95];
+    for (int c = 0; c < 95; c++) index[c] = -1;
+    for (DWORD e = 0; e <= mask; e++) {
+        struct {
+            int next;
+            WORD code, glyph;
+        } entry;
+        if (!peek(table + 8 + 8 * e, &entry, 8)) return 0;
+        if (entry.next != -2 && entry.code >= 32 && entry.code < 127 && entry.glyph < count)
+            index[entry.code - 32] = entry.glyph;
+    }
+    float scale = ATLAS_SIZE / (ascent + descent), widest = 0; /* pixels per em/1024 unit */
+    for (int c = 0; c < 95; c++) {
+        advance[c] = 0;
+        if (index[c] >= 0 && peek(advances + 12 * (DWORD)index[c], &advance[c], 4) && advance[c] > widest &&
+            advance[c] < 1e5f)
+            widest = advance[c];
+    }
+    int pad = ATLAS_SIZE / 4, cell_w = (int)(widest * scale) + 2 * pad, cell_h = ATLAS_SIZE + 2;
+    int cols = 16, rows = 6, w = power_of_two(cols * cell_w), h = power_of_two(rows * cell_h);
+    BYTE *alpha = (BYTE *)calloc((size_t)w * h, 1);
+    if (!alpha) return 0;
+    Edges es = {0};
+    int drawn = 0;
+    for (int c = 0; c < 95; c++) {
+        DWORD glyph, shape;
+        BYTE buf[4096];
+        if (index[c] < 0 || !(glyph = word(glyphs + 4 * (DWORD)index[c])) || !(shape = word(glyph + 0x30)) ||
+            !peek(shape, buf, 3))
+            continue;
+        DWORD head = buf[0] & 8 ? 3 : 2;
+        size_t len = sizeof buf;
+        while (len > 64 && !peek(shape + head, buf, len)) len /= 2; /* near the end of a block */
+        if (len <= 64 && !peek(shape + head, buf, len)) continue;
+        es.n = 0;
+        if (!glyph_edges(buf, len, (float)pad, 1 + ascent * scale, scale / 20, &es)) continue;
+        fill_edges(&es, alpha + (c / cols * cell_h) * w + c % cols * cell_w, w, cell_w, cell_h);
+        drawn++;
+    }
+    free(es.e);
+    if (drawn < 90) {
+        say("game font: only %d of 95 glyphs drawn, not used", drawn);
+        free(alpha);
+        return 0;
+    }
+    Font *f = &g_game_atlas;
+    f->cell_w = cell_w;
+    f->cell_h = cell_h;
+    f->cols = cols;
+    f->rows = rows;
+    f->w = w;
+    f->h = h;
+    f->pad = pad;
+    for (int c = 0; c < 95; c++) f->advance[c] = (WORD)(advance[c] * scale + 0.5f);
+    f->alpha = alpha;
+    say("font: %s from the game's memory (%p), %d glyphs, cells %dx%d, atlas %dx%d", GAME_FONT_NAME,
+        (void *)(UINT_PTR)font, drawn, cell_w, cell_h, w, h);
+    return 1;
+}
+
+static DWORD WINAPI game_font_thread(LPVOID unused) {
+    (void)unused;
+    InterlockedExchange(&g_game_font, load_game_font() ? 2 : 3);
+    return 0;
+}
+
+/* Looks for the game's font on its own thread: at injection, and again at a
+   race's start if it was not there yet (the game loads its fonts early). */
+static void want_game_font(void) {
+    if (InterlockedCompareExchange(&g_game_font, 1, 0) != 0 && InterlockedCompareExchange(&g_game_font, 1, 3) != 3)
+        return;
+    HANDLE t = CreateThread(NULL, 0, game_font_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_game_font, 3);
+}
+
 static void ensure_texture(IDirect3DDevice9 *device) {
+    /* The game's font, once found, replaces overlay-font.bin's atlas here, on
+       the thread that draws. */
+    if (InterlockedCompareExchange(&g_game_font, 4, 2) == 2) {
+        if (g_texture) IDirect3DTexture9_Release(g_texture);
+        g_font = g_game_atlas; /* overlay-font.bin's atlas, if loaded, is left (small) */
+        g_texture = NULL;
+    }
     if (!g_font.alpha || (g_texture && g_texture_device == device)) return;
     /* A texture from another device is leaked rather than released here. */
     g_texture = NULL;
@@ -1506,6 +1798,7 @@ static int race_running(const Car *you) {
         }
     }
     if (running != was) say("race %s", running ? "running: HUD on" : "not running: HUD hidden");
+    if (running && !was) want_game_font();
     was = running;
     return running;
 }
@@ -1976,6 +2269,7 @@ static void unhook(void) {
 static DWORD WINAPI install(LPVOID unused) {
     (void)unused;
     load_font();
+    want_game_font();
     load_track();
     HWND window = CreateWindowExA(0, "STATIC", "overlay", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL,
                                   NULL, NULL, NULL);

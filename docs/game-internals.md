@@ -415,3 +415,27 @@ boxes up, 66 ms put them a car's length ahead.
   would replace the reconstructed tile chain in `track-reconstruction.md`.
 - Whether the drift thresholds differ between cars, and where the game
   stores them.
+
+## Fonts
+
+The game's Scaleform fonts stay in memory after loading, one object each
+with the vtable `0x00C3CA7C` (found 2026-12-07 from the name
+`PositecBold-Italic`; checked against the font file of the Hungarian
+translation project, every ASCII glyph identical):
+
+| Offset | Contents |
+|---|---|
+| `+0x10`, `+0x14`, `+0x18` | ascent, descent, leading (floats, em = 1024; PositecBold-Italic 962, 214, 152) |
+| `+0x20` | name (`char *`) |
+| `+0x28`, `+0x2C` | glyph objects (pointer array) and their count (820 for PositecBold-Italic) |
+| `+0x34` | code table: `u32` count, `u32` mask, then mask + 1 entries `{s32 next (-2 empty), u16 code, u16 glyph}` |
+| `+0x38` | 12 bytes per glyph: `f32` advance (em = 1024), then `s16` left, top, `u16` width, height of its bounds (shape units) |
+| `+0x44` | another table of the same kind, 0x277 entries (kerning, assumed) |
+
+A glyph object (vtable `0x00C3BF34`) holds at `+0x30` a pointer to its
+outline: a 2-byte header (3 bytes when the first byte has bit 3 set),
+then a SWF DefineFont3 shape in twentieths of the em = 1024 units. The
+fonts present in a lobby: PositecBold-Italic, Positec-Italic, Arial, the
+HelveticaNeueLT W1G family and the `$`-prefixed symbolic names (`$HudFontB`,
+`$MessageFont`, ...), several of these more than once.
+
