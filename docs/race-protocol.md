@@ -244,10 +244,10 @@ not the power meter. Its 16 bytes (offset 6 on):
 | Bytes | Field | Status |
 |---|---|---|
 | 0–3 | a clock written at each lap and at the finish; finish gaps between cars match real time in microseconds (1.47 M for 1.5 s, 4.3 M for 4.0 s) | Likely |
-| 4–7 | changes with the lap, nearly equal across cars at the finish | |
-| 8, bits 5–7 (and on into 9?) | the car's takedowns: three pairs of takedowns matched three pairs of steps, gaps within 0.5 s | Confirmed |
+| 4–7 | changes when a car crosses the line; the same in all eight cars at the finish (`f4e4d661`, seen 2026-12-08). The low nibble of byte 4 went from 3 to 4 for every car at the end of lap 1, so the fields are packed in bits, not bytes | |
+| 8, bits 5–7 | the car's takedowns: three pairs of takedowns matched three pairs of steps, gaps within 0.5 s; in a second race one car went 3, 5, 6, 7 with its takedown events (2026-12-08), the 7th a takedown event of kind 0 rather than 2 or 4 | Confirmed |
 | 8, bits 0–4 | 3 or 4 | |
-| 9 | a second small counter | |
+| 9 | a second small counter: became 2 at that kind-0 takedown | |
 
 Joining a race also sends player names, car model names, lobby settings as
 `KEY=value` text and station addresses.
@@ -261,6 +261,10 @@ the next race, but never called `LaunchSession`. The server opens a match row
 (and its replay) on that call, so the race went unrecorded. Since then the
 server also opens it when a second player joins a game lobby that has none. In the new host's
 race the even cars were its own.
+
+The station that hosts is `0x00C00001` and the other `0x00C00002`, whichever
+machine hosts (both ways seen). A station's player car has the game mode
+handle `0x08400001`; its AI cars `0x084001xx`, not in car order.
 
 Not found yet: the power play meter, and lap and finish times. A complete race
 was searched for the times on its results screen, and no server call was seen in
