@@ -55,11 +55,16 @@ pub struct MatchInfo {
 }
 
 /// One car update, as the replay viewer needs it: which car, where it was and
-/// what it was doing. The velocity in the packet is not decoded yet.
+/// what it was doing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarSample {
     pub object: u32,
     pub position: [f32; 3],
+    /// Metres a second, in the same frame as the position: the first three of
+    /// the six 10-bit floats packed into the u64 at state bytes 6-13 (verified
+    /// against the game's memory, `docs/race-protocol.md`). Each has a 5-bit
+    /// mantissa, so it is only good to about 3%.
+    pub velocity: [f32; 3],
     pub clock: u16,
     pub steering: u8,
     pub place: u8,
@@ -106,14 +111,32 @@ fn bundle_cars(payload: &[u8], out: &mut Vec<CarSample>) {
             half_to_f32(u16::from_le_bytes([message[8], message[9]])),
             half_to_f32(u16::from_le_bytes([message[10], message[11]])),
         ];
+        let motion = u64::from_le_bytes(message[12..20].try_into().unwrap_or([0; 8]));
+        let velocity = [0, 1, 2].map(|i| tiny_float((motion >> (10 * i)) as u16 & 0x3ff));
         out.push(CarSample {
             object,
             position,
+            velocity,
             clock: u16::from_le_bytes([message[24], message[25]]),
             steering: message[26],
             place: message[27],
             extra: message[28],
         });
+    }
+}
+
+/// The game's 10-bit float from the car state's motion field: sign, four
+/// exponent bits (bias 7) and five mantissa bits; exponent 15 with mantissa 30
+/// is infinity, 31 not a number.
+fn tiny_float(bits: u16) -> f32 {
+    let mantissa = f32::from(bits & 0x1f);
+    let exponent = i32::from((bits >> 5) & 0xf);
+    let sign = if bits & 0x200 != 0 { -1.0 } else { 1.0 };
+    match (exponent, bits & 0x1f) {
+        (15, 30) => sign * f32::INFINITY,
+        (15, 31) => f32::NAN,
+        (0, _) => sign * mantissa / 32.0 * 2f32.powi(-6),
+        _ => sign * (1.0 + mantissa / 32.0) * 2f32.powi(exponent - 7),
     }
 }
 
@@ -588,6 +611,9 @@ mod tests {
         car[6..8].copy_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
         car[8..10].copy_from_slice(&0x4000u16.to_le_bytes()); // 2.0
         car[10..12].copy_from_slice(&0xc200u16.to_le_bytes()); // -3.0
+                                                               // Velocity 12.5, -3.0 and 0.75 m/s as the game's 10-bit floats.
+        let motion: u64 = 338 | 784 << 10 | 208 << 20;
+        car[12..20].copy_from_slice(&motion.to_le_bytes());
         car[24..26].copy_from_slice(&0x1234u16.to_le_bytes());
         car[26] = 127;
         car[27] = 4;
@@ -597,6 +623,7 @@ mod tests {
             [CarSample {
                 object: 0x1234_5678,
                 position: [1.0, 2.0, -3.0],
+                velocity: [12.5, -3.0, 0.75],
                 clock: 0x1234,
                 steering: 127,
                 place: 4,

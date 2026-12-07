@@ -95,10 +95,10 @@ fn replay_csv(path: &str, cell: Option<f32>) -> io::Result<()> {
         None => replay::read(path),
     }
     .map_err(io::Error::other)?;
-    println!("match,time_ms,sender,car,x,y,z,steering,place,extra");
+    println!("match,time_ms,sender,car,x,y,z,steering,place,extra,clock,vx,vy,vz");
     for frame in replay.frames {
         println!(
-            "{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             replay.match_id,
             frame.time_ms,
             frame.sender,
@@ -108,7 +108,11 @@ fn replay_csv(path: &str, cell: Option<f32>) -> io::Result<()> {
             frame.position[2],
             frame.steering,
             frame.place,
-            frame.extra
+            frame.extra,
+            frame.clock,
+            frame.velocity[0],
+            frame.velocity[1],
+            frame.velocity[2]
         );
     }
     Ok(())

@@ -26,6 +26,10 @@ pub struct Frame {
     /// The game's object ID for the car.
     pub object: u32,
     pub position: [f32; 3],
+    /// Metres a second (`raceprotocol::CarSample::velocity`).
+    pub velocity: [f32; 3],
+    /// The sender's millisecond clock, 15 bits (the top bit is masked off).
+    pub clock: u16,
     pub steering: u8,
     pub place: u8,
     /// The last car-state byte, still not understood.
@@ -158,6 +162,8 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
                 sender,
                 object: sample.object,
                 position: sample.position,
+                velocity: sample.velocity,
+                clock: sample.clock & 0x7fff,
                 steering: sample.steering,
                 place: sample.place,
                 extra: sample.extra,
@@ -297,6 +303,8 @@ mod tests {
                 sender: 1,
                 object: 7,
                 position: [500.0, 0.0, 0.0],
+                velocity: [0.0; 3],
+                clock: 0,
                 steering: 127,
                 place: 1,
                 extra: 0,
@@ -306,6 +314,8 @@ mod tests {
                 sender: 1,
                 object: 7,
                 position: [-500.0, 0.0, 0.0],
+                velocity: [0.0; 3],
+                clock: 250,
                 steering: 127,
                 place: 1,
                 extra: 1,
