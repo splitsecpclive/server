@@ -153,6 +153,16 @@ for all eight cars (by speed).
 | speed in mph | `+0xF4C` |
 | slip angle in degrees (90 when stopped) | `+0xF58` |
 | drifting (byte, the game's own flag) | `+0xF88` |
+| bounding box in the car's frame, minimum x, y, z | `+0xF2C` |
+| bounding box, maximum x, y, z | `+0xF3C` |
+
+The bounding box is the same for every car of one model and differs between
+models (**Checked**, eight cars, three models): Musclecar_01 −1.095 to 1.087
+(x), −0.071 to 1.183 (y), −2.189 to 2.161 (z); Musclecar_03 the same width,
+up to 1.223 high and 2.238 long; Supercar_04 −1.17 to 1.162, −0.071 to 1.187,
+−2.049 to 2.303. Axes as the rotation rows (x left, y up, z nose), origin at
+the vehicle's position. Read as a bounding box from its shape and size; not
+yet compared with the Havok collision shape.
 
 Speed in mph is the vehicle's velocity × 2.237, so **the world units are
 metres**.
