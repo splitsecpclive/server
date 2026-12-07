@@ -229,6 +229,13 @@ input is not plain road speed (it runs ahead of it under load): one loop came
 at 81 mph, another at 100. The overlay counts these loops to show the gear
 as heard.
 
+**Car state.** The word at handling block `+0xF60` (the block that holds
+the speed at `+0xF4C`) is 7 while the car drives and 2 from a wreck until
+its respawn; `+0xF64` goes 29 → 17 and the floats at `+0xF6C`/`+0xF70` read
+−1.0 over the same span (one wreck, 2026-12-07). It stayed 7 while the car
+was held at the start. The pause menu of an online race changed nothing
+seen in `.data` or these blocks: the race goes on behind it.
+
 The engine sound's player objects (`Audio::Tonic::Grain::Playback::
 cPlaybackEnginePlayer`, vtable `0xC32278`, four of them for the nearest cars)
 smooth a target RPM at `+0x20` into `+0x298` for the grain playback

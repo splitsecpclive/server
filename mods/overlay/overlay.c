@@ -83,6 +83,7 @@ static DWORD word(DWORD address) {
 
 typedef struct {
     int slot, local, ai, handling, drifting;
+    int wrecked; /* handling block +0xF60: 7 driving, 2 from a wreck to the respawn */
     DWORD state;
     float steer, brake, accel;
     float pos[3];
@@ -136,9 +137,11 @@ static int read_cars(Car *cars, int max) {
         if (handling) {
             DWORD block = handling + HANDLING_STRIDE * slot;
             BYTE drifting;
+            int car_state = 0;
             if (peek(block + 0xF4C, &c->mph, 4) && peek(block + 0xF58, &c->slip, 4) &&
                 peek(block + 0xF88, &drifting, 1)) {
                 c->drifting = drifting != 0;
+                c->wrecked = peek(block + 0xF60, &car_state, 4) && car_state == 2;
                 c->handling = 1;
             }
             c->has_box = peek(block + 0xF2C, c->box_min, 12) && peek(block + 0xF3C, c->box_max, 12) &&
@@ -977,21 +980,6 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     }
 }
 
-/* Fades the vertices from `first` on in `layer` towards the edges of r: a
-   vignette, alpha scaled by a smoothstep over `fx`/`fy` pixels from each
-   side (both near a corner). */
-static void vignette(int layer, int first, RECT r, float fx, float fy) {
-    Layer *l = &g_layers[layer];
-    for (int i = first; i < l->n; i++) {
-        Vtx *o = &l->v[i];
-        float tx = clampf(fminf(o->x - r.left, r.right - o->x) / fx, 0, 1);
-        float ty = clampf(fminf(o->y - r.top, r.bottom - o->y) / fy, 0, 1);
-        float f = (tx * tx * (3 - 2 * tx)) * (ty * ty * (3 - 2 * ty));
-        DWORD a = (DWORD)((o->colour >> 24) * f);
-        o->colour = (o->colour & 0x00FFFFFF) | (a << 24);
-    }
-}
-
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
 static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
@@ -1001,8 +989,8 @@ static int g_map_heading_ok;
 
 static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
                       const Car *you) {
-    /* No panel: just the road, floating over the game, faded at the sides */
-    int first = g_layers[L_MAP].n;
+    /* No panel: just the road, floating over the game, faded at its sides
+       (draw_map_offscreen) */
     g_map_rect.left = (LONG)px;
     g_map_rect.top = (LONG)py;
     g_map_rect.right = (LONG)(px + pw);
@@ -1093,8 +1081,6 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     const float *t1[3] = {tip, bl, notch}, *t2[3] = {tip, notch, br};
     world_poly(&v, t1, 3, me);
     world_poly(&v, t2, 3, me);
-
-    vignette(L_MAP, first, g_map_rect, pw * 0.28f, ph * 0.32f);
 
     if (g_debug) {
         char buf[64];
@@ -1282,65 +1268,132 @@ static void bar(float x, float y, float w, float ui, const char *label, float va
     }
 }
 
-/* Bottom right: a rev gauge with the gear and speed in its middle. */
+/* Bottom right: a rev gauge in the style of the game's power bar: thick
+   glowing cyan segments on an arc, a thin offset frame, notches without
+   numbers, red past the red line and red stripes that light at the shift
+   point; the gear and speed in its middle. */
+#define C_SEG COL(47, 211, 245, 235)
+#define C_SEG_HI COL(190, 248, 255, 255)
+#define C_SEG_OFF COL(47, 211, 245, 38)
+#define C_RED_ON COL(244, 63, 70, 240)
+#define C_RED_OFF COL(244, 63, 70, 45)
+
+/* A lit arc segment: soft halo behind, body, a bright outer rim. */
+static void lit_arc(float cx, float cy, float r0, float r1, float a0, float a1, DWORD body, DWORD rim,
+                    DWORD glow, float ui) {
+    static const float spread[3] = {3, 7, 12};
+    for (int g = 0; g < 3; g++) {
+        DWORD a = ((glow >> 24) >> g) << 24;
+        arc(L_BG, cx, cy, r0 - spread[g] * ui, r1 + spread[g] * ui, a0, a1, (glow & 0x00FFFFFF) | a);
+    }
+    arc(L_FG, cx, cy, r0, r1, a0, a1, body);
+    arc(L_FG, cx, cy, r1 - 4 * ui, r1, a0, a1, rim);
+}
+
 static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
     if (!you) return;
     Engine e;
     int has = read_engine(you->mph, &e);
-    float cx = px + size * 0.5f, cy = py + size * 0.5f, R = size * 0.46f, band = 16 * ui;
+    float cx = px + size * 0.5f, cy = py + size * 0.5f, R = size * 0.44f, band = 24 * ui;
     const float A0 = 2.3562f, SWEEP = 4.7124f; /* from bottom left, clockwise, 270 degrees */
     char buf[32];
 
-    arc(L_BG, cx, cy, 0, R + 10 * ui, 0, 6.2832f, COL(6, 14, 26, 150));
-    arc(L_BG, cx, cy, R + 7 * ui, R + 10 * ui, A0, A0 + SWEEP, COL(47, 211, 245, 90));
-
-    float top = has ? ceilf((e.max_rpm + 500) / 1000.0f) * 1000.0f : 8000.0f;
-    float red = has ? e.max_rpm * 0.9f : 7000.0f;
-    arc(L_FG, cx, cy, R - band, R, A0, A0 + SWEEP, COL(255, 255, 255, 30));
-    arc(L_FG, cx, cy, R - band, R, A0 + SWEEP * red / top, A0 + SWEEP, COL(240, 48, 60, 110));
-    if (has) {
-        float f = clampf(e.rpm / top, 0, 1), a = A0 + SWEEP * f;
-        DWORD fill = e.rpm >= red ? C_RED : C_ACCENT;
-        arc(L_FG, cx, cy, R - band, R, A0, a, fill);
-        line(L_FG, cx + cosf(a) * (R - band - 8 * ui), cy + sinf(a) * (R - band - 8 * ui), cx + cosf(a) * (R + 4 * ui),
-             cy + sinf(a) * (R + 4 * ui), 4 * ui, C_WHITE);
+    /* Before the start the car is held: speed 0, neutral, and the needle
+       follows the throttle as the engine revs. The start: any car's timer
+       (cLaps+0xBC) running. It is no single race clock: each car's restarts
+       now and then (a respawn), so one car's alone can read 0 mid-race. */
+    Progress progress[16];
+    int n = read_progress(progress, 16), held = n > 0;
+    for (int i = 0; i < n; i++)
+        if (progress[i].laps >= 0 && isfinite(progress[i].time) && progress[i].time > 0.05f &&
+            progress[i].time < 100000.0f)
+            held = 0;
+    float max_rpm = has ? e.max_rpm : 6000;
+    static float revs = 1000;
+    float rpm;
+    if (held || you->wrecked) {
+        float target = held ? 1000 + clampf(you->accel, 0, 1) * (max_rpm * 0.97f - 1000) : 1000;
+        revs += (target - revs) * (target > revs ? 0.12f : 0.06f);
+        rpm = revs;
+    } else {
+        rpm = has ? e.rpm : 0;
+        revs = rpm > 1000 ? rpm : 1000;
     }
-    for (int k = 0; k * 500 <= (int)top; k++) {
-        float a = A0 + SWEEP * k * 500.0f / top, c = cosf(a), s = sinf(a);
-        int major = k % 2 == 0;
-        float r0 = R - band - (major ? 12 : 6) * ui, r1 = R - band - 2 * ui;
-        DWORD tick = k * 500 >= red ? C_RED : major ? C_WHITE : C_DIM;
-        line(L_FG, cx + c * r0, cy + s * r0, cx + c * r1, cy + s * r1, (major ? 3.0f : 2.0f) * ui, tick);
-        if (major) {
-            snprintf(buf, sizeof buf, "%d", k / 2);
-            float rr = R - band - 32 * ui, ts = 24 * ui;
-            glow_text(cx + c * rr - text_width(ts, buf) * 0.5f, cy + s * rr - ts * 0.5f, ts,
-                      k * 500 >= red ? C_RED : C_WHITE, k * 500 >= red ? C_GLOW_RED : C_GLOW, buf);
-        }
+    float top = ceilf((max_rpm + 500) / 1000.0f) * 1000.0f;
+    float red = max_rpm * 0.9f;
+    float lit = clampf(rpm / top, 0, 1);
+
+    /* Up to the red line: thin slices with small gaps, lit up to the revs;
+       past it one continuous red arc, like the power bar's notches and its
+       full bar. */
+    float t_red = clampf(red / top, 0, 1), a_red = A0 + SWEEP * t_red;
+    const float PITCH = 0.042f, SLICE = 0.026f; /* radians per slice and of it */
+    int slices = (int)((a_red - A0) / PITCH);
+    float a_lit = A0 + SWEEP * lit;
+    for (int k = 0; k < slices; k++) {
+        float a0 = A0 + PITCH * k + (PITCH - SLICE) * 0.5f, a1 = a0 + SLICE;
+        if (a_lit >= a1)
+            lit_arc(cx, cy, R - band, R, a0, a1, C_SEG, C_SEG_HI, COL(47, 211, 245, 70), ui);
+        else
+            arc(L_FG, cx, cy, R - band, R, a0, a1, C_SEG_OFF);
+    }
+    float r0 = A0 + PITCH * slices + 0.01f;
+    arc(L_FG, cx, cy, R - band, R, r0, A0 + SWEEP, C_RED_OFF);
+    if (a_lit > r0)
+        lit_arc(cx, cy, R - band, R, r0, a_lit, C_RED_ON, COL(255, 190, 190, 255), COL(244, 63, 70, 70), ui);
+
+    /* The frame: a thin offset arc outside, a shorter one inside */
+    arc(L_FG, cx, cy, R + 7 * ui, R + 9 * ui, A0, A0 + SWEEP, COL(47, 211, 245, 120));
+    arc(L_FG, cx, cy, R - band - 9 * ui, R - band - 7 * ui, A0 + SWEEP * 0.08f, A0 + SWEEP * 0.62f,
+        COL(47, 211, 245, 70));
+
+    /* Notches every 1000 rpm, no numbers */
+    for (int k = 0; k * 1000 <= (int)top; k++) {
+        float a = A0 + SWEEP * k * 1000.0f / top, c = cosf(a), sn = sinf(a);
+        float r0 = R + 12 * ui, r1 = R + (k % 5 == 0 ? 24 : 19) * ui;
+        line(L_FG, cx + c * r0, cy + sn * r0, cx + c * r1, cy + sn * r1, 3 * ui,
+             k * 1000 > red ? COL(244, 63, 70, 200) : COL(47, 211, 245, 170));
     }
 
-    /* Gear: R when rolling backwards, flashing red at the shift point */
+    /* Shift stripes past the end of the arc, like the power bar's red ones */
     float along = dot3(you->vel, you->rot[2]);
-    int shift = has && e.rpm >= e.shift_rpm * 0.97f; /* the top gear shifts too: it loops */
+    int shift = !held && !you->wrecked && has && rpm >= e.shift_rpm * 0.97f;
     int blink = (GetTickCount64() / 120) & 1;
-    if (along < -1.0f) snprintf(buf, sizeof buf, "R");
+    for (int k = 0; k < 3; k++) {
+        float a = A0 + SWEEP + 0.10f + 0.085f * k, c = cosf(a), sn = sinf(a);
+        float tx = -sn, ty = c; /* along the arc */
+        float r0 = R - band + 2 * ui, r1 = R - 2 * ui, slant = 7 * ui;
+        float xy[8] = {cx + c * r0, cy + sn * r0, cx + c * r1 + tx * slant, cy + sn * r1 + ty * slant,
+                       cx + c * r1 + tx * (slant + 9 * ui), cy + sn * r1 + ty * (slant + 9 * ui),
+                       cx + c * r0 + tx * 9 * ui, cy + sn * r0 + ty * 9 * ui};
+        int on = shift && blink;
+        if (on) {
+            float mx = (xy[0] + xy[2] + xy[4] + xy[6]) / 4, my = (xy[1] + xy[3] + xy[5] + xy[7]) / 4, halo[8];
+            for (int q = 0; q < 8; q += 2) {
+                halo[q] = mx + (xy[q] - mx) * 1.8f;
+                halo[q + 1] = my + (xy[q + 1] - my) * 1.8f;
+            }
+            quad(L_BG, halo, COL(244, 63, 70, 60));
+        }
+        quad(L_FG, xy, on ? C_RED_ON : C_RED_OFF);
+    }
+
+    /* Gear: N standing, held or wrecked (the car tumbles, then respawns: its
+       speed means nothing), R rolling backwards */
+    int stopped = held || you->wrecked;
+    float speed = stopped ? 0 : len3(you->vel);
+    if (stopped || speed < 0.5f) snprintf(buf, sizeof buf, "N");
+    else if (along < -0.5f) snprintf(buf, sizeof buf, "R");
     else if (has) snprintf(buf, sizeof buf, "%d", e.shown);
     else snprintf(buf, sizeof buf, "-");
     float gs = 120 * ui;
     glow_text(cx - text_width(gs, buf) * 0.5f, cy - gs * 0.78f, gs, shift && blink ? C_RED : C_WHITE,
               shift ? C_GLOW_RED : C_GLOW, buf);
 
-    snprintf(buf, sizeof buf, "%.0f", len3(you->vel) * 3.6f);
+    snprintf(buf, sizeof buf, "%.0f", speed * 3.6f);
     float ss = 56 * ui;
     glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
     text(cx - text_width(18 * ui, "KM/H") * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, "KM/H");
-
-    /* Brake and throttle in the gauge's open bottom */
-    float bw = 64 * ui, bh = 7 * ui, by = cy + R * 0.86f;
-    rect(L_FG, cx - bw - 6 * ui, by, bw, bh, C_TRACK);
-    rect(L_FG, cx - 6 * ui - bw * clampf(you->brake, 0, 1), by, bw * clampf(you->brake, 0, 1), bh, C_RED);
-    rect(L_FG, cx + 6 * ui, by, bw, bh, C_TRACK);
-    rect(L_FG, cx + 6 * ui, by, bw * clampf(you->accel, 0, 1), bh, C_ACCENT);
 
     if (you->drifting)
         glow_text(cx - text_width(30 * ui, "DRIFT") * 0.5f, py - 34 * ui, 30 * ui, C_DRIFT, COL(251, 146, 60, 40),
@@ -1355,7 +1408,8 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
         snprintf(buf, sizeof buf, "SLIP %.1f DEG", angle);
         bar(x, y + 40 * ui, w, ui, buf, angle / 60.0f, you->drifting ? C_DRIFT : C_WHITE, 1);
         if (has) {
-            snprintf(buf, sizeof buf, "%.0f RPM  %d/%d (+%d)", e.rpm, e.gear, e.gears, e.shown - e.gear);
+            snprintf(buf, sizeof buf, "%.0f RPM  %d/%d (+%d)%s", e.rpm, e.gear, e.gears, e.shown - e.gear,
+                     held ? " HELD" : "");
             text(x, y + 84 * ui, 20 * ui, C_LABEL, buf);
         }
     }
@@ -1421,6 +1475,21 @@ static void build(float W, float H) {
 
 /* ---- Rendering ----------------------------------------------------------- */
 
+/* The map is drawn opaque into g_map_rt, then onto the screen faded at its
+   sides: fading the finished picture, not each piece of road, so where road
+   pieces overlap nothing shows through. A render target lives in the default
+   pool and must be gone before the device resets: hook_reset releases it, and
+   so does the first frame after g_release_rt is set (unloading). */
+static HRESULT WINAPI hook_reset(IDirect3DDevice9 *d, D3DPRESENT_PARAMETERS *pp);
+static void hook_reset_slot(void **vtable);
+static IDirect3DTexture9 *g_map_rt;
+static int g_map_rt_w, g_map_rt_h, g_map_offscreen;
+static volatile LONG g_release_rt;
+static void release_map_rt(void) {
+    if (g_map_rt) IDirect3DTexture9_Release(g_map_rt);
+    g_map_rt = NULL;
+}
+
 static void flush(IDirect3DDevice9 *d, int layer, int textured) {
     Layer *l = &g_layers[layer];
     if (!l->n || (textured && !g_texture)) return;
@@ -1433,12 +1502,88 @@ static void flush(IDirect3DDevice9 *d, int layer, int textured) {
         IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
         IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
     }
-    IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, layer == L_MAP);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, layer == L_MAP && !g_map_offscreen);
     if (layer == L_MAP) IDirect3DDevice9_SetScissorRect(d, &g_map_rect);
     for (int i = 0; i < l->n; i += 30000) {
         int n = l->n - i < 30000 ? l->n - i : 30000;
         IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, n / 3, l->v + i, sizeof(Vtx));
     }
+}
+
+#define FADE_X 0.28f /* of the map's width, faded on each side */
+#define FADE_Y 0.32f
+static float fade_at(float t, float band) { /* t: 0..1 across */
+    float e = clampf(fminf(t, 1 - t) / band, 0, 1);
+    return e * e * (3 - 2 * e);
+}
+
+/* 0: could not, draw the map straight onto the screen instead. */
+static int draw_map_offscreen(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer) {
+    Layer *l = &g_layers[L_MAP];
+    int w = g_map_rect.right - g_map_rect.left, h = g_map_rect.bottom - g_map_rect.top;
+    if (!l->n || w <= 0 || h <= 0) return 1;
+    if ((*(void ***)d)[16] != (void *)hook_reset) return 0; /* a Reset would fail with it alive */
+    if (g_map_rt && (g_map_rt_w != w || g_map_rt_h != h)) release_map_rt();
+    if (!g_map_rt) {
+        static int complained;
+        if (FAILED(IDirect3DDevice9_CreateTexture(d, w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                                                  D3DPOOL_DEFAULT, &g_map_rt, NULL))) {
+            g_map_rt = NULL;
+            if (!complained++) say("map render target failed: the map is drawn without its fade");
+            return 0;
+        }
+        g_map_rt_w = w, g_map_rt_h = h;
+    }
+    IDirect3DSurface9 *surface = NULL;
+    if (FAILED(IDirect3DTexture9_GetSurfaceLevel(g_map_rt, 0, &surface))) return 0;
+    IDirect3DDevice9_SetRenderTarget(d, 0, surface);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, FALSE);
+    IDirect3DDevice9_Clear(d, 0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    for (int i = 0; i < l->n; i++) l->v[i].x -= (float)g_map_rect.left, l->v[i].y -= (float)g_map_rect.top;
+    /* alpha accumulates as coverage; colour ends up premultiplied */
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+    g_map_offscreen = 1;
+    flush(d, L_MAP, 0);
+    g_map_offscreen = 0;
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+    IDirect3DDevice9_SetRenderTarget(d, 0, backbuffer);
+    IDirect3DSurface9_Release(surface);
+
+    /* Onto the screen as a grid, each corner scaled by the fade */
+    enum { GX = 24, GY = 16 };
+    l->n = 0;
+    for (int y = 0; y < GY; y++)
+        for (int x = 0; x < GX; x++) {
+            float u[2] = {(float)x / GX, (float)(x + 1) / GX}, v[2] = {(float)y / GY, (float)(y + 1) / GY};
+            DWORD c[2][2];
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++) {
+                    DWORD f = (DWORD)(255 * fade_at(u[a], FADE_X) * fade_at(v[b], FADE_Y));
+                    c[a][b] = (f << 24) | (f << 16) | (f << 8) | f;
+                }
+            float x0 = g_map_rect.left + u[0] * w, x1 = g_map_rect.left + u[1] * w;
+            float y0 = g_map_rect.top + v[0] * h, y1 = g_map_rect.top + v[1] * h;
+            put(L_MAP, x0, y0, c[0][0], u[0], v[0]);
+            put(L_MAP, x1, y0, c[1][0], u[1], v[0]);
+            put(L_MAP, x1, y1, c[1][1], u[1], v[1]);
+            put(L_MAP, x0, y0, c[0][0], u[0], v[0]);
+            put(L_MAP, x1, y1, c[1][1], u[1], v[1]);
+            put(L_MAP, x0, y1, c[0][1], u[0], v[1]);
+        }
+    IDirect3DDevice9_SetTexture(d, 0, (IDirect3DBaseTexture9 *)g_map_rt);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SRCBLEND, D3DBLEND_ONE); /* premultiplied */
+    IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, l->n / 3, l->v, sizeof(Vtx));
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    IDirect3DDevice9_SetTexture(d, 0, NULL);
+    return 1;
 }
 
 static void setup_states(IDirect3DDevice9 *d) {
@@ -1580,6 +1725,13 @@ static void overlay(IDirect3DDevice9 *d) {
     D3DSURFACE_DESC desc;
     IDirect3DSurface9_GetDesc(backbuffer, &desc);
     if (g_frames++ == 0) say("first frame: %ux%u", desc.Width, desc.Height);
+    /* The throwaway device's vtable may not be the game's (fullscreen: it
+       falls back to a reference device), so hook Reset on the device that
+       presents. */
+    if ((*(void ***)d)[16] != (void *)hook_reset) {
+        hook_reset_slot(*(void ***)d);
+        say("hooked Reset on the game's device (vtable %p)", (void *)*(void ***)d);
+    }
     if (g_frames % 30 == 1) read_settings();
     if (g_frames % 60 == 1) read_track_graph();
     ensure_texture(d);
@@ -1600,7 +1752,7 @@ static void overlay(IDirect3DDevice9 *d) {
         setup_states(d);
         flush(d, L_WORLD, 0);
         flush(d, L_BG, 0);
-        flush(d, L_MAP, 0);
+        if (!draw_map_offscreen(d, backbuffer)) flush(d, L_MAP, 0);
         flush(d, L_FG, 0);
         flush(d, L_TEXT, 1);
         IDirect3DDevice9_EndScene(d);
@@ -1622,6 +1774,8 @@ typedef HRESULT(WINAPI *PresentFn)(IDirect3DDevice9 *, const RECT *, const RECT 
 static PresentFn g_present;
 static volatile LONG g_inflight, g_unloading;
 static BYTE *g_hotpatched;     /* the hooked function, if hot-patched */
+static BYTE *g_chained;        /* a jmp another hook put at Present's start, now aimed at ours */
+static LONG g_chained_old;     /* its old displacement */
 static BYTE g_original[7];     /* the padding and mov edi, edi it replaced */
 static void **g_vtable_slot;   /* else the vtable entry */
 static void *g_vtable_old;
@@ -1629,7 +1783,8 @@ static void *g_vtable_old;
 static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const RECT *dst,
                                    HWND window, const RGNDATA *dirty) {
     InterlockedIncrement(&g_inflight);
-    if (!g_unloading && !g_failed) {
+    if (g_release_rt) release_map_rt();
+    if (!g_unloading && !g_failed && !g_release_rt) {
         __try {
             overlay(d);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1640,6 +1795,33 @@ static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const R
     HRESULT result = g_present(d, src, dst, window, dirty);
     InterlockedDecrement(&g_inflight);
     return result;
+}
+
+typedef HRESULT(WINAPI *ResetFn)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
+static ResetFn g_reset;
+static void **g_reset_slot;
+static HRESULT WINAPI hook_reset(IDirect3DDevice9 *d, D3DPRESENT_PARAMETERS *pp) {
+    release_map_rt(); /* a default-pool resource left alive makes Reset fail */
+    return g_reset(d, pp);
+}
+
+static void hook_reset_slot(void **vtable) {
+    DWORD old;
+    if (vtable[16] == (void *)hook_reset) return;
+    if (g_reset_slot && VirtualProtect(g_reset_slot, 4, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(g_reset_slot, (void *)g_reset);
+        VirtualProtect(g_reset_slot, 4, old, &old);
+        g_reset_slot = NULL;
+    }
+    if (!VirtualProtect(&vtable[16], 4, PAGE_READWRITE, &old)) {
+        say("could not hook Reset: the map is drawn without its fade");
+        g_release_rt = 1;
+        return;
+    }
+    g_reset = (ResetFn)vtable[16];
+    g_reset_slot = &vtable[16];
+    InterlockedExchangePointer(&vtable[16], (void *)hook_reset);
+    VirtualProtect(&vtable[16], 4, old, &old);
 }
 
 static int hook(void **vtable) {
@@ -1664,6 +1846,18 @@ static int hook(void **vtable) {
         say("hot-patched Present at %p", f);
         return 1;
     }
+    if (f[0] == 0xE9 && VirtualProtect(f, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        /* Another hook (an overlay) jumps away from Present's start: aim its
+           jmp at ours and call on into its target, so both keep working. */
+        g_chained_old = *(LONG *)(f + 1);
+        g_present = (PresentFn)(f + 5 + g_chained_old);
+        InterlockedExchange((volatile LONG *)(f + 1), (LONG)((BYTE *)hook_present - (f + 5)));
+        VirtualProtect(f, 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), f, 5);
+        g_chained = f;
+        say("Present at %p already jumps to %p (another hook): chained in front of it", f, (void *)g_present);
+        return 1;
+    }
     say("Present at %p starts %02x %02x %02x: patching the vtable instead", f, f[0], f[1], f[2]);
     if (!VirtualProtect(&vtable[17], 4, PAGE_READWRITE, &old)) return 0;
     g_present = (PresentFn)f;
@@ -1676,6 +1870,17 @@ static int hook(void **vtable) {
 
 static void unhook(void) {
     DWORD old;
+    if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
+        VirtualProtect(g_chained, 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), g_chained, 5);
+        g_chained = NULL;
+    }
+    if (g_reset_slot && VirtualProtect(g_reset_slot, 4, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(g_reset_slot, (void *)g_reset);
+        VirtualProtect(g_reset_slot, 4, old, &old);
+        g_reset_slot = NULL;
+    }
     if (g_hotpatched && VirtualProtect(g_hotpatched - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
         *(volatile WORD *)g_hotpatched = 0xFF8B; /* mov edi, edi, first */
         memcpy(g_hotpatched - 5, g_original, 5);
@@ -1719,6 +1924,7 @@ static DWORD WINAPI install(LPVOID unused) {
     }
     if (device) {
         if (!hook(*(void ***)device)) say("could not hook Present");
+        else hook_reset_slot(*(void ***)device);
         IDirect3DDevice9_Release(device);
     }
     if (d3d) IDirect3D9_Release(d3d);
@@ -1741,6 +1947,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
         /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
+        g_release_rt = 1; /* the next frame releases the map's render target */
+        for (int i = 0; i < 100 && g_map_rt; i++) Sleep(10);
+        if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
         g_unloading = 1;
         unhook();
         for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);

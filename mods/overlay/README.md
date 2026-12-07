@@ -12,11 +12,16 @@ loading: the race's frame counter stops, or you have finished):
   car (smoothed, not the game camera), with no panel behind it and faded out
   towards its sides: the reconstructed road where the game's track is open,
   the other cars (grey AI, pink players) and you as a chevron.
-- **Bottom right: a rev gauge.** Engine RPM on an arc with the red line,
-  the gear in the middle (flashing red at the shift point, R when rolling
-  backwards), the speed in km/h, brake and throttle, and DRIFT while the game
-  counts a drift. Gear and RPM are the engine sound's own
-  (`docs/game-internals.md`, "Gear and engine RPM").
+- **Bottom right: a rev gauge** in the style of the game's power bar:
+  engine RPM as thin glowing slices up to the red line and one continuous red
+  arc past it, notches without numbers, and red stripes at the end that
+  flash at the shift point. In the middle the gear (N standing, R rolling
+  backwards; the top gear's loops counted on, as the engine sound shifts)
+  and the speed in km/h, plus DRIFT while the game counts a drift. Before the
+  start the car is held: 0 km/h in N, the needle following the throttle;
+  while wrecked (until the respawn) it reads 0 km/h in N too. Gear and RPM
+  are the engine sound's own (`docs/game-internals.md`, "Gear and engine
+  RPM").
 
 The debug layer (F10, off by default) adds the full-screen projection (the
 road, the game's AI line, every car's bounding box and name in the game
