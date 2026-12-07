@@ -2,3 +2,6 @@
 /target-fixed
 /desktop/target
 /protocol/target
+
+__pycache__/
+*.pyc
