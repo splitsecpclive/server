@@ -195,10 +195,15 @@ keeps one `GameLogicNew::cPlayerLogic` per car, in slot order:
 ```
 G     = [S+0xE4]                   GameLogicNew::cGameLogic (vtable 0xBA9A74); S as above
 count = [G+0x18]                   8
-L     = [G+0x70+4*slot]            cPlayerLogic (vtable 0xBA63D4)
+L     = [[G+0x1C]+4*slot]          cPlayerLogic (vtable 0xBA63D4); [G+0x1C] is the array
 T     = [[L+0xB0]+0x2C]            cTrackLogicOutput (vtable 0xBA7AB4)
 A     = [L+0xB4]                   cLaps (vtable 0xBA8DE8)
 ```
+
+The array is a separate allocation. An earlier reading, `[G+0x70+4*slot]`,
+worked for some races only by coincidence: in a later race `G+0x70` held the
+first player logic object itself (allocated right after G), and the overlay's
+standings vanished.
 
 | Field | Offset |
 |---|---|

@@ -162,13 +162,14 @@ static int read_progress(Progress *out, int max) {
     DWORD sub = race ? word(race + 0x14) : 0;
     DWORD logic = sub ? word(sub + 0xE4) : 0; /* GameLogicNew::cGameLogic */
     if (!logic || word(logic) != 0x00BA9A74u) return 0;
-    DWORD n = word(logic + 0x18);
-    if (n == 0 || n > (DWORD)max) return 0;
+    DWORD n = word(logic + 0x18), players = word(logic + 0x1C); /* count, cPlayerLogic* array */
+    if (n == 0 || n > (DWORD)max || !players) return 0;
     for (DWORD i = 0; i < n; i++) {
         Progress *p = &out[i];
         memset(p, 0, sizeof *p);
         p->laps = -1;
-        DWORD player = word(logic + 0x70 + 4 * i); /* cPlayerLogic */
+        DWORD player = word(players + 4 * i); /* cPlayerLogic, vtable 0xBA63D4 */
+        if (word(player) != 0x00BA63D4u) player = 0;
         DWORD track = player ? word(player + 0xB0) : 0;
         DWORD output = track ? word(track + 0x2C) : 0; /* cTrackLogicOutput */
         DWORD laps = player ? word(player + 0xB4) : 0; /* cLaps */
@@ -407,6 +408,15 @@ typedef struct {
    drawn only as the AI's line: its node width is the AI's corridor, not the
    road's edge (game-internals.md). */
 static Road g_track, g_model;
+/* Per model link: the game link nearest its midpoint (-1: none within
+   MODEL_LINK_RANGE), so the website's road is drawn only where the game's
+   track is open, e.g. the route-change branch only once it is switched to. */
+static short g_model_link[MAX_NODES];
+#define MODEL_LINK_RANGE 30.0f
+static int model_link_open(int l) {
+    int k = g_model_link[l];
+    return !g_track.from_game || k < 0 || g_track.drivable[k];
+}
 static float g_width_scale = 0.5f; /* node width +0x40 times this, each side */
 
 /* Every solved tile of the reconstruction, by node index (place | extra << 8):
@@ -489,10 +499,12 @@ static void load_track(void) {
 
 /* Logs each section's open state when it is first seen and whenever it
    changes, with its first link, so a route change shows in overlay.log. */
+static DWORD g_sections_seen[64];
+static int g_sections_count;
 static void note_section(DWORD section, int from, int to, int open) {
-    static DWORD seen[64];
+    DWORD *seen = g_sections_seen;
     static BYTE state[64];
-    static int count;
+    int count = g_sections_count;
     if (!section) return;
     for (int i = 0; i < count; i++)
         if (seen[i] == section) {
@@ -503,13 +515,18 @@ static void note_section(DWORD section, int from, int to, int open) {
     if (count < 64) {
         if (!open) say("track section %d (from link %d->%d) is closed", count, from, to);
         seen[count] = section;
-        state[count++] = (BYTE)open;
+        state[count] = (BYTE)open;
+        g_sections_count = count + 1;
     }
 }
 
 static void read_track_graph(void) {
     DWORD nodes = word(TRACK_NODES), links = word(TRACK_LINKS);
     if (!nodes || !links) return;
+    static DWORD last_nodes;
+    int new_graph = nodes != last_nodes;
+    if (new_graph) g_sections_count = 0; /* a new race: number its sections afresh */
+    last_nodes = nodes;
     int n = 0, m = 0;
     for (; n < MAX_NODES; n++) {
         DWORD node = nodes + 12 * n, data;
@@ -569,9 +586,23 @@ static void read_track_graph(void) {
     if (!g_track.from_game || g_track.n != n || g_track.links != m || drivable != last_drivable)
         say("track graph from the game: %d nodes, %d links, %d drivable", n, m, drivable);
     last_drivable = drivable;
+    int remap = new_graph || g_track.n != n || g_track.links != m || !g_track.from_game;
     g_track.n = n;
     g_track.links = m;
     g_track.from_game = 1;
+    if (remap)
+        for (int l = 0; l < g_model.links; l++) {
+            const float *a = g_model.centre[g_model.a[l]], *b = g_model.centre[g_model.b[l]];
+            float mx = (a[0] + b[0]) * 0.5f, mz = (a[2] + b[2]) * 0.5f, best = MODEL_LINK_RANGE;
+            g_model_link[l] = -1;
+            for (int k = 0; k < m; k++) {
+                const float *p = g_track.centre[g_track.a[k]], *q = g_track.centre[g_track.b[k]];
+                float dx = q[0] - p[0], dz = q[2] - p[2], len2 = dx * dx + dz * dz;
+                float t = len2 > 0 ? clampf(((mx - p[0]) * dx + (mz - p[2]) * dz) / len2, 0, 1) : 0;
+                float ex = mx - p[0] - t * dx, ez = mz - p[2] - t * dz, d = sqrtf(ex * ex + ez * ez);
+                if (d < best) best = d, g_model_link[l] = (short)k;
+            }
+        }
 
 }
 
@@ -807,7 +838,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     /* Road: the website's (where cars drive), else the game's AI corridor */
     const Road *road = g_model.links ? &g_model : &g_track;
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l]) continue;
+        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
         int i = road->a[l], j = road->b[l];
         float xy[8];
         top_point(&t, road->left[i], xy);
@@ -817,7 +848,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         quad(L_MAP, xy, C_TRACK);
     }
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l]) continue;
+        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
         int i = road->a[l], j = road->b[l];
         top_line(&t, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
         top_line(&t, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
@@ -905,12 +936,12 @@ static void draw_world(const View *pv, float ui, const Car *cars, int count, con
     /* Track ribbon */
     const Road *road = g_model.links ? &g_model : &g_track;
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l]) continue;
+        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
         int i = road->a[l], j = road->b[l];
         world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(75, 85, 99, 45));
     }
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l]) continue;
+        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
         int i = road->a[l], j = road->b[l];
         world_line(&v, road->left[i], road->left[j], 3 * ui, COL(34, 211, 238, 220));
         world_line(&v, road->right[i], road->right[j], 3 * ui, COL(34, 211, 238, 220));
