@@ -1,8 +1,11 @@
 # In-game overlay
 
 `overlay.dll` draws a HUD into Split/Second itself, only while a race is
-running (it hides in menus, on the pause and results screens and while
-loading: the race's frame counter stops, or you have finished):
+running. It hides in menus and while loading (the race's frame counter
+stops), in the pause menu (the byte at `0xD8B104`; online the race goes on
+behind it) and on the results screen (you have finished: your laps reach
+the race's lap count, taken from any car with a valid one, as the local
+player's own can read `0xDEADBEEF`):
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
@@ -13,13 +16,16 @@ loading: the race's frame counter stops, or you have finished):
   towards its sides: the reconstructed road where the game's track is open,
   the other cars (grey AI, pink players) and you as a chevron.
 - **Bottom right: a rev gauge** in the style of the game's power bar:
-  engine RPM as thin glowing slices up to the red line and one continuous red
-  arc past it, notches without numbers, and red stripes at the end that
-  flash at the shift point. In the middle the gear (N standing, R rolling
+  engine RPM as glowing radial stripes with rounded corners, cyan up to the
+  red line and red from there to the rev limiter (the gauge's end), a faint
+  dot where a stripe is unlit, a thin frame, notches every 1000 rpm without
+  numbers, and red stripes past the end that flash at the shift point. In the middle the gear (N standing, R rolling
   backwards; the top gear's loops counted on, as the engine sound shifts)
   and the speed (km/h, or mph with F7). Before the
-  start the car is held: 0 km/h in N, the needle following the throttle;
-  while wrecked (until the respawn) it reads 0 km/h in N too. Gear and RPM
+  start (no car's race timer running yet) the car is held: 0 in N, the
+  stripes following the throttle as the engine revs; while wrecked (handling
+  block `+0xF60` is 2, until the respawn) it reads 0 in N too. The game's
+  power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (`docs/game-internals.md`, "Gear and engine
   RPM").
 
@@ -71,8 +77,9 @@ route change that has not been taken is hidden, and every section's opening or
 closing is logged to `build\x86\overlay.log` ("track section N ... is now
 OPEN").
 
-Keys, while the game has focus: **F7** switches the speed between km/h and mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9** zooms
-the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
+Keys, while the game has focus: **F7** switches the speed between km/h and
+mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
+zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
 turns the debug layer on and off; **F11** (debug only) switches how the
 camera's two angles are read as the field of view. It logs to `build\x86\overlay.log`.
 
