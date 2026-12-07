@@ -258,8 +258,12 @@ branch (links 39→231 … 238→239) and three alternatives whose nodes (72–8
 276–277, 244–252, 259–264) no car visited in 70 recorded races. A section open
 in itself can still be unreachable: Downtown's section 9 (nodes 89–98,
 154–163, 201–226) is entered only through node 93, from the two branch tails
-that follow the route change. Not yet seen: the state flipping when a route
-change is triggered mid-race.
+that follow the route change. **Checked** live, mid-race: triggering the route
+change (the game's "press to switch route" prompt) flipped two sections in the
+same frame: the route-change branch (39→231 … 238→239) opened and section 0,
+the old road it replaces (nodes 0–19 and 123–180, 57 links), closed. Section
+1 (7→8→32 … 40) stays marked open but is entered only from section 0, so it is
+unreachable too. Read the states at any time; they are not fixed per race.
 
 These are the nodes the car updates are encoded against: `0xAB8CB0` takes
 the car's AI follower (`[[G+0x18+0x20n]+0xF4]`, a `cTrackLink`), and
