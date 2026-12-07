@@ -145,14 +145,19 @@ AI cars use it too.
 | 32 | 4 | car that fired it, 0–7 | Confirmed |
 | 36 | 4 | millisecond timestamp | Likely |
 
-The ID looks like a hash of a name, not an index. One ID, `d94c76f5` on
-Downtown Central, came with 11, 12 or 15 at offset 28 (car 7 sent both 11
-and 15), so that word may name which of several trigger points was used.
+The ID looks like a hash of a name, not an index. Offset 28 names the stage:
+**confirmed** on 2026-12-08, when the player fired Airport Terminal's
+`229f5931` twice, sending 15 the first time and 27 the second, and each time
+a different route change followed (table below). So `d94c76f5` on Downtown
+Central, seen with 11, 12 and 15 (car 7 sent both 11 and 15), likely has
+several stages too.
 
 With two machines, each sends the power plays of the cars it owns (its player
 and its AI cars): confirmed on 2026-12-07 against the server's recording of
 both senders, one machine sending only even car numbers and the other only
-odd ones. How cars are shared out among more players is unknown.
+odd ones. The host has the even cars: on 2026-12-08, with the other machine
+hosting, the same game sent cars 1, 3, 5 and 7 and its player was car 1. How
+cars are shared out among more players is unknown.
 
 No field has been found that separates level 1 from level 2.
 
@@ -169,6 +174,8 @@ road maps number them.
 | Downtown Central | `0cbdebba` (25, 25) | route change, fired by the player | the section from link 39->231 (the branch the website draws), 6.3 s after firing | the section from link 0->1 |
 | Airport Terminal (track 0) | `1fd321e6` (2, 3) | route change, fired by the player | the sections from links 21->367 and 99->375, 7.0 s after firing | the sections from links 99->270 and 21->309 |
 | Airport Terminal | `18056958` (1, 1) | shortcut, fired by the player and AI cars alike | the section from link 129->380, within 2 s, for about 4 s | the same section again |
+| Airport Terminal | `229f5931` (14, 15) | route change, first stage | the section from link 172->402, 4.5 s after firing | the section from link 172->412 |
+| Airport Terminal | `229f5931` (14, 27) | route change, second stage (the same power play fired again) | the section from link 100->101, 3.2 s after firing | the section from link 172->402 again |
 
 A route change stays changed for the rest of the race. In the race where the
 player fired nothing, no section changed: AI cars fired 17 power plays on
@@ -203,10 +210,56 @@ matching the lobby's "in progress" percentage.
 
 ## Other messages
 
-Seen but not decoded: 22-byte type `0x02` messages naming a car object, other
-kinds of event, and types `0x08`, `0x0b` and `0x10`. Joining a race also sends
-player names, car model names, lobby settings as `KEY=value` text and station
-addresses.
+### Which object each message is about
+
+**Confirmed** on 2026-12-08 from the running game: every type `0x02` message
+starts with a 4-byte object handle and a dataset number. The top 10 bits of
+the handle are the object's class, and the live objects of each class (found
+by their vtables, `game-internals.md`) hold these handles:
+
+| Class (`handle >> 22`) | Handles | Object | Messages |
+|---|---|---|---|
+| 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: mode and track (`02 05 00 00 06 01 20/21 <mode> <track>`) |
+| 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
+| 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |
+| 27 | `0x06C00007` | `cATVNetDORoomState`, one, the host's | `0x02`, 103 bytes: every slot's object handles, a `deadbeef` marker and a counter |
+| 28 | `0x0700xxxx` | `cATVNetDOPeerGameState`, one per game | `0x02`, 7 bytes: one byte that counts up (3, 4, 6, 7 seen) |
+| 29 | `0x0740xxxx` | `cATVNetDOPlayerUpdater`, one per car | `0x02`, 29 bytes: the car update above |
+| 30 | `0x0780xxxx` | `cATVNetDOPhysicsObjectUpdater`, one in a race | none seen |
+| 31 | `0x07C0xxxx` | `cATVNetDONemesisTruckUpdater`, eight in a Race-mode race | listed in the room state |
+| 33 | `0x0840xxxx` | `cATVNetDOGameModeUpdater`, one per car | `0x02`, 22 bytes: below |
+
+The 14-byte `0x02` message (class 5) is none of the game's classes: one of
+NetZ's own. Message types `0x04`, `0x08`, `0x0b` and `0x10` (some carrying
+station URLs) are not decoded; neither is whose handles are numbered how (the
+low 22 bits: `0x000xxx` and `0x001xxx` both seen for one owner).
+
+### Game mode data (type `0x02`, 22 bytes, class 33)
+
+The dataset `cATVNetDSGameModeData` declares one field, `mDataBuffer`, bytes:
+the game packs it itself, so NetZ's declarations say nothing of its layout.
+Sent by the car's owner, rarely (5 to 11 changes a car in a race), so it is
+not the power meter. Its 16 bytes (offset 6 on):
+
+| Bytes | Field | Status |
+|---|---|---|
+| 0–3 | a clock written at each lap and at the finish; finish gaps between cars match real time in microseconds (1.47 M for 1.5 s, 4.3 M for 4.0 s) | Likely |
+| 4–7 | changes with the lap, nearly equal across cars at the finish | |
+| 8, bits 5–7 (and on into 9?) | the car's takedowns: three pairs of takedowns matched three pairs of steps, gaps within 0.5 s | Confirmed |
+| 8, bits 0–4 | 3 or 4 | |
+| 9 | a second small counter | |
+
+Joining a race also sends player names, car model names, lobby settings as
+`KEY=value` text and station addresses.
+
+### A host who leaves
+
+**Seen** on 2026-12-08: when the host left a private lobby, the other game
+created a new lobby at once (attributes `[2,0,0,0,0,0xDEADBEEF,1,0,0,0xDEADBEEF]`
+instead of `[2,0,0,0,0,0,1,0,0,0]`), invited the player who left, and hosted
+the next race, but never called `LaunchSession`. The server opens a match row
+(and its replay) on that call, so the race went unrecorded. In the new host's
+race the even cars were its own.
 
 Not found yet: the power play meter, and lap and finish times. A complete race
 was searched for the times on its results screen, and no server call was seen in

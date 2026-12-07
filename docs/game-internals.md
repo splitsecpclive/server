@@ -75,6 +75,33 @@ The float state the packer reads (0x60 bytes):
 | +0x54 | age in seconds (unpack only: clock difference × 0.001, 0 above 5 s) |
 | +0x5C | passed through from the caller |
 
+## Live objects and their handles
+
+**Checked** on 2026-12-08 in a lobby and in a race. The `cATVNetDO*`
+vtables, from the RTTI (complete object locator, then the vtable after the
+pointer to it):
+
+| Vtable | Class |
+|---|---|
+| `0xC2DC14` | `cATVNetDOGameModeUpdater` |
+| `0xC2F434` | `cATVNetDORoomState` |
+| `0xC2F4F4` | `cATVNetDOGameSetup` |
+| `0xC2F634` | `cATVNetDOPlayerDOHandles` |
+| `0xC2F7EC` | `cATVNetDOPlayerSetup` |
+| `0xC2F944` | `cATVNetDOPlayerUpdater` |
+| `0xC2FB6C` | `cATVNetDOPeerGameState` |
+| `0xC3013C` | `cATVNetDOEventBase` |
+| `0xC30284` | `cATVNetDONemesisTruckUpdater` |
+| `0xC3050C` | `cATVNetDOPhysicsObjectUpdater` |
+
+In every one, `+0x3C` is the object's own handle (as in its messages,
+`race-protocol.md`) and `+0x14` the handle of the station that masters it
+(`0x00C00001`, `0x00C00002`: one per game). `cATVNetDOPlayerDOHandles` also
+holds the player's peer state (`+0x70`) and setup (`+0x74`) handles. The
+dataset is at `+0x58` (as for the car updater); in the game mode updater,
+those are the 16 bytes it sends. A game mode updater changed master at a
+race's finish, from one game to the other.
+
 ## From the car to the update
 
 **Read.** `PlayerInput::cRemoteDataNetUpdater::SetState` (`0xABA8C0`) copies
