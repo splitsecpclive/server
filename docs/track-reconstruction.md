@@ -1,7 +1,9 @@
 # Track reconstruction from race replays
 
-Status: Downtown Central rebuilt 2026-12-07 from a dedicated survey; the method
-below is the one that produced it.
+Status: Downtown Central rebuilt 2026-12-07 from every recorded race at once,
+with each car's motion between updates (next section). The survey method
+further down produced the earlier tables; its tile chain was wrong (it left
+out the motion) and shrank the track by about a quarter.
 
 ## Display frame
 
@@ -18,7 +20,50 @@ telemetry all share the raw frame. The website repository's
 `docs/replay-viewer.md` ("Display frame") has the same rule with the viewer's
 implementations to copy.
 
-## 2026-12-07 survey (current table)
+## 2026-12-07 rebuild from all races (current table)
+
+`web/scripts/derive_tiles.py` with `web/scripts/solve_tiles.py`, over the CSV
+of every recorded Downtown race (`splitsecpclive replay`, 76 replay files) and
+the telemetry logger's captures (`mods/local-state/log_to_csv.py`, 7 logs).
+
+A car update's position is relative to a tile, the game's track node `place |
+extra << 8` (`race-protocol.md`). Two consecutive updates of one car that
+cross from tile `a` to tile `b` measure
+
+```
+T[b] - T[a] = p_a - p_b + k * (v_a + v_b) / 2 * dt
+```
+
+with `v` the velocity each update carries and `dt` the difference of the
+sender's millisecond clocks. The updates are about 0.23 s apart, so a car moves
+5-10 m between them; the survey's chain, `T[k+1] = T[k] + p_end(k) -
+p_start(k+1)`, dropped that on every crossing. That is why its lap came out at
+3.82 km and why the local tools needed a 1.25 scale to match the game.
+
+| Step | |
+|---|---|
+| `k`, the velocity's scale | 1.012, from updates that stay in one tile (`p_b - p_a = k v dt`); the velocity is a 10-bit float with a 5-bit mantissa |
+| Crossings | 118,800 from every car, the host's AI cars included (a car is a sender's object, not the sender), each update once although several files hold the same matches |
+| Tile pairs | 501 seen; kept when crossed at least 3 times with a median spread under 1 m: 390 |
+| Solve | weighted least squares over all pairs, tile 53:0 pinned where the old table had it |
+| Respawns | a respawn to a fixed point repeats consistently, so pairs missing the solution by over 2 m are dropped one at a time and the solve repeated: 1 (127:0 to 129:0) |
+| Result | 283 tiles; every kept pair within 2 m, median 0.01 m |
+
+Checked once, privately, against the game's own node positions read from
+memory (`game-internals.md`, "AI track graph"), allowing only a translation:
+0.29 m median, 0.76 m worst, heights within 0.22 m, scale 1.0005. Without `k`
+the median was 3 m; with the survey's chain, 35 m.
+
+Node 0xFFFF (place and extra both 255) is the game's "no tile yet"; place 255
+with extra 0 is node 255, a real tile, which the old readers threw away.
+
+The centreline is the most-driven lap's tiles (from 53:0, always the most
+crossed next tile), then `refit_centreline.py --apply` recentres it on the
+driven lines, measures the width and takes the heights from the cars: 203
+points, 4.80 km a lap (the game's own nodes joined straight along the same
+tiles: 4.81 km), 0.9 m median from the game's centreline, 8 m at worst.
+
+## 2026-12-07 survey (superseded)
 
 Two races from one lobby (match 87), AIs off, the PC driving and the ThinkPad
 left parked (DNF), so every width sample comes from two clean runs:
@@ -291,9 +336,10 @@ to be compared pair by pair; a one-lap race cannot do it.
 
 - The driver did not touch the exact wall in every corner, so the width has
   corner noise. More edge laps would average the driver's line out.
-- The 50.4 m closure comes from translation-only chaining. A least-squares
-  loop closure would tighten it and remove the residual start/finish seam.
-- `y` is flat here; other tracks may carry a real height channel.
+- The closure gaps above came from chaining without the car's motion. The
+  current table is a least-squares solve with it and has no seam.
+- `y` is the offset from the tile's height, and the tiles carry the height
+  (-24 to +9 m on Downtown).
 - The tile/cell size is still a guess. The 512 in `replay.rs` is not what
   these positions use; the chain works from the per-tile origin shifts, not
   from a fixed wrap size.
