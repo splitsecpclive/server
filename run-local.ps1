@@ -14,13 +14,14 @@
 # lobbies. While players are online it refuses; -Force overrides that, but a
 # restart in the middle of a race can freeze the games when they leave it.
 # -NoStandin leaves the fake third player out, for a baseline with real players.
+# -DebugLog logs every packet and call (addresses included: local use only).
 #
 # It builds first, into target-next (the running exe locks target-fixed), and
 # only then stops the old server, copies the new exe over and starts it: a
 # game whose friends-list poll goes unanswered for 0.6 s freezes, so the gap
 # must be short. The new server also answers the poll each game most likely
 # sent while it was down.
-param([switch]$Restart, [switch]$Stop, [switch]$Force, [switch]$NoStandin)
+param([switch]$Restart, [switch]$Stop, [switch]$Force, [switch]$NoStandin, [switch]$DebugLog)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -99,7 +100,7 @@ $env:SPLITSECPC_ADDRESS = '192.168.3.30'
 $env:SPLITSECPC_REPLAY_DIR = Join-Path $env:TEMP 'ssr-inspect\replays'
 $env:SPLITSECPC_RACE_TUNNEL = '192.168.3.30'
 $env:SPLITSECPC_NOTIFICATIONS = '1'
-$env:SPLITSECPC_LOG = 'info'
+$env:SPLITSECPC_LOG = if ($DebugLog) { 'debug' } else { 'info' }
 if ($NoStandin) {
     Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
 } else {

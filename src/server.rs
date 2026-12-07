@@ -2002,6 +2002,42 @@ mod tests {
     }
 
     #[test]
+    fn every_poll_after_a_restart_is_answered() {
+        // 2026-12-08: polls 724 to 729 were answered after a restore, 730 not.
+        let config = config();
+        let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
+        auth.handle(peer(), &packet(TYPE_CONNECT, 1, vec![9; 4]), [0; 4]);
+        let mut old = Server::new(Service::Secure, Arc::clone(&config));
+        old.connections = std::mem::take(&mut auth.connections);
+        old.connections.values_mut().next().unwrap().pid = Some(1000);
+        let poll = |sequence: u16, call: u32| {
+            let mut body = vec![0];
+            body.extend(pack(
+                &Request {
+                    protocol: PROTOCOL_FRIENDS,
+                    call,
+                    method: 10,
+                    parameters: vec![2, 1],
+                }
+                .encode(),
+            ));
+            packet(TYPE_DATA, sequence, body)
+        };
+        for n in 2..=20u16 {
+            let replies = old.handle(peer(), &poll(n, 0x200 + u32::from(n)), [0; 4]);
+            assert_eq!(replies.len(), 2, "poll {n} before the restart");
+        }
+        // 21 was lost while the server was down.
+        let mut new = Server::new(Service::Secure, config);
+        new.restore(&old.save()).unwrap();
+        assert_eq!(new.answer_open_polls(), 1);
+        for n in 22..=40u16 {
+            let replies = new.handle(peer(), &poll(n, 0x200 + u32::from(n)), [0; 4]);
+            assert_eq!(replies.len(), 2, "poll {n} after the restart");
+        }
+    }
+
+    #[test]
     fn a_call_other_than_a_poll_is_not_answered_after_a_restart() {
         let config = config();
         let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
