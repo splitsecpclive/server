@@ -15,20 +15,29 @@ Results:
 
 | Quantity | Value |
 |---|---|
-| Tiles | 217 (203 from the left lap plus 17 the right lap alone visits; 3 already present) |
-| Centreline points | 187, resampled every 20 m |
-| Lap length | 3.75 km |
-| Width (centreline to centreline) | median 20.0 m, p10 11.2, p90 28.3 |
-| Aligned tile instances | 175 of 188 matched pairs (all with positive lateral separation) |
+| Tiles | 217: the right lap's order, with the 12 tiles only the left lap visits interleaved, starting at 53:0 |
+| Centreline points | 191, resampled every 20 m from 827 samples taken along the pairs |
+| Lap length | 3.82 km |
+| Width (centreline to centreline) | median 20.6 m, p10 11.3, p90 28.5, from 169 pairs |
+| Aligned tile instances | 188 matched, 169 with a usable width (all positive) |
 | Loop closure before correction | 24.6 m left (0.65 %), 36.6 m right; down from 50.4 m |
-| Frame offset between the two chains | (8.8, 6.0) m, from the median over shared tiles |
-| Bounds | x -97..1194, z -371..461 |
+| Frame offset between the two chains | (8.8, 6.0) m, median over shared tiles |
 
-Both laps are chained. The right lap is chained in its own frame and shifted by
-the median offset over the tiles both laps visit, so its extra tiles land in the
-left lap's frame; the left lap is the backbone of the tile order because it
-starts at 53:0. When the two chains disagree in between, the difference is a few
-metres and is not corrected further.
+Both laps are chained. Each tile's transform is the **average** of the two
+chains where both laps visit it (after the offset), the right chain alone for
+the 17 tiles only it visits and the left chain for its 12. Using one chain for
+every tile put the other lap's line off by the chains' disagreement, up to 10 m,
+which is what drew the trail beside the road; the average splits that error.
+
+The centreline is sampled **along each pair**, not once per tile: a long cell
+sampled once drew a chord across the curve and left the cars tens of metres off
+the road. Pairs closer than 9 m are not used for the width (that is the two grid
+slots, not the road's edges); their centreline still counts.
+
+The tile order is the **right** lap's, because it visits every tile: the viewer
+walks a pointer through the order, and ordering it by the left lap made the
+pointer take a later instance of a repeated tile, which broke its trail in
+places.
 
 The chain starts at the line crossing, so the grid and the start/finish area sit
 at the ends of the chain where the closure correction closes the loop; the
