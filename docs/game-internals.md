@@ -1,0 +1,133 @@
+# Game internals
+
+What the game's own code says about race traffic and car state. Read from
+`SplitSecond.exe` (32-bit, image base `0x400000`, no ASLR, so the addresses
+below are fixed) with `dumpbin /disasm`, its RTTI and its NetZ DDL strings.
+The wire format that follows from it is in `race-protocol.md`. The local tools
+that use it are in `mods/local-state` (`carstate.py`, `carmem.py`).
+
+Each statement is marked as in `race-protocol.md`, plus:
+
+- **Read**: read from the code, not yet seen at run time.
+- **Checked**: read from the code and matched against logged traffic.
+
+## Sending
+
+**Checked.** Every send in three logged races (about 14,000 datagrams) came from
+one call site, `0x5D3814`: a generic socket wrapper (`0x5D3700`) that calls
+`WSASendTo` through the import slot `0xB9B348`. Sends are overlapped. Its
+callers lead into the Quazal transport, then virtual dispatch, so call stacks
+at the send do not reach the game's serialisers. The way in is the class
+names.
+
+## Duplicated objects
+
+**Read.** Race state travels as NetZ duplicated objects (DOs), each with a
+dataset (DS) generated from a DDL file (`.\NetZ\cATVNet*DDL.cpp`):
+
+| DO | Dataset | Carries |
+|---|---|---|
+| `cATVNetDOPlayerUpdater` | `cATVNetDSPlayerUpdater` | car updates (below) |
+| `cATVNetDOPhysicsObjectUpdater` | `cATVNetDSPhysicsObjectUpdater` | physics objects |
+| `cATVNetDONemesisTruckUpdater` | `cATVNetDSNemesisTruckUpdater` | trucks |
+| `cATVNetDOGameModeUpdater` | `cATVNetDSGameModeData` | game mode |
+| `cATVNetDOPlayerSetup` | `cATVNetDSPlayerData`, `cATVNetDSVehicleData` | players and cars |
+| `cATVNetDOPlayerDOHandles` | `cATVNetDSPlayerDOHandles` | each slot's DOs |
+| `cATVNetDOPeerGameState` | `cATVNetDSPeerStateData` | peer state |
+| `cATVNetDOGameSetup` | `cATVNetDSGameSetupData` | race setup |
+| `cATVNetDORoomState` | `cATVNetDSRoomStateData` | room |
+
+`cATVNetEventSlotManager` assigns them to slots, migrates updaters between
+stations and fills empty slots with AI (its log strings describe this).
+
+## Car update
+
+**Checked.** `cATVNetDOPlayerUpdater` (vtable `0xC2F944`) holds its dataset at
+DO+0x58. The dataset's stream writer is `0x8878B0` and reader `0x877890`; they
+write 3×2, 8, 4, 2, 1 and 2 bytes, which is the 23-byte car state of
+`race-protocol.md`.
+
+| Function | Address |
+|---|---|
+| Pack float state into the dataset | `0x885000` |
+| Unpack (the inverse, for remote cars) | `0x885130` |
+| Out-of-order check on receipt (15-bit clock, half range) | `0x885320` |
+| Float ↔ half (position) | `0x885C60` / `0x885D30` |
+| Float ↔ 10-bit float (motion) | `0x885E00` / `0x885ED0` |
+| Motion u64 pack / unpack | `0x886150` / `0x885FE0` |
+| Quaternion pack / unpack (smallest three) | `0x885890` / `0x885AC0` |
+| Quaternion component quantise / dequantise | `0x885790` / `0x885820` |
+| Largest quaternion component | `0x885720` |
+| Pedal and steering quantiser | `0x7C1640` (inverse `0x7C16B0`) |
+
+The float state the packer reads (0x60 bytes):
+
+| Offset | Field |
+|---|---|
+| +0x00 | u16 track node index |
+| +0x04 | position x, y, z, relative to the node |
+| +0x14 | orientation quaternion x, y, z, w |
+| +0x24 | velocity x, y, z |
+| +0x34 | angular velocity x, y, z |
+| +0x44 | steering |
+| +0x4C | accelerate |
+| +0x50 | brake |
+| +0x54 | age in seconds (unpack only: clock difference × 0.001, 0 above 5 s) |
+| +0x5C | passed through from the caller |
+
+## From the car to the update
+
+**Read.** `PlayerInput::cRemoteDataNetUpdater::SetState` (`0xABA8C0`) copies
+that state into the updater (at this+4) and packs it into the DO whose handle
+is at this+0x64. The state is built by `0xAB8CB0` for each local player, in a
+loop at `0xAB8870`, which `GameStates::cInGameRunState` (vtable `0xBA36A4`)
+runs each frame through `0x4B4F90` and `0x4B2670`.
+
+`0xAB8CB0` only sends while the vehicle's state `[V+0x67C]` is `0x1D`, and
+reads these fields of the vehicle object `V`:
+
+| Field | Offset |
+|---|---|
+| steering, brake, accelerate (floats) | `+0x500`, `+0x518`, `+0x538` |
+| state | `+0x67C` |
+| world position x, y, z | `+0x175C` |
+| rotation matrix rows, 16 bytes apart (`0x4AF7B0`) | `+0x177C`, `+0x178C`, `+0x179C` |
+| velocity x, y, z | `+0x17BC` |
+| angular velocity x, y, z | `+0x17CC` |
+
+The quaternion is made from the rotation matrix (`0x579A40`). The position
+sent is the world position minus the origin of a track node found by
+`0x8B89A0` from the track object; the node's index is the u16 in bytes 21–22.
+Velocity is copied unscaled, so packet positions and velocities share the
+game's world units.
+
+Pointer chain to the local cars:
+
+```
+X    = heap object whose first dword is 0x00BA36A4   (cInGameRunState)
+R    = [X+0x10]                    race object; frame counter at +0x1A738
+S    = [R+0x14]
+U    = [S+0x130]                   local updaters; count at [U+4]
+G    = [S+0x134]
+upd  = [U+8+4n]                    slot at [upd+0x14], cRemoteDataNetUpdater at [upd+0x1C]
+V    = [[G+0x20+0x20n] + 4 + 4*slot]
+track = [[G+0x18+0x20n] + 0xF4]
+```
+
+## Other names worth knowing
+
+**Read**, from strings only:
+
+- `cVehicleState` (`GameLogicNew`) logs remote-player state changes:
+  `E_RIDERSTATE_ONTRACK`, `_CRASHING`, `_PERFORM_RESPOT`, `_HIDING`,
+  `_NOUPDATE`.
+- Remote cars are dead-reckoned and smoothed; the tweakables live under
+  `Networking/DeadReckoning/*` and `Networking/Use Hermite Interpolation`.
+
+## Open
+
+- Whether the pointer chain holds at run time (`carmem.py` follows it; not yet
+  run during a race).
+- The track lookup at `0x8B89A0` could give each node's exact origin, which
+  would replace the reconstructed tile chain in `track-reconstruction.md`.
+- Whether the world units are metres.

@@ -106,7 +106,11 @@ The human recording is
 |---|---|
 | `x, y, z` | three half-precision floats |
 | `place` | follows the car's place on the track; repeats each lap |
-| `extra` | still not understood; often 0, sometimes 1 |
+| `extra` | often 0, sometimes 1 |
+
+Since then the game's code showed that `place` and `extra` are the low and
+high bytes of one u16, the index of the track node the position is relative
+to (`race-protocol.md`, `game-internals.md`).
 
 Two important details:
 

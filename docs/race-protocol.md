@@ -62,19 +62,36 @@ every 233 ms.
 | 5 | 1 | `0x01` in car updates; unknown |
 | 6 | 23 | car state, below |
 
-Offsets within the car state:
+Offsets within the car state. Fields marked **Read** were read from the
+game's own code (`SplitSecond.exe`: the NetZ dataset `cATVNetDSPlayerUpdater`,
+written at `0x8878B0`, packed at `0x885000`, unpacked at `0x885130`) and then
+checked against three logged races (about 14,000 pairs of updates). The code
+addresses and the car state behind each field are in `game-internals.md`.
 
 | Offset | Field | Status |
 |---|---|---|
-| 0–5 | Position as three half-precision floats, wrapping within some larger cell. Where the cell number is sent is unknown. | Likely |
-| 6–11 | Velocity: all zero in a paused or stopped car. Number format unknown. | Likely |
-| 12–17 | Orientation, sharing byte 13 with the pedals below. | Guess |
-| 13, bits 4–5 | Accelerate, 0–3. A held key or full trigger gives 3. | Confirmed |
-| 13, bits 6–7 | Brake or reverse, 0–3. A held key or full trigger gives 3. | Confirmed |
-| 18–19 | Millisecond clock, wrapping at 32768. | Likely |
+| 0–5 | Position as three half-precision floats: the car's world position minus the origin of the track node in 21–22. | Read |
+| 6–13 | Motion, one u64, below. All zero in a paused or stopped car. | Read, confirmed |
+| 13, bits 4–5 | Accelerate, 0–3 (motion bits 60–61). A held key or full trigger gives 3. | Confirmed |
+| 13, bits 6–7 | Brake or reverse, 0–3 (motion bits 62–63). A held key or full trigger gives 3. | Confirmed |
+| 14–17 | Orientation, a u32 "smallest three" quaternion, below. | Read, confirmed |
+| 18–19 | Millisecond clock, 15 bits. | Read |
 | 20 | Steering, 15 levels from `0x00` (full left) through `0x7f` (centre) to `0xfe` (full right). | Confirmed |
-| 21 | Follows the car's place on the track: repeats each lap. | Likely |
-| 22 | Unknown. | |
+| 21–22 | One u16: the index of the track node the position is relative to (repeats each lap). | Read |
+
+Motion bits 0–9, 10–19 and 20–29 are the velocity x, y, z; bits 30–39, 40–49
+and 50–59 the angular velocity x, y, z. Each 10-bit value is a small float:
+bit 9 sign, bits 5–8 exponent with bias 7, bits 0–4 mantissa (exponent 15 with
+mantissa 30 or 31 is infinity or NaN, exponent 0 denormal). The encoder
+truncates, so values read about 1% low. Checked: velocity matches the position
+change over the clock interval (median ratio 1.012).
+
+Orientation bits 0–1 give the largest component of the quaternion `(x, y, z,
+w)`, which is left out and made positive; bits 2–11, 12–21 and 22–31 hold the
+other three in order, each `n / 1023 · √2 − 1/√2`. Checked: the car's local
+`+z` axis points along its velocity.
+
+Velocity and position are in the same world units, with no scale applied.
 
 Tested with a keyboard and an Xbox controller. The 15 steering levels are
 `0, 18, 36, 54, 73, 91, 109, 127, 145, 163, 181, 200, 218, 236, 254`; no car in
