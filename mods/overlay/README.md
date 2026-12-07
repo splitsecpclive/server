@@ -17,7 +17,7 @@ loading: the race's frame counter stops, or you have finished):
   arc past it, notches without numbers, and red stripes at the end that
   flash at the shift point. In the middle the gear (N standing, R rolling
   backwards; the top gear's loops counted on, as the engine sound shifts)
-  and the speed (km/h, or mph with F7), plus DRIFT while the game counts a drift. Before the
+  and the speed (km/h, or mph with F7). Before the
   start the car is held: 0 km/h in N, the needle following the throttle;
   while wrecked (until the respawn) it reads 0 km/h in N too. Gear and RPM
   are the engine sound's own (`docs/game-internals.md`, "Gear and engine

@@ -1462,10 +1462,6 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     const char *unit = g_mph ? "MPH" : "KM/H";
     text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, unit);
 
-    if (you->drifting)
-        glow_text(cx - text_width(30 * ui, "DRIFT") * 0.5f, py - 34 * ui, 30 * ui, C_DRIFT, COL(251, 146, 60, 40),
-                  "DRIFT");
-
     if (g_debug) {
         float x = px - 250 * ui, y = py + size - 130 * ui, w = 230 * ui;
         rect(L_BG, x - 10 * ui, y - 10 * ui, w + 20 * ui, 140 * ui, C_PANEL);
