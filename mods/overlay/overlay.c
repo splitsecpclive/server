@@ -1,0 +1,1488 @@
+/*
+ * overlay.dll: draws a 3D track map and a speedometer inside Split/Second.
+ *
+ * Inject into the running game with ../telemetry-log's inject_pid.exe:
+ *
+ *   inject_pid.exe <pid> overlay.dll        (eject.exe <pid> to unload)
+ *
+ * It hooks IDirect3DDevice9::Present and draws over each finished frame.
+ * Everything it shows is read from the game's memory with the addresses in
+ * docs/game-internals.md: the cars, their handling block and the camera.
+ * Over the whole screen it draws the road edges, your trail, the cars and
+ * their names in the game camera's own projection (its position, axes and
+ * field of view), so they sit on the real road if the projection is exact.
+ * The map panel is a top-down view centred on you, the camera's heading up.
+ *
+ * Data files, next to the DLL (make_data.py writes them):
+ *   overlay-font.bin   glyph atlas (required for text)
+ *   overlay-track.bin  track centreline in game coordinates (optional)
+ * Log: overlay.log next to the DLL.
+ *
+ * Keys: F8 shows or hides the overlay, F9 zooms the map, F10 turns the
+ * full-screen projection off and on, F11 picks how the camera's two angles
+ * are read as the field of view.
+ */
+#define CINTERFACE
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "user32.lib")
+
+/* ---- Game addresses (docs/game-internals.md) ---------------------------- */
+
+#define RUN_STATE 0x00D66B14u
+#define RUN_STATE_VTABLE 0x00BA36A4u
+#define HANDLING_TABLE 0x00D6A04Cu
+#define HANDLING_STRIDE 0xFA8u
+#define CAMERA_MANAGER 0x00D67710u
+#define CAMERA_VIEW 0x430u
+
+/* ---- Logging ------------------------------------------------------------- */
+
+static HMODULE g_module;
+static char g_dir[MAX_PATH];
+static FILE *g_log;
+
+static void say(const char *fmt, ...) {
+    if (!g_log) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    fprintf(g_log, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+/* ---- Reading the game's memory ------------------------------------------ */
+
+static int peek(DWORD address, void *out, size_t size) {
+    if (address < 0x10000) return 0;
+    __try {
+        memcpy(out, (const void *)(UINT_PTR)address, size);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static DWORD word(DWORD address) {
+    DWORD value = 0;
+    return peek(address, &value, 4) ? value : 0;
+}
+
+typedef struct {
+    int slot, local, ai, handling, drifting;
+    DWORD state;
+    float steer, brake, accel;
+    float pos[3];
+    float rot[3][4]; /* rows: left, up, nose */
+    float vel[3];
+    float mph, slip;
+    char name[33]; /* player record +0x78 */
+    int has_box;
+    float box_min[3], box_max[3]; /* bounding box in the car's frame, handling +0xF2C/+0xF3C */
+} Car;
+
+static int finite3(const float *v) {
+    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
+}
+
+static int read_cars(Car *cars, int max) {
+    if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
+    DWORD race = word(RUN_STATE + 0x10);
+    DWORD sub = race ? word(race + 0x14) : 0;
+    if (!sub) return 0;
+    DWORD updaters = word(sub + 0x130), groups = word(sub + 0x134);
+    DWORD count = updaters ? word(updaters + 4) : 0;
+    if (!groups || count == 0 || count > 16) return 0;
+    DWORD handling = word(HANDLING_TABLE);
+    int n = 0;
+    for (DWORD i = 0; i < count && n < max; i++) {
+        DWORD updater = word(updaters + 8 + 4 * i);
+        if (!updater) continue;
+        DWORD slot = word(updater + 0x14);
+        DWORD net = word(updater + 0x20);
+        DWORD player = net ? word(net + 0x18) : 0;
+        DWORD table = word(groups + 0x20 + 0x20 * i);
+        BYTE flags;
+        if (!player || !table || slot > 15 || !peek(player + 0x6C, &flags, 1)) continue;
+        DWORD v = word(table + 4 + 4 * slot);
+        if (!v) continue;
+        Car *c = &cars[n];
+        memset(c, 0, sizeof *c);
+        c->slot = (int)slot;
+        c->local = !(flags & 0x10);
+        c->ai = (flags & 0x08) != 0;
+        if (!peek(player + 0x78, c->name, 32)) c->name[0] = 0;
+        c->name[32] = 0;
+        for (char *ch = c->name; *ch; ch++)
+            if (*ch < 32 || *ch > 126) *ch = '?';
+        if (!peek(v + 0x500, &c->steer, 4) || !peek(v + 0x518, &c->brake, 4) ||
+            !peek(v + 0x538, &c->accel, 4) || !peek(v + 0x67C, &c->state, 4) ||
+            !peek(v + 0x175C, c->pos, 12) || !peek(v + 0x177C, c->rot, 48) ||
+            !peek(v + 0x17BC, c->vel, 12) || !finite3(c->pos) || !finite3(c->vel))
+            continue;
+        if (handling) {
+            DWORD block = handling + HANDLING_STRIDE * slot;
+            BYTE drifting;
+            if (peek(block + 0xF4C, &c->mph, 4) && peek(block + 0xF58, &c->slip, 4) &&
+                peek(block + 0xF88, &drifting, 1)) {
+                c->drifting = drifting != 0;
+                c->handling = 1;
+            }
+            c->has_box = peek(block + 0xF2C, c->box_min, 12) && peek(block + 0xF3C, c->box_max, 12) &&
+                         finite3(c->box_min) && finite3(c->box_max) &&
+                         c->box_max[0] > c->box_min[0] && c->box_max[2] - c->box_min[2] < 30.0f;
+        }
+        n++;
+    }
+    return n;
+}
+
+/* Race progress, per game-logic index (the slot). */
+typedef struct {
+    int laps, total_laps;
+    float distance, lap_length, time;
+} Progress;
+
+static int read_progress(Progress *out, int max) {
+    if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
+    DWORD race = word(RUN_STATE + 0x10);
+    DWORD sub = race ? word(race + 0x14) : 0;
+    DWORD logic = sub ? word(sub + 0xE4) : 0; /* GameLogicNew::cGameLogic */
+    if (!logic || word(logic) != 0x00BA9A74u) return 0;
+    DWORD n = word(logic + 0x18);
+    if (n == 0 || n > (DWORD)max) return 0;
+    for (DWORD i = 0; i < n; i++) {
+        Progress *p = &out[i];
+        memset(p, 0, sizeof *p);
+        p->laps = -1;
+        DWORD player = word(logic + 0x70 + 4 * i); /* cPlayerLogic */
+        DWORD track = player ? word(player + 0xB0) : 0;
+        DWORD output = track ? word(track + 0x2C) : 0; /* cTrackLogicOutput */
+        DWORD laps = player ? word(player + 0xB4) : 0; /* cLaps */
+        if (!output || word(output) != 0x00BA7AB4u || !laps || word(laps) != 0x00BA8DE8u) continue;
+        if (!peek(output + 0x24, &p->distance, 4) || !peek(output + 0x2C, &p->lap_length, 4) ||
+            !peek(laps + 0x3C, &p->laps, 4) || !peek(laps + 0x8C, &p->total_laps, 4) ||
+            !peek(laps + 0xBC, &p->time, 4))
+            p->laps = -1;
+    }
+    return (int)n;
+}
+
+/* rows: position, left, up, forward; then the two angles */
+static float g_cam_angles[2];
+static int read_camera(float cam[4][4]) {
+    DWORD manager = word(CAMERA_MANAGER);
+    if (!manager || !peek(manager + CAMERA_VIEW, cam, 64) ||
+        !peek(manager + CAMERA_VIEW + 0x40, g_cam_angles, 8))
+        return 0;
+    return finite3(cam[0]) && finite3(cam[3]);
+}
+
+/* ---- Vector helpers ------------------------------------------------------ */
+
+static float dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static float len3(const float *a) { return sqrtf(dot3(a, a)); }
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* ---- Batched drawing ----------------------------------------------------- */
+
+typedef struct {
+    float x, y, z, rhw;
+    DWORD colour;
+    float u, v;
+} Vtx;
+#define VTX_FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+#define COL(r, g, b, a) D3DCOLOR_ARGB((a), (r), (g), (b))
+
+/* Drawn in this order: panels, map (clipped to its panel), bars, text. */
+enum { L_WORLD, L_BG, L_MAP, L_FG, L_TEXT, L_COUNT };
+static int g_world_layer = L_MAP; /* where world_line and world_poly draw */
+typedef struct {
+    Vtx *v;
+    int n, cap;
+} Layer;
+static Layer g_layers[L_COUNT];
+static RECT g_map_rect, g_label_bounds;
+
+static void put(int layer, float x, float y, DWORD colour, float u, float v) {
+    Layer *l = &g_layers[layer];
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 4096;
+        Vtx *grown = (Vtx *)realloc(l->v, sizeof(Vtx) * cap);
+        if (!grown) return;
+        l->v = grown;
+        l->cap = cap;
+    }
+    Vtx *o = &l->v[l->n++];
+    o->x = x - 0.5f;
+    o->y = y - 0.5f;
+    o->z = 0.0f;
+    o->rhw = 1.0f;
+    o->colour = colour;
+    o->u = u;
+    o->v = v;
+}
+
+static void tri(int layer, float x0, float y0, float x1, float y1, float x2, float y2, DWORD c) {
+    put(layer, x0, y0, c, 0, 0);
+    put(layer, x1, y1, c, 0, 0);
+    put(layer, x2, y2, c, 0, 0);
+}
+
+static void quad(int layer, const float *xy, DWORD c) { /* 4 points, in order */
+    tri(layer, xy[0], xy[1], xy[2], xy[3], xy[4], xy[5], c);
+    tri(layer, xy[0], xy[1], xy[4], xy[5], xy[6], xy[7], c);
+}
+
+static void rect(int layer, float x, float y, float w, float h, DWORD c) {
+    float xy[8] = {x, y, x + w, y, x + w, y + h, x, y + h};
+    quad(layer, xy, c);
+}
+
+static void line(int layer, float x0, float y0, float x1, float y1, float width, DWORD c) {
+    float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
+    if (l < 0.01f) return;
+    float nx = -dy / l * width * 0.5f, ny = dx / l * width * 0.5f;
+    float xy[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
+    quad(layer, xy, c);
+}
+
+/* ---- Text ---------------------------------------------------------------- */
+
+static struct {
+    int cell_w, cell_h, cols, rows, w, h, pad;
+    WORD advance[95];
+    BYTE *alpha;
+} g_font;
+static IDirect3DTexture9 *g_texture;
+static IDirect3DDevice9 *g_texture_device;
+
+static void *load_file(const char *name, size_t *size) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\%s", g_dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *data = n > 0 ? malloc((size_t)n) : NULL;
+    if (data && fread(data, 1, (size_t)n, f) != (size_t)n) {
+        free(data);
+        data = NULL;
+    }
+    fclose(f);
+    if (data) *size = (size_t)n;
+    return data;
+}
+
+static void load_font(void) {
+    size_t size = 0;
+    BYTE *data = (BYTE *)load_file("overlay-font.bin", &size);
+    WORD h[7];
+    if (!data || size < 18 + 190 || memcmp(data, "SSF2", 4) != 0) {
+        say("no overlay-font.bin (SSF2): text is off");
+        free(data);
+        return;
+    }
+    memcpy(h, data + 4, 14);
+    if (size < 18 + 190 + (size_t)h[4] * h[5]) {
+        say("overlay-font.bin is short");
+        free(data);
+        return;
+    }
+    g_font.cell_w = h[0];
+    g_font.cell_h = h[1];
+    g_font.cols = h[2];
+    g_font.rows = h[3];
+    g_font.w = h[4];
+    g_font.h = h[5];
+    g_font.pad = h[6];
+    memcpy(g_font.advance, data + 18, 190);
+    g_font.alpha = data + 18 + 190;
+    say("font: cells %dx%d, atlas %dx%d", g_font.cell_w, g_font.cell_h, g_font.w, g_font.h);
+}
+
+static void ensure_texture(IDirect3DDevice9 *device) {
+    if (!g_font.alpha || (g_texture && g_texture_device == device)) return;
+    /* A texture from another device is leaked rather than released here. */
+    g_texture = NULL;
+    g_texture_device = device;
+    if (FAILED(IDirect3DDevice9_CreateTexture(device, g_font.w, g_font.h, 1, 0, D3DFMT_A8R8G8B8,
+                                              D3DPOOL_MANAGED, &g_texture, NULL))) {
+        say("CreateTexture failed");
+        g_texture = NULL;
+        return;
+    }
+    D3DLOCKED_RECT locked;
+    if (FAILED(IDirect3DTexture9_LockRect(g_texture, 0, &locked, NULL, 0))) {
+        IDirect3DTexture9_Release(g_texture);
+        g_texture = NULL;
+        return;
+    }
+    for (int y = 0; y < g_font.h; y++) {
+        DWORD *row = (DWORD *)((BYTE *)locked.pBits + y * locked.Pitch);
+        for (int x = 0; x < g_font.w; x++)
+            row[x] = ((DWORD)g_font.alpha[y * g_font.w + x] << 24) | 0x00FFFFFF;
+    }
+    IDirect3DTexture9_UnlockRect(g_texture, 0);
+}
+
+static float text_width(float size, const char *s) {
+    if (!g_font.cell_h) return 0;
+    float w = 0;
+    for (; *s; s++) {
+        int index = (unsigned char)*s - 32;
+        if (index >= 0 && index < 95) w += g_font.advance[index];
+    }
+    return w * size / g_font.cell_h;
+}
+
+/* size is the line height in pixels; returns the x after the text */
+static float text(float x, float y, float size, DWORD c, const char *s) {
+    if (!g_font.cell_h) return x;
+    float scale = size / g_font.cell_h, w = g_font.cell_w * scale, pad = g_font.pad * scale;
+    for (; *s; s++) {
+        int index = (unsigned char)*s - 32;
+        if (index < 0 || index >= 95) continue;
+        if (index > 0) {
+            float u0 = (float)(index % g_font.cols * g_font.cell_w) / g_font.w;
+            float v0 = (float)(index / g_font.cols * g_font.cell_h) / g_font.h;
+            float u1 = u0 + (float)g_font.cell_w / g_font.w, v1 = v0 + (float)g_font.cell_h / g_font.h;
+            float x0 = x - pad;
+            put(L_TEXT, x0, y, c, u0, v0);
+            put(L_TEXT, x0 + w, y, c, u1, v0);
+            put(L_TEXT, x0 + w, y + size, c, u1, v1);
+            put(L_TEXT, x0, y, c, u0, v0);
+            put(L_TEXT, x0 + w, y + size, c, u1, v1);
+            put(L_TEXT, x0, y + size, c, u0, v1);
+        }
+        x += g_font.advance[index] * scale;
+    }
+    return x;
+}
+
+/* ---- Style: the game's HUD is white, cyan accents, red for the place ---- */
+
+#define C_PANEL COL(6, 14, 26, 150)
+#define C_ACCENT COL(47, 211, 245, 255)
+#define C_WHITE COL(255, 255, 255, 255)
+#define C_LABEL COL(140, 200, 228, 255)
+#define C_DIM COL(120, 150, 170, 255)
+#define C_RED COL(240, 48, 60, 255)
+#define C_DRIFT COL(251, 146, 60, 255)
+#define C_TRACK COL(30, 50, 70, 220)
+
+/* A panel: translucent navy with a cyan line along its top. */
+static void panel(float x, float y, float w, float h, float ui) {
+    rect(L_BG, x, y, w, h, C_PANEL);
+    rect(L_BG, x, y, w, 3 * ui, C_ACCENT);
+}
+
+/* ---- Track ----------------------------------------------------------------- */
+
+/* The road: nodes with edge points, joined by links. Read from the game's
+   AI track graph when there is one, else from overlay-track.bin. */
+#define MAX_NODES 4096
+typedef struct {
+    int n, links, from_game;
+    float centre[MAX_NODES][3], left[MAX_NODES][3], right[MAX_NODES][3];
+    int a[MAX_NODES], b[MAX_NODES];
+    BYTE drivable[MAX_NODES]; /* per link: drawn only when set */
+} Road;
+/* g_model: the website's model from overlay-track.bin, the real road (its
+   edges come from where cars drive). g_track: the game's AI track graph,
+   drawn only as the AI's line: its node width is the AI's corridor, not the
+   road's edge (game-internals.md). */
+static Road g_track, g_model;
+static float g_width_scale = 0.5f; /* node width +0x40 times this, each side */
+
+/* Every solved tile of the reconstruction, by node index (place | extra << 8):
+   joined along the game's open links they draw the tiles the website's roads
+   do not cover (the extras: alternative lanes, the route change). */
+static float g_tile[MAX_NODES][3];
+static BYTE g_tile_ok[MAX_NODES];
+
+/* Adds one polyline of (x, y, z, width) points to g_model as a road. */
+static void add_model_line(const float (*pts)[4], int n, int closed) {
+    int base = g_model.n;
+    if (n < 2 || base + n > MAX_NODES) return;
+    for (int i = 0; i < n; i++) {
+        int prev = i > 0 ? i - 1 : (closed ? n - 1 : 0);
+        int next = i < n - 1 ? i + 1 : (closed ? 0 : i);
+        float dx = pts[next][0] - pts[prev][0], dz = pts[next][2] - pts[prev][2];
+        float l = sqrtf(dx * dx + dz * dz);
+        if (l < 1e-3f) l = 1;
+        float half = pts[i][3] * 0.5f, px = -dz / l * half, pz = dx / l * half;
+        const float *p = pts[i];
+        float *c = g_model.centre[base + i], *lft = g_model.left[base + i], *rgt = g_model.right[base + i];
+        c[0] = p[0], c[1] = p[1], c[2] = p[2];
+        lft[0] = p[0] + px, lft[1] = p[1], lft[2] = p[2] + pz;
+        rgt[0] = p[0] - px, rgt[1] = p[1], rgt[2] = p[2] - pz;
+    }
+    for (int i = 0; i < n - (closed ? 0 : 1) && g_model.links < MAX_NODES; i++) {
+        g_model.a[g_model.links] = base + i;
+        g_model.drivable[g_model.links] = 1;
+        g_model.b[g_model.links++] = base + (i + 1) % n;
+    }
+    g_model.n = base + n;
+}
+
+static void load_track(void) {
+    size_t size = 0, at = 8;
+    BYTE *data = (BYTE *)load_file("overlay-track.bin", &size);
+    DWORD lines = 0, tiles = 0;
+    if (!data || size < 8 || memcmp(data, "SST2", 4) != 0) {
+        say("no overlay-track.bin (SST2): the map shows the game's AI line and cars only");
+        free(data);
+        return;
+    }
+    memcpy(&lines, data + 4, 4);
+    g_model.n = g_model.links = 0;
+    for (DWORD k = 0; k < lines && at + 8 <= size; k++) {
+        DWORD closed, n;
+        memcpy(&closed, data + at, 4);
+        memcpy(&n, data + at + 4, 4);
+        at += 8;
+        if (at + (size_t)n * 16 > size) break;
+        add_model_line((const float (*)[4])(data + at), (int)n, closed != 0);
+        at += (size_t)n * 16;
+    }
+    if (at + 4 <= size) memcpy(&tiles, data + at, 4), at += 4;
+    memset(g_tile_ok, 0, sizeof g_tile_ok);
+    int placed = 0;
+    for (DWORD k = 0; k < tiles && at + 16 <= size; k++, at += 16) {
+        DWORD node;
+        memcpy(&node, data + at, 4);
+        if (node >= MAX_NODES) continue;
+        memcpy(g_tile[node], data + at + 4, 12);
+        g_tile_ok[node] = 1;
+        placed++;
+    }
+    free(data);
+    say("track file: %lu roads, %d points, %d tiles", (unsigned long)lines, g_model.n, placed);
+}
+
+/* SSAITrack: statics hold the node array (vtable, data, index; 12 bytes each)
+   and the link array (same shape, data starts with its two node objects).
+   Node data: orientation quaternion +0x00 (z along the track), position
+   +0x10, width +0x40. Link data +0xCC points to its section's entry
+   (vtable 0xC64E58, data); section data +0x30 points to a state block whose
+   first float is 1.0 while the section is open and 0.0 while it is closed
+   (route changes not taken, alternative paths). */
+#define TRACK_LINKS 0x00D7083Cu
+#define TRACK_NODES 0x00D70840u
+#define NODE_VTABLE 0x00C64E3Cu
+#define LINK_VTABLE 0x00C64E14u
+
+/* Logs each section's open state when it is first seen and whenever it
+   changes, with its first link, so a route change shows in overlay.log. */
+static void note_section(DWORD section, int from, int to, int open) {
+    static DWORD seen[64];
+    static BYTE state[64];
+    static int count;
+    if (!section) return;
+    for (int i = 0; i < count; i++)
+        if (seen[i] == section) {
+            if (state[i] != open) say("track section %d (from link %d->%d) is now %s", i, from, to, open ? "OPEN" : "closed");
+            state[i] = (BYTE)open;
+            return;
+        }
+    if (count < 64) {
+        if (!open) say("track section %d (from link %d->%d) is closed", count, from, to);
+        seen[count] = section;
+        state[count++] = (BYTE)open;
+    }
+}
+
+static void read_track_graph(void) {
+    DWORD nodes = word(TRACK_NODES), links = word(TRACK_LINKS);
+    if (!nodes || !links) return;
+    int n = 0, m = 0;
+    for (; n < MAX_NODES; n++) {
+        DWORD node = nodes + 12 * n, data;
+        float q[4], p[3], width;
+        if (word(node) != NODE_VTABLE || word(node + 8) != (DWORD)n) break;
+        data = word(node + 4);
+        if (!peek(data, q, 16) || !peek(data + 0x10, p, 12) || !peek(data + 0x40, &width, 4)) break;
+        /* the node's x axis: q * (1, 0, 0) */
+        float ax = 1 - 2 * (q[1] * q[1] + q[2] * q[2]);
+        float ay = 2 * (q[0] * q[1] + q[3] * q[2]);
+        float az = 2 * (q[0] * q[2] - q[3] * q[1]);
+        float half = width * g_width_scale;
+        memcpy(g_track.centre[n], p, sizeof p);
+        g_track.left[n][0] = p[0] + ax * half;
+        g_track.left[n][1] = p[1] + ay * half;
+        g_track.left[n][2] = p[2] + az * half;
+        g_track.right[n][0] = p[0] - ax * half;
+        g_track.right[n][1] = p[1] - ay * half;
+        g_track.right[n][2] = p[2] - az * half;
+    }
+    if (n < 2) return;
+    for (int i = 0; i < MAX_NODES; i++) {
+        DWORD link = links + 12 * i, data = word(link + 4);
+        if (word(link) != LINK_VTABLE || word(link + 8) != (DWORD)i || !data) break;
+        DWORD from = word(data), to = word(data + 4);
+        if (from < nodes || to < nodes) continue;
+        DWORD fa = (from - nodes) / 12, ta = (to - nodes) / 12;
+        if (fa >= (DWORD)n || ta >= (DWORD)n) continue;
+        DWORD section = word(data + 0xCC), state = section ? word(word(section + 4) + 0x30) : 0;
+        float open = 1.0f;
+        if (state) peek(state, &open, 4);
+        note_section(section, (int)fa, (int)ta, open != 0.0f);
+        g_track.a[m] = (int)fa;
+        g_track.drivable[m] = open != 0.0f;
+        g_track.b[m++] = (int)ta;
+    }
+    if (m == 0) return;
+    /* An open section reached only through a closed one (the rest of a route
+       change) is not drivable either: keep only links whose start has a
+       drivable way in and whose end has a drivable way out. */
+    static BYTE in[MAX_NODES], out[MAX_NODES];
+    for (int changed = 1; changed;) {
+        changed = 0;
+        memset(in, 0, sizeof in);
+        memset(out, 0, sizeof out);
+        for (int l = 0; l < m; l++)
+            if (g_track.drivable[l]) in[g_track.b[l]] = out[g_track.a[l]] = 1;
+        for (int l = 0; l < m; l++)
+            if (g_track.drivable[l] && (!in[g_track.a[l]] || !out[g_track.b[l]])) {
+                g_track.drivable[l] = 0;
+                changed = 1;
+            }
+    }
+    static int last_drivable = -1;
+    int drivable = 0;
+    for (int l = 0; l < m; l++) drivable += g_track.drivable[l];
+    if (!g_track.from_game || g_track.n != n || g_track.links != m || drivable != last_drivable)
+        say("track graph from the game: %d nodes, %d links, %d drivable", n, m, drivable);
+    last_drivable = drivable;
+    g_track.n = n;
+    g_track.links = m;
+    g_track.from_game = 1;
+
+}
+
+/* ---- The map's virtual camera ------------------------------------------- */
+
+#define NEAR_Z 0.3f
+typedef struct {
+    float eye[3], right[3], up[3], dir[3];
+    float f, cx, cy, far_z;
+} View;
+
+static void to_view(const View *v, const float *p, float *o) {
+    float r[3] = {p[0] - v->eye[0], p[1] - v->eye[1], p[2] - v->eye[2]};
+    o[0] = dot3(r, v->right);
+    o[1] = dot3(r, v->up);
+    o[2] = dot3(r, v->dir);
+}
+
+static void to_screen(const View *v, const float *o, float *xy) {
+    xy[0] = v->cx + o[0] / o[2] * v->f;
+    xy[1] = v->cy - o[1] / o[2] * v->f;
+}
+
+static DWORD fade(const View *v, DWORD c, float depth) {
+    float k = clampf((v->far_z - depth) / (v->far_z * 0.35f), 0.0f, 1.0f);
+    return (c & 0x00FFFFFF) | ((DWORD)((c >> 24) * k) << 24);
+}
+
+static void world_line(const View *v, const float *p, const float *q, float width, DWORD c) {
+    float a[3], b[3];
+    to_view(v, p, a);
+    to_view(v, q, b);
+    if ((a[2] < NEAR_Z && b[2] < NEAR_Z) || (a[2] > v->far_z && b[2] > v->far_z)) return;
+    if (a[2] < NEAR_Z || b[2] < NEAR_Z) {
+        float *in = a[2] < NEAR_Z ? a : b, *out = a[2] < NEAR_Z ? b : a;
+        float t = (NEAR_Z - in[2]) / (out[2] - in[2]);
+        for (int k = 0; k < 3; k++) in[k] += (out[k] - in[k]) * t;
+    }
+    float s0[2], s1[2];
+    to_screen(v, a, s0);
+    to_screen(v, b, s1);
+    line(g_world_layer, s0[0], s0[1], s1[0], s1[1], width, fade(v, c, a[2] < b[2] ? a[2] : b[2]));
+}
+
+/* A convex polygon, clipped at the near plane, drawn as a fan. */
+static void world_poly(const View *v, const float *const *p, int count, DWORD c) {
+    float in[8][3], out[12][3];
+    int n = 0, far_count = 0;
+    for (int i = 0; i < count && i < 8; i++) {
+        to_view(v, p[i], in[i]);
+        far_count += in[i][2] > v->far_z;
+    }
+    if (far_count == count) return;
+    float nearest = 1e9f;
+    for (int i = 0; i < count; i++) {
+        const float *a = in[i], *b = in[(i + 1) % count];
+        int a_in = a[2] >= NEAR_Z, b_in = b[2] >= NEAR_Z;
+        if (a_in) memcpy(out[n++], a, sizeof out[0]);
+        if (a_in != b_in) {
+            float t = (NEAR_Z - a[2]) / (b[2] - a[2]);
+            for (int k = 0; k < 3; k++) out[n][k] = a[k] + (b[k] - a[k]) * t;
+            n++;
+        }
+    }
+    if (n < 3) return;
+    float xy[12][2];
+    for (int i = 0; i < n; i++) {
+        if (out[i][2] < nearest) nearest = out[i][2];
+        to_screen(v, out[i], xy[i]);
+    }
+    c = fade(v, c, nearest);
+    for (int i = 1; i + 1 < n; i++)
+        tri(g_world_layer, xy[0][0], xy[0][1], xy[i][0], xy[i][1], xy[i + 1][0], xy[i + 1][1], c);
+}
+
+static void world_quad(const View *v, const float *p0, const float *p1, const float *p2,
+                       const float *p3, DWORD c) {
+    const float *p[4] = {p0, p1, p2, p3};
+    world_poly(v, p, 4, c);
+}
+
+/* How the camera's two angles (+0x470, +0x474) become the field of view. */
+static int g_fov_mode = 1; /* checked: angle 1 is the vertical field of view */
+static const char *const g_fov_names[] = {
+    "vfov = angle 2", "vfov = angle 1", "hfov = angle 1", "hfov = angle 2"};
+
+/* The game camera's own projection, into a w x h rectangle at (x, y). */
+static void camera_view(View *v, float cam[4][4], float x, float y, float w, float h) {
+    for (int k = 0; k < 3; k++) {
+        v->eye[k] = cam[0][k];
+        v->right[k] = -cam[1][k];
+        v->up[k] = cam[2][k];
+        v->dir[k] = cam[3][k];
+    }
+    float a1 = g_cam_angles[0], a2 = g_cam_angles[1];
+    if (!(a1 > 0.1f && a1 < 3.0f)) a1 = 1.221f;
+    if (!(a2 > 0.1f && a2 < 3.0f)) a2 = 0.916f;
+    switch (g_fov_mode) {
+    case 0: v->f = h * 0.5f / tanf(a2 * 0.5f); break;
+    case 1: v->f = h * 0.5f / tanf(a1 * 0.5f); break;
+    case 2: v->f = w * 0.5f / tanf(a1 * 0.5f); break;
+    default: v->f = w * 0.5f / tanf(a2 * 0.5f); break;
+    }
+    v->cx = x + w * 0.5f;
+    v->cy = y + h * 0.5f;
+    v->far_z = 1000.0f;
+}
+
+/* ---- Overlay state ----------------------------------------------------- */
+
+static int g_visible = 1, g_full_screen = 1;
+static float g_lead = 0.033f; /* seconds; see read_settings */
+
+#define TRAIL 1500
+static struct {
+    float pos[3];
+    int drifting;
+} g_trail[TRAIL];
+static int g_trail_head, g_trail_count;
+
+#define HISTORY 200 /* 10 s at 20 Hz */
+static struct {
+    float kmh;
+    int drifting;
+} g_history[HISTORY];
+static int g_history_head, g_history_count;
+static ULONGLONG g_history_time;
+
+static void remember(const Car *you) {
+    if (g_trail_count) {
+        float *last = g_trail[(g_trail_head + TRAIL - 1) % TRAIL].pos;
+        float d[3] = {you->pos[0] - last[0], you->pos[1] - last[1], you->pos[2] - last[2]};
+        float gap = len3(d);
+        if (gap > 60.0f) g_trail_count = 0; /* respawn or new race */
+        else if (gap < 1.5f) goto history;
+    }
+    memcpy(g_trail[g_trail_head].pos, you->pos, sizeof you->pos);
+    g_trail[g_trail_head].drifting = you->drifting;
+    g_trail_head = (g_trail_head + 1) % TRAIL;
+    if (g_trail_count < TRAIL) g_trail_count++;
+history: {
+    ULONGLONG now = GetTickCount64();
+    if (now - g_history_time < 50) return;
+    g_history_time = now;
+    g_history[g_history_head].kmh = len3(you->vel) * 3.6f;
+    g_history[g_history_head].drifting = you->drifting;
+    g_history_head = (g_history_head + 1) % HISTORY;
+    if (g_history_count < HISTORY) g_history_count++;
+}
+}
+
+static float drift_angle(const Car *c) { /* degrees, positive: nose right of travel */
+    if (len3(c->vel) < 3.0f) return 0.0f;
+    return atan2f(dot3(c->vel, c->rot[0]), dot3(c->vel, c->rot[2])) * 57.29578f;
+}
+
+/* ---- Building the frame ------------------------------------------------ */
+
+static void draw_world(const View *v, float ui, const Car *cars, int count, const Car *you);
+static void label(float x, float y, float ui, DWORD c, const char *s);
+
+/* Corner i of a car's box: bit 0 picks x (along row 0, left), bit 1 y (up),
+   bit 2 z (along row 2, the nose); 0 the minimum, 1 the maximum. */
+static void box_corner(const Car *c, int i, float *o) {
+    float x = i & 1 ? c->box_max[0] : c->box_min[0];
+    float y = i & 2 ? c->box_max[1] : c->box_min[1];
+    float z = i & 4 ? c->box_max[2] : c->box_min[2];
+    for (int k = 0; k < 3; k++) o[k] = c->pos[k] + c->rot[0][k] * x + c->rot[1][k] * y + c->rot[2][k] * z;
+}
+
+static void world_box(const View *v, const Car *c, float width, DWORD colour, DWORD nose) {
+    float p[8][3];
+    for (int i = 0; i < 8; i++) box_corner(c, i, p[i]);
+    for (int i = 0; i < 8; i++)
+        for (int bit = 1; bit < 8; bit <<= 1)
+            if (!(i & bit)) /* front edges (z max on both ends) in the nose colour */
+                world_line(v, p[i], p[i | bit], width, (i & 4) && bit != 4 ? nose : colour);
+}
+
+/* ---- Top-down map: centred on you, the camera's heading up --------------- */
+
+static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres across */
+static int g_zoom = 1;
+
+typedef struct {
+    float ox, oz, fx, fz, rx, rz, k, cx, cy;
+} Top;
+
+static void top_point(const Top *t, const float *p, float *xy) {
+    float dx = p[0] - t->ox, dz = p[2] - t->oz;
+    xy[0] = t->cx + (dx * t->rx + dz * t->rz) * t->k;
+    xy[1] = t->cy - (dx * t->fx + dz * t->fz) * t->k;
+}
+
+static void top_line(const Top *t, const float *p, const float *q, float width, DWORD c) {
+    float a[2], b[2];
+    top_point(t, p, a);
+    top_point(t, q, b);
+    line(L_MAP, a[0], a[1], b[0], b[1], width, c);
+}
+
+static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
+                      const Car *you, float cam[4][4], int has_camera) {
+    panel(px, py, pw, ph, ui);
+    g_map_rect.left = (LONG)px;
+    g_map_rect.top = (LONG)py;
+    g_map_rect.right = (LONG)(px + pw);
+    g_map_rect.bottom = (LONG)(py + ph);
+    if (!you) {
+        text(px + 12 * ui, py + 10 * ui, 24 * ui, C_LABEL, "WAITING FOR A RACE");
+        return;
+    }
+
+    /* Heading: the game camera's, flattened; the car's if there is none. */
+    const float *forward = has_camera ? cam[3] : you->rot[2];
+    float fx = forward[0], fz = forward[2], l = sqrtf(fx * fx + fz * fz);
+    if (l < 0.2f) fx = you->rot[2][0], fz = you->rot[2][2], l = sqrtf(fx * fx + fz * fz);
+    if (l < 1e-3f) return;
+    Top t;
+    t.fx = fx / l;
+    t.fz = fz / l;
+    /* right = -left; the car's left is row 0, so right is (-fz, fx) turned the same way */
+    const float *left = has_camera ? cam[1] : you->rot[0];
+    t.rx = -t.fz;
+    t.rz = t.fx;
+    if (t.rx * left[0] + t.rz * left[2] > 0) t.rx = -t.rx, t.rz = -t.rz;
+    t.ox = you->pos[0];
+    t.oz = you->pos[2];
+    t.k = pw / g_zooms[g_zoom];
+    t.cx = px + pw * 0.5f;
+    t.cy = py + ph * 0.62f;
+
+    /* Road: the website's (where cars drive), else the game's AI corridor */
+    const Road *road = g_model.links ? &g_model : &g_track;
+    for (int l = 0; l < road->links; l++) {
+        if (!road->drivable[l]) continue;
+        int i = road->a[l], j = road->b[l];
+        float xy[8];
+        top_point(&t, road->left[i], xy);
+        top_point(&t, road->left[j], xy + 2);
+        top_point(&t, road->right[j], xy + 4);
+        top_point(&t, road->right[i], xy + 6);
+        quad(L_MAP, xy, C_TRACK);
+    }
+    for (int l = 0; l < road->links; l++) {
+        if (!road->drivable[l]) continue;
+        int i = road->a[l], j = road->b[l];
+        top_line(&t, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
+        top_line(&t, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
+    }
+    /* The reconstructed tiles joined along the game's open links */
+    if (g_track.from_game)
+        for (int l = 0; l < g_track.links; l++) {
+            int i = g_track.a[l], j = g_track.b[l];
+            if (g_track.drivable[l] && g_tile_ok[i] && g_tile_ok[j])
+                top_line(&t, g_tile[i], g_tile[j], 2.5f * ui, COL(47, 211, 245, 150));
+        }
+    /* The AI's line through the drivable sections (a route change shows here) */
+    if (g_track.from_game)
+        for (int l = 0; l < g_track.links; l++)
+            if (g_track.drivable[l])
+                top_line(&t, g_track.centre[g_track.a[l]], g_track.centre[g_track.b[l]], 1.5f * ui, COL(255, 255, 255, 150));
+
+    /* Your trail, orange where the game flagged a drift */
+    for (int i = 1; i < g_trail_count; i++) {
+        int a = (g_trail_head + TRAIL - g_trail_count + i - 1) % TRAIL, b = (a + 1) % TRAIL;
+        DWORD c = g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 200);
+        top_line(&t, g_trail[a].pos, g_trail[b].pos, 3 * ui, c);
+    }
+
+    /* The game camera: a dot and its view direction */
+    if (has_camera) {
+        float a[2], b[2], ahead[3] = {cam[0][0] + cam[3][0] * 25, 0, cam[0][2] + cam[3][2] * 25};
+        top_point(&t, cam[0], a);
+        top_point(&t, ahead, b);
+        line(L_MAP, a[0], a[1], b[0], b[1], 1.5f * ui, COL(34, 211, 238, 160));
+        rect(L_MAP, a[0] - 3 * ui, a[1] - 3 * ui, 6 * ui, 6 * ui, COL(34, 211, 238, 255));
+    }
+
+    /* Other cars, with names */
+    g_label_bounds = g_map_rect;
+    for (int i = 0; i < count; i++) {
+        const Car *c = &cars[i];
+        if (c == you) continue;
+        float s2[2];
+        top_point(&t, c->pos, s2);
+        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+        float r = 6 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
+        quad(L_MAP, xy, colour);
+        label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
+    }
+
+    /* You: the footprint of your car's box, its nose edge brighter */
+    DWORD fill = you->drifting ? COL(251, 146, 60, 200) : COL(255, 255, 255, 170);
+    DWORD edge = you->drifting ? COL(251, 146, 60, 255) : COL(255, 255, 255, 255);
+    if (you->has_box) {
+        float c[4][3], xy[8];
+        box_corner(you, 0, c[0]);
+        box_corner(you, 1, c[1]);
+        box_corner(you, 5, c[2]);
+        box_corner(you, 4, c[3]);
+        for (int i = 0; i < 4; i++) top_point(&t, c[i], xy + 2 * i);
+        quad(L_MAP, xy, fill);
+        for (int i = 0; i < 4; i++)
+            line(L_MAP, xy[2 * i], xy[2 * i + 1], xy[(2 * i + 2) % 8], xy[(2 * i + 3) % 8],
+                 (i == 2 ? 3.0f : 1.5f) * ui, i == 2 ? COL(34, 197, 94, 255) : edge);
+    } else {
+        float centre[2];
+        top_point(&t, you->pos, centre);
+        rect(L_MAP, centre[0] - 4 * ui, centre[1] - 4 * ui, 8 * ui, 8 * ui, edge);
+    }
+
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", g_zooms[g_zoom], g_fov_names[g_fov_mode]);
+    text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
+}
+
+/* Text is not clipped by the scissor, so labels outside the view are skipped. */
+static void label(float x, float y, float ui, DWORD c, const char *s) {
+    float size = 20 * ui, w = text_width(size, s);
+    x -= w * 0.5f;
+    if (x < g_label_bounds.left || x + w > g_label_bounds.right || y < g_label_bounds.top ||
+        y + size > g_label_bounds.bottom)
+        return;
+    rect(L_FG, x - 4 * ui, y, w + 8 * ui, size, COL(6, 14, 26, 140));
+    text(x, y, size, c, s);
+}
+
+static void draw_world(const View *pv, float ui, const Car *cars, int count, const Car *you) {
+    const View v = *pv;
+    /* Track ribbon */
+    const Road *road = g_model.links ? &g_model : &g_track;
+    for (int l = 0; l < road->links; l++) {
+        if (!road->drivable[l]) continue;
+        int i = road->a[l], j = road->b[l];
+        world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(75, 85, 99, 45));
+    }
+    for (int l = 0; l < road->links; l++) {
+        if (!road->drivable[l]) continue;
+        int i = road->a[l], j = road->b[l];
+        world_line(&v, road->left[i], road->left[j], 3 * ui, COL(34, 211, 238, 220));
+        world_line(&v, road->right[i], road->right[j], 3 * ui, COL(34, 211, 238, 220));
+    }
+    /* The reconstructed tiles joined along the game's open links */
+    if (g_track.from_game)
+        for (int l = 0; l < g_track.links; l++) {
+            int i = g_track.a[l], j = g_track.b[l];
+            if (g_track.drivable[l] && g_tile_ok[i] && g_tile_ok[j])
+                world_line(&v, g_tile[i], g_tile[j], 2.5f * ui, COL(47, 211, 245, 140));
+        }
+    /* The AI's line through the drivable sections */
+    if (g_track.from_game)
+        for (int l = 0; l < g_track.links; l++)
+            if (g_track.drivable[l])
+                world_line(&v, g_track.centre[g_track.a[l]], g_track.centre[g_track.b[l]], 1.5f * ui, COL(255, 255, 255, 130));
+
+    /* Your trail, orange where the game flagged a drift */
+    for (int i = 1; i < g_trail_count; i++) {
+        int a = (g_trail_head + TRAIL - g_trail_count + i - 1) % TRAIL, b = (a + 1) % TRAIL;
+        DWORD c = g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 160);
+        world_line(&v, g_trail[a].pos, g_trail[b].pos, 2.5f * ui, c);
+    }
+
+    /* Other cars */
+    for (int i = 0; i < count; i++) {
+        const Car *c = &cars[i];
+        if (c == you) continue;
+        float o[3], s[2];
+        to_view(&v, c->pos, o);
+        if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
+        to_screen(&v, o, s);
+        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+        float r = 6 * ui;
+        if (c->has_box) {
+            world_box(&v, c, 2 * ui, colour, COL(34, 197, 94, 255));
+            float top[3] = {c->pos[0] + c->rot[1][0] * c->box_max[1], c->pos[1] + c->rot[1][1] * c->box_max[1],
+                            c->pos[2] + c->rot[1][2] * c->box_max[1]};
+            to_view(&v, top, o);
+            if (o[2] > NEAR_Z) to_screen(&v, o, s);
+        } else {
+            float xy[8] = {s[0], s[1] - r, s[0] + r, s[1], s[0], s[1] + r, s[0] - r, s[1]};
+            quad(g_world_layer, xy, colour);
+        }
+        label(s[0], s[1] - r - 20 * ui, ui, colour, c->name);
+    }
+
+    /* You: your car's box */
+    if (you->has_box)
+        world_box(&v, you, 2 * ui, you->drifting ? COL(251, 146, 60, 255) : COL(255, 255, 255, 230),
+                  COL(34, 197, 94, 255));
+    float o[3], s[2];
+    to_view(&v, you->pos, o);
+    if (o[2] > NEAR_Z) {
+        to_screen(&v, o, s);
+        label(s[0], s[1] + 10 * ui, ui, COL(255, 255, 255, 255), you->name);
+    }
+}
+
+static const char *ordinal(int n) {
+    static char buf[8];
+    const char *suffix = n % 10 == 1 && n % 100 != 11 ? "ST" : n % 10 == 2 && n % 100 != 12 ? "ND"
+                       : n % 10 == 3 && n % 100 != 13 ? "RD" : "TH";
+    snprintf(buf, sizeof buf, "%d%s", n, suffix);
+    return buf;
+}
+
+/* Top left: lap, race time, live standings and a progress bar. */
+static void build_standings(float px, float py, float ui, const Car *cars, int count,
+                            const Car *you) {
+    Progress progress[16];
+    int n = read_progress(progress, 16);
+    if (n == 0 || !you) return;
+    int order[16], m = 0;
+    float total[16];
+    for (int i = 0; i < n; i++) {
+        if (progress[i].laps < 0 || progress[i].lap_length <= 0) continue;
+        total[i] = progress[i].laps * progress[i].lap_length + progress[i].distance;
+        order[m++] = i;
+    }
+    if (m == 0) return;
+    for (int a = 1; a < m; a++) /* insertion sort, furthest first */
+        for (int b = a; b > 0 && total[order[b]] > total[order[b - 1]]; b--) {
+            int t = order[b];
+            order[b] = order[b - 1];
+            order[b - 1] = t;
+        }
+
+    float pw = 400 * ui, line_h = 28 * ui, pad = 12 * ui;
+    float ph = pad * 2 + 46 * ui + 30 * ui + m * line_h;
+    panel(px, py, pw, ph, ui);
+    const Progress *mine = you->slot < n ? &progress[you->slot] : NULL;
+    char buf[96];
+    float x = px + pad, y = py + pad;
+    if (mine && mine->laps >= 0) {
+        int lap = mine->laps + 1;
+        if (mine->total_laps > 0 && lap > mine->total_laps) lap = mine->total_laps;
+        float after = text(x, y, 40 * ui, C_ACCENT, "LAP ");
+        snprintf(buf, sizeof buf, "%d", lap);
+        after = text(after, y, 40 * ui, C_WHITE, buf);
+        snprintf(buf, sizeof buf, "/%d", mine->total_laps);
+        text(after, y, 40 * ui, C_LABEL, buf);
+        int t = (int)(mine->time * 100.0f);
+        snprintf(buf, sizeof buf, "%d:%02d.%02d", t / 6000, t / 100 % 60, t % 100);
+        text(px + pw - pad - text_width(30 * ui, buf), y + 8 * ui, 30 * ui, C_WHITE, buf);
+    }
+    y += 48 * ui;
+
+    /* Progress along the lap: every car on one bar, you on top. */
+    float bx = x, bw = pw - 2 * pad, by = y + 8 * ui;
+    rect(L_FG, bx, by, bw, 5 * ui, C_TRACK);
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < m; k++) {
+            int i = order[k], is_you = i == you->slot;
+            if (is_you != pass) continue;
+            float f = fmodf(progress[i].distance, progress[i].lap_length) / progress[i].lap_length;
+            float cx = bx + clampf(f, 0, 1) * bw, r = (is_you ? 9 : 6) * ui, cy = by + 2.5f * ui;
+            const Car *c = NULL;
+            for (int j = 0; j < count; j++)
+                if (cars[j].slot == i) c = &cars[j];
+            DWORD colour = is_you ? C_ACCENT : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
+            float xy[8] = {cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy};
+            quad(L_FG, xy, colour);
+        }
+    y += 30 * ui;
+
+    /* Standings: place, name, gap to the leader */
+    for (int k = 0; k < m; k++) {
+        int i = order[k], is_you = i == you->slot;
+        const Car *c = NULL;
+        for (int j = 0; j < count; j++)
+            if (cars[j].slot == i) c = &cars[j];
+        DWORD colour = is_you ? C_WHITE : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
+        if (is_you) rect(L_FG, px + 4 * ui, y - 1 * ui, pw - 8 * ui, line_h, COL(47, 211, 245, 45));
+        snprintf(buf, sizeof buf, "%d", k + 1);
+        text(x, y, 26 * ui, is_you ? C_RED : C_WHITE, buf);
+        float after = text(x + text_width(26 * ui, buf), y + 5 * ui, 16 * ui, is_you ? C_RED : C_DIM,
+                           ordinal(k + 1) + strlen(buf));
+        (void)after;
+        text(x + 52 * ui, y, 26 * ui, colour, c && c->name[0] ? c->name : "?");
+        if (k > 0) {
+            float gap = total[order[0]] - total[i];
+            if (gap >= progress[i].lap_length)
+                snprintf(buf, sizeof buf, "+%d LAP%s", (int)(gap / progress[i].lap_length),
+                         gap >= 2 * progress[i].lap_length ? "S" : "");
+            else
+                snprintf(buf, sizeof buf, "+%.0f m", gap);
+            text(px + pw - pad - text_width(22 * ui, buf), y + 3 * ui, 22 * ui, colour, buf);
+        }
+        y += line_h;
+    }
+}
+
+static void bar(float x, float y, float w, float ui, const char *label, float value, DWORD c,
+                int centred) {
+    text(x, y, 20 * ui, C_LABEL, label);
+    float by = y + 23 * ui, bh = 8 * ui;
+    rect(L_FG, x, by, w, bh, C_TRACK);
+    if (!isfinite(value)) return;
+    if (centred) {
+        float mid = x + w * 0.5f, end = mid + clampf(value, -1, 1) * w * 0.5f;
+        rect(L_FG, end < mid ? end : mid, by, fabsf(end - mid), bh, c);
+        rect(L_FG, mid - 1 * ui, by - 2 * ui, 2 * ui, bh + 4 * ui, C_DIM);
+    } else {
+        rect(L_FG, x, by, clampf(value, 0, 1) * w, bh, c);
+    }
+}
+
+static void build_speedometer(float px, float py, float pw, float ph, float ui, const Car *you) {
+    panel(px, py, pw, ph, ui);
+    if (!you) return;
+    float pad = 14 * ui, x = px + pad, w = pw - 2 * pad;
+    char buf[64];
+
+    float kmh = len3(you->vel) * 3.6f;
+    snprintf(buf, sizeof buf, "%.0f", kmh);
+    float big = 110 * ui;
+    float end = text(px + pw * 0.6f - text_width(big, buf), py + 2 * ui, big, C_WHITE, buf);
+    text(end + 8 * ui, py + big * 0.58f, 26 * ui, C_ACCENT, "KM/H");
+    if (you->drifting) {
+        float bw = text_width(26 * ui, "DRIFT") + 20 * ui;
+        rect(L_FG, px + pw - pad - bw, py + pad, bw, 32 * ui, C_ACCENT);
+        text(px + pw - pad - bw + 10 * ui, py + pad + 1 * ui, 28 * ui, COL(6, 14, 26, 255), "DRIFT");
+    }
+
+    /* Speed over the last 10 s */
+    float gy = py + big + 6 * ui, gh = 48 * ui;
+    rect(L_FG, x, gy, w, gh, COL(6, 14, 26, 160));
+    float top = 100.0f;
+    for (int i = 0; i < g_history_count; i++)
+        if (g_history[i].kmh > top) top = g_history[i].kmh;
+    top = ceilf(top / 50.0f) * 50.0f;
+    for (int i = 1; i < g_history_count; i++) {
+        int a = (g_history_head + HISTORY - g_history_count + i - 1) % HISTORY, b = (a + 1) % HISTORY;
+        float x0 = x + w * (HISTORY - g_history_count + i - 1) / (HISTORY - 1);
+        float x1 = x + w * (HISTORY - g_history_count + i) / (HISTORY - 1);
+        line(L_FG, x0, gy + gh - gh * g_history[a].kmh / top, x1, gy + gh - gh * g_history[b].kmh / top,
+             2 * ui, g_history[b].drifting ? C_DRIFT : C_ACCENT);
+    }
+
+    float y = gy + gh + 8 * ui, step = 40 * ui;
+    snprintf(buf, sizeof buf, "THROTTLE %.2f", you->accel);
+    bar(x, y, w, ui, buf, you->accel, C_ACCENT, 0);
+    snprintf(buf, sizeof buf, "BRAKE %.2f", you->brake);
+    bar(x, y + step, w, ui, buf, you->brake, C_RED, 0);
+    snprintf(buf, sizeof buf, "STEERING %+.2f", you->steer);
+    bar(x, y + 2 * step, w, ui, buf, you->steer, C_WHITE, 1);
+    float angle = drift_angle(you);
+    snprintf(buf, sizeof buf, "SLIP %.1f DEG %s", fabsf(angle),
+             angle > 0.5f ? "NOSE RIGHT" : angle < -0.5f ? "NOSE LEFT" : "");
+    bar(x, y + 3 * step, w, ui, buf, angle / 60.0f, you->drifting ? C_DRIFT : C_WHITE, 1);
+}
+
+static void build(float W, float H) {
+    for (int i = 0; i < L_COUNT; i++) g_layers[i].n = 0;
+    float ui = H / 1080.0f * 0.75f; /* a bit smaller than 1:1 at 1080p */
+    Car cars[16];
+    int count = read_cars(cars, 16);
+    const Car *you = NULL;
+    for (int i = 0; i < count; i++)
+        if (cars[i].local && !cars[i].ai) you = &cars[i];
+    float cam[4][4];
+    int has_camera = read_camera(cam);
+    for (int i = 0; i < count; i++)
+        for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
+    if (you) remember(you);
+
+    float margin = 24 * ui, pw = 480 * ui, ph = 420 * ui;
+    g_world_layer = L_MAP;
+    build_map(margin, H - ph - margin, pw, ph, ui, cars, count, you, cam, has_camera);
+    build_standings(margin, margin, ui, cars, count, you);
+    build_speedometer(W - 380 * ui - margin, H - 380 * ui - margin, 380 * ui, 380 * ui, ui, you);
+    if (g_full_screen && has_camera && you) {
+        View v;
+        camera_view(&v, cam, 0, 0, W, H);
+        g_world_layer = L_WORLD;
+        g_label_bounds.left = g_label_bounds.top = 0;
+        g_label_bounds.right = (LONG)W;
+        g_label_bounds.bottom = (LONG)H;
+        draw_world(&v, ui, cars, count, you);
+        g_world_layer = L_MAP;
+    }
+}
+
+/* ---- Rendering ----------------------------------------------------------- */
+
+static void flush(IDirect3DDevice9 *d, int layer, int textured) {
+    Layer *l = &g_layers[layer];
+    if (!l->n || (textured && !g_texture)) return;
+    if (textured) {
+        IDirect3DDevice9_SetTexture(d, 0, (IDirect3DBaseTexture9 *)g_texture);
+        IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    } else {
+        IDirect3DDevice9_SetTexture(d, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+    }
+    IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, layer == L_MAP);
+    if (layer == L_MAP) IDirect3DDevice9_SetScissorRect(d, &g_map_rect);
+    for (int i = 0; i < l->n; i += 30000) {
+        int n = l->n - i < 30000 ? l->n - i : 30000;
+        IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, n / 3, l->v + i, sizeof(Vtx));
+    }
+}
+
+static void setup_states(IDirect3DDevice9 *d) {
+    static const DWORD states[][2] = {
+        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
+        {D3DRS_ALPHABLENDENABLE, TRUE}, {D3DRS_SRCBLEND, D3DBLEND_SRCALPHA},
+        {D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA}, {D3DRS_BLENDOP, D3DBLENDOP_ADD},
+        {D3DRS_SEPARATEALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE},
+        {D3DRS_LIGHTING, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
+        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_COLORWRITEENABLE, 0xF},
+        {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_CLIPPING, TRUE}, {D3DRS_SHADEMODE, D3DSHADE_GOURAUD},
+        {D3DRS_MULTISAMPLEANTIALIAS, FALSE}, {D3DRS_ANTIALIASEDLINEENABLE, FALSE},
+    };
+    for (size_t i = 0; i < sizeof states / sizeof states[0]; i++)
+        IDirect3DDevice9_SetRenderState(d, (D3DRENDERSTATETYPE)states[i][0], states[i][1]);
+    IDirect3DDevice9_SetVertexShader(d, NULL);
+    IDirect3DDevice9_SetPixelShader(d, NULL);
+    IDirect3DDevice9_SetFVF(d, VTX_FVF);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_TEXCOORDINDEX, 0);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_SRGBTEXTURE, FALSE);
+}
+
+static int key_pressed(int vk) {
+    static SHORT previous[256];
+    SHORT now = GetAsyncKeyState(vk) & 0x8000;
+    int pressed = now && !previous[vk];
+    previous[vk] = now;
+    return pressed;
+}
+
+static int game_has_focus(void) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static volatile LONG g_failed;
+static LONG g_frames;
+
+/* Settings from overlay.ini next to the DLL, read every 30 frames:
+     lead = seconds   moves every car along its velocity before drawing, to
+                      line its box up with the frame on screen
+     width_scale = k  each road edge is the node's width (+0x40) times k
+                      from its centre (default 0.5: the width is the full
+                      width) */
+static void read_settings(void) {
+    char path[MAX_PATH], value[32];
+    snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+    GetPrivateProfileStringA("overlay", "lead", "0.033", value, sizeof value, path);
+    float lead = (float)atof(value);
+    if (lead != g_lead) say("lead %.4f s", lead);
+    g_lead = lead;
+    GetPrivateProfileStringA("overlay", "width_scale", "0.5", value, sizeof value, path);
+    float scale = (float)atof(value);
+    if (scale > 0 && scale != g_width_scale) say("width_scale %.3f", scale);
+    if (scale > 0) g_width_scale = scale;
+}
+
+/* Saves the finished frame to capture.bmp when capture.request appears next
+   to the DLL (checked every 30 frames), so the screen can be looked at from
+   outside while the game is in exclusive fullscreen. */
+static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3DSURFACE_DESC *desc) {
+    char request[MAX_PATH], path[MAX_PATH];
+    snprintf(request, sizeof request, "%s\\capture.request", g_dir);
+    if (g_frames % 30 || GetFileAttributesA(request) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileA(request);
+    if (desc->Format != D3DFMT_X8R8G8B8 && desc->Format != D3DFMT_A8R8G8B8) {
+        say("capture: back buffer format %d not supported", (int)desc->Format);
+        return;
+    }
+    IDirect3DSurface9 *source = backbuffer, *resolved = NULL, *copy = NULL;
+    if (desc->MultiSampleType != D3DMULTISAMPLE_NONE) {
+        if (FAILED(IDirect3DDevice9_CreateRenderTarget(d, desc->Width, desc->Height, desc->Format,
+                                                       D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, NULL)) ||
+            FAILED(IDirect3DDevice9_StretchRect(d, backbuffer, NULL, resolved, NULL, D3DTEXF_NONE))) {
+            say("capture: could not resolve the multisampled back buffer");
+            if (resolved) IDirect3DSurface9_Release(resolved);
+            return;
+        }
+        source = resolved;
+    }
+    D3DLOCKED_RECT locked;
+    if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(d, desc->Width, desc->Height, desc->Format,
+                                                               D3DPOOL_SYSTEMMEM, &copy, NULL)) &&
+        SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(d, source, copy)) &&
+        SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, NULL, D3DLOCK_READONLY))) {
+        snprintf(path, sizeof path, "%s\\capture.bmp", g_dir);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            DWORD row = desc->Width * 4, image = row * desc->Height;
+            BITMAPFILEHEADER fh = {0};
+            BITMAPINFOHEADER ih = {0};
+            fh.bfType = 0x4D42;
+            fh.bfOffBits = sizeof fh + sizeof ih;
+            fh.bfSize = fh.bfOffBits + image;
+            ih.biSize = sizeof ih;
+            ih.biWidth = (LONG)desc->Width;
+            ih.biHeight = -(LONG)desc->Height; /* top-down */
+            ih.biPlanes = 1;
+            ih.biBitCount = 32;
+            ih.biCompression = BI_RGB;
+            fwrite(&fh, sizeof fh, 1, f);
+            fwrite(&ih, sizeof ih, 1, f);
+            for (UINT y = 0; y < desc->Height; y++) fwrite((BYTE *)locked.pBits + y * locked.Pitch, row, 1, f);
+            fclose(f);
+            say("captured %ux%u to capture.bmp", desc->Width, desc->Height);
+        }
+        IDirect3DSurface9_UnlockRect(copy);
+    } else {
+        say("capture failed");
+    }
+    if (copy) IDirect3DSurface9_Release(copy);
+    if (resolved) IDirect3DSurface9_Release(resolved);
+}
+
+static void overlay(IDirect3DDevice9 *d) {
+    if (game_has_focus()) {
+        if (key_pressed(VK_F8)) g_visible = !g_visible;
+        if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
+        if (key_pressed(VK_F11)) g_fov_mode = (g_fov_mode + 1) % 4;
+        if (key_pressed(VK_F10)) g_full_screen = !g_full_screen;
+    }
+    if (!g_visible) return;
+
+    IDirect3DSurface9 *backbuffer = NULL;
+    if (FAILED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuffer))) return;
+    D3DSURFACE_DESC desc;
+    IDirect3DSurface9_GetDesc(backbuffer, &desc);
+    if (g_frames++ == 0) say("first frame: %ux%u", desc.Width, desc.Height);
+    if (g_frames % 30 == 1) read_settings();
+    if (g_frames % 60 == 1) read_track_graph();
+    ensure_texture(d);
+    build((float)desc.Width, (float)desc.Height);
+
+    IDirect3DStateBlock9 *saved = NULL;
+    if (FAILED(IDirect3DDevice9_CreateStateBlock(d, D3DSBT_ALL, &saved))) {
+        IDirect3DSurface9_Release(backbuffer);
+        return;
+    }
+    IDirect3DSurface9 *targets[4] = {0};
+    for (DWORD i = 0; i < 4; i++) {
+        if (FAILED(IDirect3DDevice9_GetRenderTarget(d, i, &targets[i]))) targets[i] = NULL;
+        if (i) IDirect3DDevice9_SetRenderTarget(d, i, NULL);
+    }
+    IDirect3DDevice9_SetRenderTarget(d, 0, backbuffer);
+    if (SUCCEEDED(IDirect3DDevice9_BeginScene(d))) {
+        setup_states(d);
+        flush(d, L_WORLD, 0);
+        flush(d, L_BG, 0);
+        flush(d, L_MAP, 0);
+        flush(d, L_FG, 0);
+        flush(d, L_TEXT, 1);
+        IDirect3DDevice9_EndScene(d);
+    }
+    capture(d, backbuffer, &desc);
+    for (DWORD i = 0; i < 4; i++) {
+        if (i == 0 || targets[i]) IDirect3DDevice9_SetRenderTarget(d, i, targets[i]);
+        if (targets[i]) IDirect3DSurface9_Release(targets[i]);
+    }
+    IDirect3DStateBlock9_Apply(saved);
+    IDirect3DStateBlock9_Release(saved);
+    IDirect3DSurface9_Release(backbuffer);
+}
+
+/* ---- Hooking Present ----------------------------------------------------- */
+
+typedef HRESULT(WINAPI *PresentFn)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND,
+                                   const RGNDATA *);
+static PresentFn g_present;
+static volatile LONG g_inflight, g_unloading;
+static BYTE *g_hotpatched;     /* the hooked function, if hot-patched */
+static BYTE g_original[7];     /* the padding and mov edi, edi it replaced */
+static void **g_vtable_slot;   /* else the vtable entry */
+static void *g_vtable_old;
+
+static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const RECT *dst,
+                                   HWND window, const RGNDATA *dirty) {
+    InterlockedIncrement(&g_inflight);
+    if (!g_unloading && !g_failed) {
+        __try {
+            overlay(d);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_failed = 1;
+            say("overlay raised 0x%08lx; drawing stopped", GetExceptionCode());
+        }
+    }
+    HRESULT result = g_present(d, src, dst, window, dirty);
+    InterlockedDecrement(&g_inflight);
+    return result;
+}
+
+static int hook(void **vtable) {
+    BYTE *f = (BYTE *)vtable[17];
+    DWORD old;
+    int padded = 1;
+    for (int i = 1; i <= 5; i++) padded &= f[-i] == 0x90 || f[-i] == 0xCC;
+    /* Older copies of this DLL left their jmp in the padding; it is unused. */
+    if (f[-5] == 0xE9) padded = 1;
+    if (f[0] == 0x8B && f[1] == 0xFF && padded &&
+        VirtualProtect(f - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
+        /* Hot-patch: jmp hook in the padding, then a short jmp back onto it. */
+        g_present = (PresentFn)(f + 2);
+        memcpy(g_original, f - 5, 7);
+        if (g_original[0] == 0xE9) memset(g_original, 0xCC, 5);
+        f[-5] = 0xE9;
+        *(LONG *)(f - 4) = (LONG)((BYTE *)hook_present - f);
+        *(volatile WORD *)f = 0xF9EB;
+        VirtualProtect(f - 5, 7, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), f - 5, 7);
+        g_hotpatched = f;
+        say("hot-patched Present at %p", f);
+        return 1;
+    }
+    say("Present at %p starts %02x %02x %02x: patching the vtable instead", f, f[0], f[1], f[2]);
+    if (!VirtualProtect(&vtable[17], 4, PAGE_READWRITE, &old)) return 0;
+    g_present = (PresentFn)f;
+    g_vtable_old = f;
+    g_vtable_slot = &vtable[17];
+    InterlockedExchangePointer(&vtable[17], (void *)hook_present);
+    VirtualProtect(&vtable[17], 4, old, &old);
+    return 1;
+}
+
+static void unhook(void) {
+    DWORD old;
+    if (g_hotpatched && VirtualProtect(g_hotpatched - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
+        *(volatile WORD *)g_hotpatched = 0xFF8B; /* mov edi, edi, first */
+        memcpy(g_hotpatched - 5, g_original, 5);
+        VirtualProtect(g_hotpatched - 5, 7, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), g_hotpatched - 5, 7);
+        g_hotpatched = NULL;
+    }
+    if (g_vtable_slot && VirtualProtect(g_vtable_slot, 4, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(g_vtable_slot, g_vtable_old);
+        VirtualProtect(g_vtable_slot, 4, old, &old);
+        g_vtable_slot = NULL;
+    }
+}
+
+/* A throwaway device gives the address of Present; the game's device shares it. */
+static DWORD WINAPI install(LPVOID unused) {
+    (void)unused;
+    load_font();
+    load_track();
+    HWND window = CreateWindowExA(0, "STATIC", "overlay", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL,
+                                  NULL, NULL, NULL);
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    IDirect3DDevice9 *device = NULL;
+    if (d3d && window) {
+        D3DPRESENT_PARAMETERS pp;
+        memset(&pp, 0, sizeof pp);
+        pp.Windowed = TRUE;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.BackBufferFormat = D3DFMT_UNKNOWN;
+        pp.BackBufferWidth = pp.BackBufferHeight = 64;
+        pp.hDeviceWindow = window;
+        static const D3DDEVTYPE types[] = {D3DDEVTYPE_HAL, D3DDEVTYPE_NULLREF};
+        for (int i = 0; i < 2 && !device; i++) {
+            HRESULT hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, types[i], window,
+                                                 D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
+            if (FAILED(hr)) {
+                say("CreateDevice(type %d) failed: 0x%08lx", (int)types[i], hr);
+                device = NULL;
+            }
+        }
+    }
+    if (device) {
+        if (!hook(*(void ***)device)) say("could not hook Present");
+        IDirect3DDevice9_Release(device);
+    }
+    if (d3d) IDirect3D9_Release(d3d);
+    if (window) DestroyWindow(window);
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = instance;
+        DisableThreadLibraryCalls(instance);
+        GetModuleFileNameA(instance, g_dir, MAX_PATH);
+        char *slash = strrchr(g_dir, '\\');
+        if (slash) *slash = 0;
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
+        g_log = fopen(path, "a");
+        say("loaded into pid %lu", GetCurrentProcessId());
+        HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
+        if (thread) CloseHandle(thread);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+        /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
+        g_unloading = 1;
+        unhook();
+        for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);
+        Sleep(50);
+        say("unloaded (%ld frames drawn)", g_frames);
+        if (g_log) fclose(g_log);
+    }
+    return TRUE;
+}

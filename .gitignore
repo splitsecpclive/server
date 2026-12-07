@@ -5,3 +5,8 @@
 
 __pycache__/
 *.pyc
+
+# Game mods: build output and data generated from a running game
+mods/*/build/
+mods/local-state/scanner/target/
+mods/local-state/sentinel*/

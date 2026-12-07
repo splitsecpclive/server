@@ -1,0 +1,14 @@
+[package]
+name = "memscan"
+version = "0.1.0"
+edition = "2021"
+
+# Its own workspace: this crate lives inside the server repository, whose
+# Cargo.toml is a workspace for the server and protocol crates.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
