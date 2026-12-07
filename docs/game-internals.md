@@ -216,6 +216,45 @@ at `+0x24`, 0 = first) as cars overtook each other.
 The player record's byte at `P+0xB0` is a permutation of 0–7 that did not
 change while cars overtook: likely the starting grid, not the place.
 
+## AI track graph
+
+**Checked** on Downtown (2026-12-07). The AI's route is a graph of
+`SSAITrack::cTrackNode` joined by `SSAITrack::cTrackLink`, in two static
+arrays of 12-byte entries (vtable, data pointer, index), in index order:
+
+| Static | Array | Entry vtable |
+|---|---|---|
+| `0xD70840` | nodes (310 on Downtown, indices 0–309) | `0xC64E3C` |
+| `0xD7083C` | links (318: 0→1, 1→2, …, plus 8 branches) | `0xC64E14` |
+
+The counts are not stored beside them; walking until the vtable or index
+stops matching works. Node data (`[entry+4]`):
+
+| Field | Offset |
+|---|---|
+| orientation quaternion x, y, z, w (its z axis points along the track, x across) | `+0x00` |
+| position x, y, z | `+0x10` |
+| road width, metres (5–24, median 13) | `+0x40` |
+
+Link data starts with its two node entries (from, to), then a bounding box,
+an orientation and directions; `+0xC0` looked like its length (57.3 m for one
+link). The width is the full width: over 984 samples of all eight cars, the
+distance from the link's centreline was within 0.44 of the width 90% of the
+time and 0.55 98% of the time.
+
+These are the nodes the car updates are encoded against: `0xAB8CB0` takes
+the car's AI follower (`[[G+0x18+0x20n]+0xF4]`, a `cTrackLink`), and
+`0xA1BC50` returns whichever of its two nodes is closer; the u16 sent is the
+node's index and the offset is from its position.
+
+The website's Downtown model (`track-reconstruction.md`, with the frame in
+`mods/local-state/probe.py`) is 11.6 m from this centreline at the median and
+up to 50 m (model points 58–65 and 109–113 worst). The best single scale,
+rotation and offset (1.292, −1.16°) only brings the median to 6.7 m, with 10%
+still over 21 m, so the model's shape is off in places, not just its frame.
+Its reconstructed tile origins, compared node by node, are 36 m off at the
+median.
+
 ## Camera
 
 **Checked** with the chase camera in a race (2026-12-07). The camera code is
@@ -243,6 +282,14 @@ left, up and nose rows (dot products 0.99–1.0). During the finish the camera
 was hundreds of metres from the car (cinematic cameras). The two angles grew with speed (1.221/0.916 to 1.243/0.933), so
 they are likely the fields of view; which is horizontal is not confirmed.
 Not yet checked: the bumper and bonnet views, replays and the takedown cameras.
+
+**Checked** with the overlay (`mods/overlay`) drawing each car's bounding box
+in this projection over captured frames: the vertical field of view is the
+**first** angle (`+0x470`; at 1.221 rad, about 70°), with the aspect ratio
+from the screen. With the second the boxes were 1.41 times too large. The
+cars' positions read during `Present` are about two frames (33 ms at 60 fps)
+behind the picture: moving each car along its velocity by 33 ms lined the
+boxes up, 66 ms put them a car's length ahead.
 
 ## Other names worth knowing
 
