@@ -182,6 +182,45 @@ static int read_progress(Progress *out, int max) {
     return (int)n;
 }
 
+/* Gear and RPM come from the engine sound's own gearbox (docs/game-internals.md,
+   "Gear and engine RPM"): one audio state per engine-sound settings index;
+   the player's is the one whose speed matches the car's. */
+#define ENGINE_STATES 0x00D8CD50u
+#define ENGINE_STRIDE 0x7C8u
+typedef struct {
+    int gear, gears;
+    float rpm, shift_rpm, max_rpm;
+} Engine;
+
+static int read_engine(float mph, Engine *e) {
+    int best = -1;
+    float best_d = 15.0f;
+    for (int i = 0; i < 8; i++) {
+        DWORD base = ENGINE_STATES + ENGINE_STRIDE * i;
+        int gears = (int)word(base + 0x33C);
+        float speed;
+        if (gears < 1 || gears > 7 || !peek(base + 0x758, &speed, 4) || !isfinite(speed)) continue;
+        float d = fabsf(speed - mph);
+        if (d < best_d) best_d = d, best = i;
+    }
+    if (best < 0) best = 0; /* the player's was index 0 when checked */
+    DWORD base = ENGINE_STATES + ENGINE_STRIDE * best;
+    e->gears = (int)word(base + 0x33C);
+    e->gear = (int)word(base + 0x698);
+    if (e->gears < 1 || e->gears > 7 || e->gear < 1 || e->gear > e->gears) return 0;
+    if (!peek(base + 0x684, &e->rpm, 4) || !peek(base + 0x6B4, &e->shift_rpm, 4)) return 0;
+    if (!isfinite(e->rpm) || e->rpm < 0 || e->rpm > 20000) return 0;
+    e->max_rpm = 0;
+    for (int g = 1; g <= e->gears; g++) {
+        float high;
+        if (peek(base + 0x328 + 0x2C * g + 0x1C, &high, 4) && isfinite(high) && high < 20000 && high > e->max_rpm)
+            e->max_rpm = high;
+    }
+    if (e->max_rpm < 3000) e->max_rpm = 6000;
+    if (e->rpm > e->max_rpm) e->max_rpm = e->rpm;
+    return 1;
+}
+
 /* rows: position, left, up, forward; then the two angles */
 static float g_cam_angles[2];
 static int read_camera(float cam[4][4]) {
@@ -375,6 +414,17 @@ static float text(float x, float y, float size, DWORD c, const char *s) {
     return x;
 }
 
+/* Text with a soft halo, like the game's own HUD lettering. */
+static float glow_text(float x, float y, float size, DWORD c, DWORD glow, const char *s) {
+    static const float ring[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                                     {0.7f, 0.7f}, {-0.7f, 0.7f}, {0.7f, -0.7f}, {-0.7f, -0.7f}};
+    for (int r = 1; r <= 2; r++) {
+        float d = size * 0.035f * r;
+        for (int k = 0; k < 8; k++) text(x + ring[k][0] * d, y + ring[k][1] * d, size, glow, s);
+    }
+    return text(x, y, size, c, s);
+}
+
 /* ---- Style: the game's HUD is white, cyan accents, red for the place ---- */
 
 #define C_PANEL COL(6, 14, 26, 150)
@@ -385,6 +435,21 @@ static float text(float x, float y, float size, DWORD c, const char *s) {
 #define C_RED COL(240, 48, 60, 255)
 #define C_DRIFT COL(251, 146, 60, 255)
 #define C_TRACK COL(30, 50, 70, 220)
+
+#define C_GLOW COL(47, 211, 245, 34)
+#define C_GLOW_RED COL(240, 48, 60, 44)
+
+/* A ring segment between radii r0 and r1, angles a0 to a1 (radians, screen
+   space: 0 to the right, growing clockwise). */
+static void arc(int layer, float cx, float cy, float r0, float r1, float a0, float a1, DWORD c) {
+    int n = (int)(fabsf(a1 - a0) / 0.04f) + 1;
+    for (int i = 0; i < n; i++) {
+        float t0 = a0 + (a1 - a0) * i / n, t1 = a0 + (a1 - a0) * (i + 1) / n;
+        float xy[8] = {cx + cosf(t0) * r0, cy + sinf(t0) * r0, cx + cosf(t0) * r1, cy + sinf(t0) * r1,
+                       cx + cosf(t1) * r1, cy + sinf(t1) * r1, cx + cosf(t1) * r0, cy + sinf(t1) * r0};
+        quad(layer, xy, c);
+    }
+}
 
 /* A panel: translucent navy with a cyan line along its top. */
 static void panel(float x, float y, float w, float h, float ui) {
@@ -766,7 +831,9 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
 
 /* ---- Overlay state ----------------------------------------------------- */
 
-static int g_visible = 1, g_full_screen = 1;
+/* g_visible: the HUD (F8). g_debug: the full-screen projection, the AI line,
+   other cars, your trail and the input readouts (F10). */
+static int g_visible = 1, g_debug = 0;
 static float g_lead = 0.033f; /* seconds; see read_settings */
 
 #define TRAIL 1500
@@ -835,142 +902,123 @@ static void world_box(const View *v, const Car *c, float width, DWORD colour, DW
                 world_line(v, p[i], p[i | bit], width, (i & 4) && bit != 4 ? nose : colour);
 }
 
-/* ---- Top-down map: centred on you, the camera's heading up --------------- */
+/* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
-static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres across */
-static int g_zoom = 1;
-
-typedef struct {
-    float ox, oz, fx, fz, rx, rz, k, cx, cy;
-} Top;
-
-static void top_point(const Top *t, const float *p, float *xy) {
-    float dx = p[0] - t->ox, dz = p[2] - t->oz;
-    xy[0] = t->cx + (dx * t->rx + dz * t->rz) * t->k;
-    xy[1] = t->cy - (dx * t->fx + dz * t->fz) * t->k;
-}
-
-static void top_line(const Top *t, const float *p, const float *q, float width, DWORD c) {
-    float a[2], b[2];
-    top_point(t, p, a);
-    top_point(t, q, b);
-    line(L_MAP, a[0], a[1], b[0], b[1], width, c);
-}
+static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
+static int g_zoom = 2;
+static float g_map_heading[2];
+static int g_map_heading_ok;
 
 static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
-                      const Car *you, float cam[4][4], int has_camera) {
+                      const Car *you) {
     panel(px, py, pw, ph, ui);
     g_map_rect.left = (LONG)px;
     g_map_rect.top = (LONG)py;
     g_map_rect.right = (LONG)(px + pw);
     g_map_rect.bottom = (LONG)(py + ph);
-    if (!you) {
-        text(px + 12 * ui, py + 10 * ui, 24 * ui, C_LABEL, "WAITING FOR A RACE");
-        return;
+    if (!you) return;
+
+    /* Heading: the car's nose, flattened and smoothed so the view swings
+       rather than snaps (it does not follow the game camera). */
+    float nx = you->rot[2][0], nz = you->rot[2][2], nl = sqrtf(nx * nx + nz * nz);
+    if (nl < 1e-3f) return;
+    nx /= nl, nz /= nl;
+    if (!g_map_heading_ok) {
+        g_map_heading[0] = nx, g_map_heading[1] = nz;
+        g_map_heading_ok = 1;
+    } else {
+        g_map_heading[0] += (nx - g_map_heading[0]) * 0.06f;
+        g_map_heading[1] += (nz - g_map_heading[1]) * 0.06f;
+        float l = sqrtf(g_map_heading[0] * g_map_heading[0] + g_map_heading[1] * g_map_heading[1]);
+        if (l < 1e-3f) g_map_heading[0] = nx, g_map_heading[1] = nz, l = 1;
+        g_map_heading[0] /= l, g_map_heading[1] /= l;
     }
+    float h[3] = {g_map_heading[0], 0, g_map_heading[1]};
+    /* left of the heading: the side the car's own left (row 0) is on */
+    float left[3] = {h[2], 0, -h[0]};
+    if (left[0] * you->rot[0][0] + left[2] * you->rot[0][2] < 0) left[0] = -left[0], left[2] = -left[2];
 
-    /* Heading: the game camera's, flattened; the car's if there is none. */
-    const float *forward = has_camera ? cam[3] : you->rot[2];
-    float fx = forward[0], fz = forward[2], l = sqrtf(fx * fx + fz * fz);
-    if (l < 0.2f) fx = you->rot[2][0], fz = you->rot[2][2], l = sqrtf(fx * fx + fz * fz);
-    if (l < 1e-3f) return;
-    Top t;
-    t.fx = fx / l;
-    t.fz = fz / l;
-    /* right = -left; the car's left is row 0, so right is (-fz, fx) turned the same way */
-    const float *left = has_camera ? cam[1] : you->rot[0];
-    t.rx = -t.fz;
-    t.rz = t.fx;
-    if (t.rx * left[0] + t.rz * left[2] > 0) t.rx = -t.rx, t.rz = -t.rz;
-    t.ox = you->pos[0];
-    t.oz = you->pos[2];
-    t.k = pw / g_zooms[g_zoom];
-    t.cx = px + pw * 0.5f;
-    t.cy = py + ph * 0.62f;
+    float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f, ahead = span * 0.3f;
+    View v;
+    float target[3];
+    for (int k = 0; k < 3; k++) {
+        v.eye[k] = you->pos[k] - h[k] * back;
+        target[k] = you->pos[k] + h[k] * ahead;
+    }
+    v.eye[1] += height;
+    float d[3] = {target[0] - v.eye[0], target[1] - v.eye[1], target[2] - v.eye[2]}, dl = len3(d);
+    for (int k = 0; k < 3; k++) v.dir[k] = d[k] / dl, v.right[k] = -left[k];
+    float up[3] = {-v.dir[0] * v.dir[1], 1 - v.dir[1] * v.dir[1], -v.dir[2] * v.dir[1]}, ul = len3(up);
+    for (int k = 0; k < 3; k++) v.up[k] = up[k] / ul;
+    v.f = ph * 0.5f / tanf(0.42f);
+    v.cx = px + pw * 0.5f;
+    v.cy = py + ph * 0.5f;
+    v.far_z = span * 4.0f;
+    g_world_layer = L_MAP;
 
-    /* Road: the website's (where cars drive), else the game's AI corridor */
+    /* Road */
     const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
     for (int l = 0; l < road->links; l++) {
         if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
-        float xy[8];
-        top_point(&t, road->left[i], xy);
-        top_point(&t, road->left[j], xy + 2);
-        top_point(&t, road->right[j], xy + 4);
-        top_point(&t, road->right[i], xy + 6);
-        quad(L_MAP, xy, C_TRACK);
+        world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(30, 50, 70, 235));
     }
     for (int l = 0; l < road->links; l++) {
         if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
-        top_line(&t, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
-        top_line(&t, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
+        world_line(&v, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
+        world_line(&v, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
     }
-    /* The reconstructed tiles joined along the game's open links */
-    if (g_track.from_game)
-        for (int l = 0; l < g_track.links; l++) {
-            int i = g_track.a[l], j = g_track.b[l];
-            if (g_track.drivable[l] && g_tile_ok[i] && g_tile_ok[j])
-                top_line(&t, g_tile[i], g_tile[j], 2.5f * ui, COL(47, 211, 245, 150));
+
+    if (g_debug) {
+        /* The AI's line through the drivable sections */
+        if (g_track.from_game)
+            for (int l = 0; l < g_track.links; l++)
+                if (g_track.drivable[l])
+                    world_line(&v, g_track.centre[g_track.a[l]], g_track.centre[g_track.b[l]], 1.5f * ui,
+                               COL(255, 255, 255, 140));
+        /* Your trail, orange where the game flagged a drift */
+        for (int i = 1; i < g_trail_count; i++) {
+            int a = (g_trail_head + TRAIL - g_trail_count + i - 1) % TRAIL, b = (a + 1) % TRAIL;
+            world_line(&v, g_trail[a].pos, g_trail[b].pos, 2.5f * ui,
+                       g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 180));
         }
-    /* The AI's line through the drivable sections (a route change shows here) */
-    if (g_track.from_game)
-        for (int l = 0; l < g_track.links; l++)
-            if (g_track.drivable[l])
-                top_line(&t, g_track.centre[g_track.a[l]], g_track.centre[g_track.b[l]], 1.5f * ui, COL(255, 255, 255, 150));
-
-    /* Your trail, orange where the game flagged a drift */
-    for (int i = 1; i < g_trail_count; i++) {
-        int a = (g_trail_head + TRAIL - g_trail_count + i - 1) % TRAIL, b = (a + 1) % TRAIL;
-        DWORD c = g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 200);
-        top_line(&t, g_trail[a].pos, g_trail[b].pos, 3 * ui, c);
+        /* Other cars, with names */
+        g_label_bounds = g_map_rect;
+        for (int i = 0; i < count; i++) {
+            const Car *c = &cars[i];
+            if (c == you) continue;
+            float o[3], s2[2];
+            to_view(&v, c->pos, o);
+            if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
+            to_screen(&v, o, s2);
+            DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+            float r = 5 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
+            quad(L_MAP, xy, colour);
+            label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
+        }
     }
 
-    /* The game camera: a dot and its view direction */
-    if (has_camera) {
-        float a[2], b[2], ahead[3] = {cam[0][0] + cam[3][0] * 25, 0, cam[0][2] + cam[3][2] * 25};
-        top_point(&t, cam[0], a);
-        top_point(&t, ahead, b);
-        line(L_MAP, a[0], a[1], b[0], b[1], 1.5f * ui, COL(34, 211, 238, 160));
-        rect(L_MAP, a[0] - 3 * ui, a[1] - 3 * ui, 6 * ui, 6 * ui, COL(34, 211, 238, 255));
+    /* You: a chevron on the road, pointing along your nose */
+    float L = span * 0.035f, tip[3], bl[3], br[3], notch[3];
+    if (L < 3) L = 3;
+    for (int k = 0; k < 3; k++) {
+        float nose = you->rot[2][k];
+        tip[k] = you->pos[k] + nose * L;
+        bl[k] = you->pos[k] - nose * L * 0.7f + left[k] * L * 0.75f;
+        br[k] = you->pos[k] - nose * L * 0.7f - left[k] * L * 0.75f;
+        notch[k] = you->pos[k] - nose * L * 0.3f;
     }
+    DWORD me = you->drifting ? C_DRIFT : C_WHITE;
+    const float *t1[3] = {tip, bl, notch}, *t2[3] = {tip, notch, br};
+    world_poly(&v, t1, 3, me);
+    world_poly(&v, t2, 3, me);
 
-    /* Other cars, with names */
-    g_label_bounds = g_map_rect;
-    for (int i = 0; i < count; i++) {
-        const Car *c = &cars[i];
-        if (c == you) continue;
-        float s2[2];
-        top_point(&t, c->pos, s2);
-        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
-        float r = 6 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
-        quad(L_MAP, xy, colour);
-        label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
+    if (g_debug) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", span, g_fov_names[g_fov_mode]);
+        text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
     }
-
-    /* You: the footprint of your car's box, its nose edge brighter */
-    DWORD fill = you->drifting ? COL(251, 146, 60, 200) : COL(255, 255, 255, 170);
-    DWORD edge = you->drifting ? COL(251, 146, 60, 255) : COL(255, 255, 255, 255);
-    if (you->has_box) {
-        float c[4][3], xy[8];
-        box_corner(you, 0, c[0]);
-        box_corner(you, 1, c[1]);
-        box_corner(you, 5, c[2]);
-        box_corner(you, 4, c[3]);
-        for (int i = 0; i < 4; i++) top_point(&t, c[i], xy + 2 * i);
-        quad(L_MAP, xy, fill);
-        for (int i = 0; i < 4; i++)
-            line(L_MAP, xy[2 * i], xy[2 * i + 1], xy[(2 * i + 2) % 8], xy[(2 * i + 3) % 8],
-                 (i == 2 ? 3.0f : 1.5f) * ui, i == 2 ? COL(34, 197, 94, 255) : edge);
-    } else {
-        float centre[2];
-        top_point(&t, you->pos, centre);
-        rect(L_MAP, centre[0] - 4 * ui, centre[1] - 4 * ui, 8 * ui, 8 * ui, edge);
-    }
-
-    char buf[64];
-    snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", g_zooms[g_zoom], g_fov_names[g_fov_mode]);
-    text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
 }
 
 /* Text is not clipped by the scissor, so labels outside the view are skipped. */
@@ -1163,49 +1211,109 @@ static void bar(float x, float y, float w, float ui, const char *label, float va
     }
 }
 
-static void build_speedometer(float px, float py, float pw, float ph, float ui, const Car *you) {
-    panel(px, py, pw, ph, ui);
+/* Bottom right: a rev gauge with the gear and speed in its middle. */
+static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
     if (!you) return;
-    float pad = 14 * ui, x = px + pad, w = pw - 2 * pad;
-    char buf[64];
+    Engine e;
+    int has = read_engine(you->mph, &e);
+    float cx = px + size * 0.5f, cy = py + size * 0.5f, R = size * 0.46f, band = 16 * ui;
+    const float A0 = 2.3562f, SWEEP = 4.7124f; /* from bottom left, clockwise, 270 degrees */
+    char buf[32];
 
-    float kmh = len3(you->vel) * 3.6f;
-    snprintf(buf, sizeof buf, "%.0f", kmh);
-    float big = 110 * ui;
-    float end = text(px + pw * 0.6f - text_width(big, buf), py + 2 * ui, big, C_WHITE, buf);
-    text(end + 8 * ui, py + big * 0.58f, 26 * ui, C_ACCENT, "KM/H");
-    if (you->drifting) {
-        float bw = text_width(26 * ui, "DRIFT") + 20 * ui;
-        rect(L_FG, px + pw - pad - bw, py + pad, bw, 32 * ui, C_ACCENT);
-        text(px + pw - pad - bw + 10 * ui, py + pad + 1 * ui, 28 * ui, COL(6, 14, 26, 255), "DRIFT");
+    arc(L_BG, cx, cy, 0, R + 10 * ui, 0, 6.2832f, COL(6, 14, 26, 150));
+    arc(L_BG, cx, cy, R + 7 * ui, R + 10 * ui, A0, A0 + SWEEP, COL(47, 211, 245, 90));
+
+    float top = has ? ceilf((e.max_rpm + 500) / 1000.0f) * 1000.0f : 8000.0f;
+    float red = has ? e.max_rpm * 0.9f : 7000.0f;
+    arc(L_FG, cx, cy, R - band, R, A0, A0 + SWEEP, COL(255, 255, 255, 30));
+    arc(L_FG, cx, cy, R - band, R, A0 + SWEEP * red / top, A0 + SWEEP, COL(240, 48, 60, 110));
+    if (has) {
+        float f = clampf(e.rpm / top, 0, 1), a = A0 + SWEEP * f;
+        DWORD fill = e.rpm >= red ? C_RED : C_ACCENT;
+        arc(L_FG, cx, cy, R - band, R, A0, a, fill);
+        line(L_FG, cx + cosf(a) * (R - band - 8 * ui), cy + sinf(a) * (R - band - 8 * ui), cx + cosf(a) * (R + 4 * ui),
+             cy + sinf(a) * (R + 4 * ui), 4 * ui, C_WHITE);
+    }
+    for (int k = 0; k * 500 <= (int)top; k++) {
+        float a = A0 + SWEEP * k * 500.0f / top, c = cosf(a), s = sinf(a);
+        int major = k % 2 == 0;
+        float r0 = R - band - (major ? 12 : 6) * ui, r1 = R - band - 2 * ui;
+        DWORD tick = k * 500 >= red ? C_RED : major ? C_WHITE : C_DIM;
+        line(L_FG, cx + c * r0, cy + s * r0, cx + c * r1, cy + s * r1, (major ? 3.0f : 2.0f) * ui, tick);
+        if (major) {
+            snprintf(buf, sizeof buf, "%d", k / 2);
+            float rr = R - band - 32 * ui, ts = 24 * ui;
+            glow_text(cx + c * rr - text_width(ts, buf) * 0.5f, cy + s * rr - ts * 0.5f, ts,
+                      k * 500 >= red ? C_RED : C_WHITE, k * 500 >= red ? C_GLOW_RED : C_GLOW, buf);
+        }
     }
 
-    /* Speed over the last 10 s */
-    float gy = py + big + 6 * ui, gh = 48 * ui;
-    rect(L_FG, x, gy, w, gh, COL(6, 14, 26, 160));
-    float top = 100.0f;
-    for (int i = 0; i < g_history_count; i++)
-        if (g_history[i].kmh > top) top = g_history[i].kmh;
-    top = ceilf(top / 50.0f) * 50.0f;
-    for (int i = 1; i < g_history_count; i++) {
-        int a = (g_history_head + HISTORY - g_history_count + i - 1) % HISTORY, b = (a + 1) % HISTORY;
-        float x0 = x + w * (HISTORY - g_history_count + i - 1) / (HISTORY - 1);
-        float x1 = x + w * (HISTORY - g_history_count + i) / (HISTORY - 1);
-        line(L_FG, x0, gy + gh - gh * g_history[a].kmh / top, x1, gy + gh - gh * g_history[b].kmh / top,
-             2 * ui, g_history[b].drifting ? C_DRIFT : C_ACCENT);
-    }
+    /* Gear: R when rolling backwards, flashing red at the shift point */
+    float along = dot3(you->vel, you->rot[2]);
+    int shift = has && e.gear < e.gears && e.rpm >= e.shift_rpm * 0.97f;
+    int blink = (GetTickCount64() / 120) & 1;
+    if (along < -1.0f) snprintf(buf, sizeof buf, "R");
+    else if (has) snprintf(buf, sizeof buf, "%d", e.gear);
+    else snprintf(buf, sizeof buf, "-");
+    float gs = 120 * ui;
+    glow_text(cx - text_width(gs, buf) * 0.5f, cy - gs * 0.78f, gs, shift && blink ? C_RED : C_WHITE,
+              shift ? C_GLOW_RED : C_GLOW, buf);
 
-    float y = gy + gh + 8 * ui, step = 40 * ui;
-    snprintf(buf, sizeof buf, "THROTTLE %.2f", you->accel);
-    bar(x, y, w, ui, buf, you->accel, C_ACCENT, 0);
-    snprintf(buf, sizeof buf, "BRAKE %.2f", you->brake);
-    bar(x, y + step, w, ui, buf, you->brake, C_RED, 0);
-    snprintf(buf, sizeof buf, "STEERING %+.2f", you->steer);
-    bar(x, y + 2 * step, w, ui, buf, you->steer, C_WHITE, 1);
-    float angle = drift_angle(you);
-    snprintf(buf, sizeof buf, "SLIP %.1f DEG %s", fabsf(angle),
-             angle > 0.5f ? "NOSE RIGHT" : angle < -0.5f ? "NOSE LEFT" : "");
-    bar(x, y + 3 * step, w, ui, buf, angle / 60.0f, you->drifting ? C_DRIFT : C_WHITE, 1);
+    snprintf(buf, sizeof buf, "%.0f", len3(you->vel) * 3.6f);
+    float ss = 56 * ui;
+    glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
+    text(cx - text_width(18 * ui, "KM/H") * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, "KM/H");
+
+    /* Brake and throttle in the gauge's open bottom */
+    float bw = 64 * ui, bh = 7 * ui, by = cy + R * 0.86f;
+    rect(L_FG, cx - bw - 6 * ui, by, bw, bh, C_TRACK);
+    rect(L_FG, cx - 6 * ui - bw * clampf(you->brake, 0, 1), by, bw * clampf(you->brake, 0, 1), bh, C_RED);
+    rect(L_FG, cx + 6 * ui, by, bw, bh, C_TRACK);
+    rect(L_FG, cx + 6 * ui, by, bw * clampf(you->accel, 0, 1), bh, C_ACCENT);
+
+    if (you->drifting)
+        glow_text(cx - text_width(30 * ui, "DRIFT") * 0.5f, py - 34 * ui, 30 * ui, C_DRIFT, COL(251, 146, 60, 40),
+                  "DRIFT");
+
+    if (g_debug) {
+        float x = px - 250 * ui, y = py + size - 130 * ui, w = 230 * ui;
+        rect(L_BG, x - 10 * ui, y - 10 * ui, w + 20 * ui, 140 * ui, C_PANEL);
+        snprintf(buf, sizeof buf, "STEERING %+.2f", you->steer);
+        bar(x, y, w, ui, buf, you->steer, C_WHITE, 1);
+        float angle = drift_angle(you);
+        snprintf(buf, sizeof buf, "SLIP %.1f DEG", angle);
+        bar(x, y + 40 * ui, w, ui, buf, angle / 60.0f, you->drifting ? C_DRIFT : C_WHITE, 1);
+        if (has) {
+            snprintf(buf, sizeof buf, "%.0f RPM  %d/%d", e.rpm, e.gear, e.gears);
+            text(x, y + 84 * ui, 20 * ui, C_LABEL, buf);
+        }
+    }
+}
+
+/* Whether a race is running: the race's frame counter moved in the last
+   0.4 s (it stops in menus, the pause screen and loading), and you have not
+   finished. */
+static int race_running(const Car *you) {
+    static DWORD last;
+    static ULONGLONG moved;
+    static int was = -1;
+    int running = 0;
+    if (you && word(RUN_STATE) == RUN_STATE_VTABLE) {
+        DWORD race = word(RUN_STATE + 0x10), frame = race ? word(race + 0x1A738) : 0;
+        ULONGLONG now = GetTickCount64();
+        if (frame != last) moved = now, last = frame;
+        running = frame && now - moved < 400;
+        if (running) {
+            Progress progress[16];
+            int n = read_progress(progress, 16);
+            if (you->slot < n && progress[you->slot].total_laps > 0 &&
+                progress[you->slot].laps >= progress[you->slot].total_laps)
+                running = 0; /* finished: the results screen */
+        }
+    }
+    if (running != was) say("race %s", running ? "running: HUD on" : "not running: HUD hidden");
+    was = running;
+    return running;
 }
 
 static void build(float W, float H) {
@@ -1216,18 +1324,19 @@ static void build(float W, float H) {
     const Car *you = NULL;
     for (int i = 0; i < count; i++)
         if (cars[i].local && !cars[i].ai) you = &cars[i];
+    if (!race_running(you)) return;
     float cam[4][4];
     int has_camera = read_camera(cam);
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
-    if (you) remember(you);
+    remember(you);
 
-    float margin = 24 * ui, pw = 480 * ui, ph = 420 * ui;
+    float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
-    build_map(margin, H - ph - margin, pw, ph, ui, cars, count, you, cam, has_camera);
+    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you);
     build_standings(margin, margin, ui, cars, count, you);
-    build_speedometer(W - 380 * ui - margin, H - 380 * ui - margin, 380 * ui, 380 * ui, ui, you);
-    if (g_full_screen && has_camera && you) {
+    build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
+    if (g_debug && has_camera) {
         View v;
         camera_view(&v, cam, 0, 0, W, H);
         g_world_layer = L_WORLD;
@@ -1390,8 +1499,8 @@ static void overlay(IDirect3DDevice9 *d) {
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
         if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
-        if (key_pressed(VK_F11)) g_fov_mode = (g_fov_mode + 1) % 4;
-        if (key_pressed(VK_F10)) g_full_screen = !g_full_screen;
+        if (key_pressed(VK_F10)) g_debug = !g_debug;
+        if (g_debug && key_pressed(VK_F11)) g_fov_mode = (g_fov_mode + 1) % 4;
     }
     if (!g_visible) return;
 

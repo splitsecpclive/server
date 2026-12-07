@@ -1,25 +1,26 @@
 # In-game overlay
 
-`overlay.dll` draws a projection over the screen and three panels into Split/Second itself:
+`overlay.dll` draws a HUD into Split/Second itself, only while a race is
+running (it hides in menus, on the pause and results screens and while
+loading: the race's frame counter stops, or you have finished):
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
   every car's progress along the lap, and the live standings with each car's
   gap to the leader (metres, or laps).
-- **Whole screen: the projection.** The road from the website's Downtown
-  model (cyan edges: where cars drive, which is the real road), the game's AI
-  line through the drivable sections (thin white; the game's own node width is
-  the AI's corridor, not the road's edge), your trail (orange where the game
-  flags a drift), every car's bounding box as a wireframe (front edges green)
-  with the driver's name, drawn in the game camera's own projection (its
-  position, axes and field of view), so they sit on the real road and cars if
-  the projection is exact.
-- **Bottom left: a top-down map** centred on you, turned so the camera's
-  heading is up: the road and the AI line as above, your trail, the game camera (cyan), other cars
-  (grey AI, pink humans) with names, and you as your car's box seen from
-  above (white, orange while drifting, the nose edge green).
-- **Right: a speedometer.** km/h, a DRIFT badge, 10 s of speed, and
-  throttle, brake, steering and signed slip angle.
+- **Bottom left: a map**, a zoomed-out chase view from behind and above your
+  car (smoothed, not the game camera): the reconstructed road where the
+  game's track is open, and you as a chevron.
+- **Bottom right: a rev gauge.** Engine RPM on an arc with the red line,
+  the gear in the middle (flashing red at the shift point, R when rolling
+  backwards), the speed in km/h, brake and throttle, and DRIFT while the game
+  counts a drift. Gear and RPM are the engine sound's own
+  (`docs/game-internals.md`, "Gear and engine RPM").
+
+The debug layer (F10, off by default) adds the full-screen projection (the
+road, the game's AI line, every car's bounding box and name in the game
+camera's own projection), the AI line, other cars and your trail on the map,
+and steering, slip and RPM readouts.
 
 Everything comes from the game's memory, with the addresses in
 `docs/game-internals.md`.
@@ -64,11 +65,10 @@ route change that has not been taken is hidden, and every section's opening or
 closing is logged to `build\x86\overlay.log` ("track section N ... is now
 OPEN").
 
-Keys, while the game has focus: **F8** shows or hides everything; **F9**
-zooms the map (60, 150, 300, 600, 1200 m across); **F10** turns the full-screen
-projection off and on; **F11** switches how the camera's two angles are read
-as the field of view (shown in the map's corner), to find the reading where
-the projection lines up. It logs to `build\x86\overlay.log`.
+Keys, while the game has focus: **F8** shows or hides the HUD; **F9** zooms
+the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
+turns the debug layer on and off; **F11** (debug only) switches how the
+camera's two angles are read as the field of view. It logs to `build\x86\overlay.log`.
 
 Settings, in `build\x86\overlay.ini` (read every 30 frames):
 
