@@ -588,6 +588,57 @@ impl Matchmaking {
         }
     }
 
+    /// Opens the lobby's match row and its recording, ending any before it.
+    /// The stand-in stays in the lobby (the game must still count three while
+    /// it starts) but is left out of the match and the race tunnel.
+    fn start_lobby_match(&mut self, lobby: u32) {
+        let Some(gathering) = self.gatherings.get(&lobby) else {
+            return;
+        };
+        let (host, mode, visibility, mut players) = (
+            gathering.host,
+            gathering.attribute(1).and_then(|mode| match mode {
+                0 | 3 | 7 => Some(mode as u8),
+                _ => None,
+            }),
+            gathering
+                .attribute(0)
+                .and_then(|visibility| match visibility {
+                    1 | 2 => Some(visibility as u8),
+                    _ => None,
+                }),
+            gathering.participants.clone(),
+        );
+        players.retain(|player| !self.is_standin(*player));
+        if let Some(previous) = self.matches.remove(&lobby) {
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.end_match(previous);
+            }
+        }
+        let mut match_id = None;
+        if let Some(accounts) = &self.accounts {
+            match accounts.match_started(lobby, host, mode, visibility, &players) {
+                Ok(id) => match_id = Some(id),
+                Err(error) => log_error!("Match history: starting match failed: {error}"),
+            }
+        }
+        if let Some(id) = match_id {
+            self.matches.insert(lobby, id);
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.start_match(
+                    id,
+                    &players,
+                    crate::racetunnel::MatchInfo {
+                        lobby,
+                        host,
+                        mode,
+                        visibility,
+                    },
+                );
+            }
+        }
+    }
+
     /// Adds a participant, telling the owner.
     fn join(&mut self, pid: u32, id: u32, message: &str) -> Result<(), u32> {
         let owner = self.gatherings.get(&id).ok_or(ERROR_INVALID_GID)?.owner;
@@ -623,6 +674,16 @@ impl Matchmaking {
             }
         }
         let owner = gathering.owner;
+        // A game that takes over a lobby whose host left creates a new one
+        // and never calls LaunchSession (seen 2026-12-08), so without this its
+        // races went unrecorded. Normal lobbies are launched at creation and
+        // already have a match by the time a second player joins.
+        let players = gathering.participants.len();
+        let game_lobby = gathering.kind == "ATVGameSession";
+        if match_id.is_none() && game_lobby && players >= 2 && !self.is_standin(pid) {
+            log_info!("Match history: lobby {id} was never launched; starting its match on a join");
+            self.start_lobby_match(id);
+        }
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
         }
@@ -1036,64 +1097,18 @@ impl Matchmaking {
             // LaunchSession
             26 => {
                 let id = reader.u32()?;
-                let (lobby, host, mode, visibility, mut players) = {
-                    let Some(gathering) = self
-                        .gatherings
-                        .get(&id)
-                        .filter(|gathering| gathering.owner == pid)
-                    else {
-                        return Some(Ok(boolean(false)));
-                    };
-                    (
-                        gathering.id,
-                        gathering.host,
-                        gathering.attribute(1).and_then(|mode| match mode {
-                            0 | 3 | 7 => Some(mode as u8),
-                            _ => None,
-                        }),
-                        gathering
-                            .attribute(0)
-                            .and_then(|visibility| match visibility {
-                                1 | 2 => Some(visibility as u8),
-                                _ => None,
-                            }),
-                        gathering.participants.clone(),
-                    )
-                };
+                if !self
+                    .gatherings
+                    .get(&id)
+                    .is_some_and(|gathering| gathering.owner == pid)
+                {
+                    return Some(Ok(boolean(false)));
+                }
                 // The game calls this as soon as a public lobby exists, before
                 // anyone has joined, so it is session registration, not the
                 // start signal. Answer it and leave the lobby open; the race
                 // starts between the games when enough players are in it.
-                // The stand-in stays: the game must still count three while it
-                // starts. It is left out of the match and the race tunnel.
-                players.retain(|player| !self.is_standin(*player));
-                if let Some(previous) = self.matches.remove(&lobby) {
-                    if let Some(tunnel) = &mut self.race_tunnel {
-                        tunnel.end_match(previous);
-                    }
-                }
-                let mut match_id = None;
-                if let Some(accounts) = &self.accounts {
-                    match accounts.match_started(lobby, host, mode, visibility, &players) {
-                        Ok(id) => match_id = Some(id),
-                        Err(error) => log_error!("Match history: starting match failed: {error}"),
-                    }
-                }
-                if let Some(id) = match_id {
-                    self.matches.insert(lobby, id);
-                    if let Some(tunnel) = &mut self.race_tunnel {
-                        tunnel.start_match(
-                            id,
-                            &players,
-                            crate::racetunnel::MatchInfo {
-                                lobby,
-                                host,
-                                mode,
-                                visibility,
-                            },
-                        );
-                    }
-                }
+                self.start_lobby_match(id);
                 boolean(true)
             }
             // SetState
@@ -1194,6 +1209,37 @@ mod tests {
                 "start 1 1000 Some(0) Some(1) [1000, 1001]".to_string(),
                 "end 7 none".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn a_lobby_never_launched_gets_its_match_when_a_second_player_joins() {
+        // A game that took over a lobby whose host left: it created a new
+        // one and invited the other player, but never called LaunchSession.
+        let mut lobby = Matchmaking::default();
+        lobby.gatherings.insert(1, gathering(1, 0, 2, &[1000]));
+        let accounts = Arc::new(RecordingAccounts::default());
+        lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
+        assert_eq!(lobby.join(1001, 1, ""), Ok(()));
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            ["start 1 1000 Some(0) Some(2) [1000, 1001]".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_launched_lobby_keeps_its_one_match_when_players_join() {
+        let mut lobby = Matchmaking::default();
+        lobby.gatherings.insert(1, gathering(1, 0, 2, &[1000]));
+        let accounts = Arc::new(RecordingAccounts::default());
+        lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
+        let launch = Writer::default().u32(1).0;
+        assert_eq!(lobby.call(1000, 26, &launch), Some(Ok(vec![1])));
+        assert_eq!(lobby.join(1001, 1, ""), Ok(()));
+        let log = accounts.0.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|line| line.starts_with("start")).count(),
+            1
         );
     }
 

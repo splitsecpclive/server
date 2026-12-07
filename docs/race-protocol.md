@@ -258,7 +258,8 @@ Joining a race also sends player names, car model names, lobby settings as
 created a new lobby at once (attributes `[2,0,0,0,0,0xDEADBEEF,1,0,0,0xDEADBEEF]`
 instead of `[2,0,0,0,0,0,1,0,0,0]`), invited the player who left, and hosted
 the next race, but never called `LaunchSession`. The server opens a match row
-(and its replay) on that call, so the race went unrecorded. In the new host's
+(and its replay) on that call, so the race went unrecorded. Since then the
+server also opens it when a second player joins a game lobby that has none. In the new host's
 race the even cars were its own.
 
 Not found yet: the power play meter, and lap and finish times. A complete race
