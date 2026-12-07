@@ -167,8 +167,8 @@ road maps number them.
 | Track | ID | Kind | Opens | Closes |
 |---|---|---|---|---|
 | Downtown Central | `0cbdebba` (25, 25) | route change, fired by the player | the section from link 39->231 (the branch the website draws), 6.3 s after firing | the section from link 0->1 |
-| Race 3's track (track byte not read) | `1fd321e6` (2, 3) | route change, fired by the player | the sections from links 21->367 and 99->375, 7.0 s after firing | the sections from links 99->270 and 21->309 |
-| Race 3's track | `18056958` (1, 1) | shortcut, fired by the player and AI cars alike | the section from link 129->380, within 2 s, for about 4 s | the same section again |
+| Airport Terminal (track 0) | `1fd321e6` (2, 3) | route change, fired by the player | the sections from links 21->367 and 99->375, 7.0 s after firing | the sections from links 99->270 and 21->309 |
+| Airport Terminal | `18056958` (1, 1) | shortcut, fired by the player and AI cars alike | the section from link 129->380, within 2 s, for about 4 s | the same section again |
 
 A route change stays changed for the rest of the race. In the race where the
 player fired nothing, no section changed: AI cars fired 17 power plays on
