@@ -155,6 +155,20 @@ struct Unacked {
     tries: u8,
 }
 
+/// The last call a client made, kept so that a poll the server missed while
+/// restarting can be answered after it.
+struct LastCall {
+    protocol: u8,
+    method: u32,
+    call: u32,
+    parameters: Vec<u8>,
+    at: Instant,
+}
+
+/// How recent a poll must be when the server stops for its successor to be
+/// answered after the restart. The game polls every 0.5 s (verified).
+const OPEN_POLL: Duration = Duration::from_secs(2);
+
 struct Connection {
     /// What the client must sign its packets with.
     signature: [u8; 4],
@@ -180,6 +194,7 @@ struct Connection {
     last_seen: Instant,
     last_ping: Option<Instant>,
     ping_sequence: u16,
+    last_call: Option<LastCall>,
 }
 
 impl Connection {
@@ -465,6 +480,24 @@ impl Server {
                 w = w.u16(sequence).buffer(&unacked.datagram);
             }
         }
+        let polls: Vec<_> = self
+            .connections
+            .iter()
+            .filter_map(|(key, c)| Some((key, c.last_call.as_ref()?)))
+            .filter(|(_, last)| {
+                describe::is_poll(last.protocol, last.method) && last.at.elapsed() < OPEN_POLL
+            })
+            .collect();
+        w = w.u32(polls.len() as u32);
+        for (&(peer, port), last) in polls {
+            w = w
+                .string(&peer.to_string())
+                .u8(port)
+                .u8(last.protocol)
+                .u32(last.method)
+                .u32(last.call)
+                .buffer(&last.parameters);
+        }
         w.0
     }
 
@@ -511,10 +544,63 @@ impl Server {
                 last_seen: now,
                 last_ping: None,
                 ping_sequence,
+                last_call: None,
             };
             self.connections.insert((peer, port), connection);
         }
+        // Added later, so a state saved without it is still read.
+        for _ in 0..r.u32().unwrap_or(0) {
+            let peer: SocketAddr = r.string()?.parse().ok()?;
+            let port = r.u8()?;
+            let call = LastCall {
+                protocol: r.u8()?,
+                method: r.u32()?,
+                call: r.u32()?,
+                parameters: r.buffer()?.to_vec(),
+                at: Instant::now(),
+            };
+            if let Some(connection) = self.connections.get_mut(&(peer, port)) {
+                connection.last_call = Some(call);
+            }
+        }
         Some(())
+    }
+
+    /// Answers each poll a game must have sent while the server was down.
+    /// The game numbers its calls one after another and resends a call for
+    /// only 0.6 s; if that gets no answer, it waits for it for good and the
+    /// screen freezes (verified 2026-12-08). A game whose last call before the
+    /// restart was a poll is answered as if it had sent the next one. Returns
+    /// how many were answered.
+    pub fn answer_open_polls(&mut self) -> usize {
+        let open: Vec<_> = self
+            .connections
+            .iter_mut()
+            .filter_map(|(&key, connection)| {
+                Some((key, connection.pid, connection.last_call.take()?))
+            })
+            .filter(|(_, _, last)| describe::is_poll(last.protocol, last.method))
+            .collect();
+        let mut answered = 0;
+        for (key, pid, last) in open {
+            let request = Request {
+                protocol: last.protocol,
+                call: last.call.wrapping_add(1),
+                method: last.method,
+                parameters: last.parameters,
+            };
+            let Some(response) = self.call(key.0, pid, &request) else {
+                continue;
+            };
+            let Some(connection) = self.connections.get_mut(&key) else {
+                continue;
+            };
+            for datagram in connection.send(&response) {
+                self.outbox.push((key.0, datagram));
+            }
+            answered += 1;
+        }
+        answered
     }
 
     fn drop_connection(&mut self, key: (SocketAddr, u8)) {
@@ -686,6 +772,7 @@ impl Server {
             last_seen: Instant::now(),
             last_ping: None,
             ping_sequence: 0,
+            last_call: None,
         };
         let mut body = vec![0; 4];
         if self.service == Service::Secure {
@@ -899,6 +986,15 @@ impl Server {
             .flat_map(|response| connection.send(&response))
             .collect();
         connection.replies.insert(packet.sequence, replies.clone());
+        if let Some(request) = request {
+            connection.last_call = Some(LastCall {
+                protocol: request.protocol,
+                method: request.method,
+                call: request.call,
+                parameters: request.parameters,
+                at: Instant::now(),
+            });
+        }
         [vec![ack], replies].concat()
     }
 
@@ -1491,10 +1587,16 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         let lobbies = secure_server.lobbies().restore(&state.matchmaking);
         let restored = lobbies.and_then(|()| secure_server.restore(&state.connections));
         match restored {
-            Some(()) => log_info!(
-                "Restored {} connections (race tunnel: {race_tunnel})",
-                secure_server.connections.len()
-            ),
+            Some(()) => {
+                log_info!(
+                    "Restored {} connections (race tunnel: {race_tunnel})",
+                    secure_server.connections.len()
+                );
+                let answered = secure_server.answer_open_polls();
+                if answered > 0 {
+                    log_info!("Answered {answered} polls sent while the server was down");
+                }
+            }
             None => {
                 return Err(io::Error::other(
                     "the saved state is damaged; it is now discarded",
@@ -1859,6 +1961,66 @@ mod tests {
         new.handle(peer(), &late, [0; 4]);
         let connection = new.connections.values().next().unwrap();
         assert_eq!((connection.expected, connection.ahead.len()), (41, 0));
+    }
+
+    #[test]
+    fn a_poll_missed_during_a_restart_is_answered_after_it() {
+        let config = config();
+        let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
+        auth.handle(peer(), &packet(TYPE_CONNECT, 1, vec![9; 4]), [0; 4]);
+        let mut old = Server::new(Service::Secure, Arc::clone(&config));
+        old.connections = std::mem::take(&mut auth.connections);
+        old.connections.values_mut().next().unwrap().pid = Some(1000);
+        // The lobby screen's friends-list poll (0x14/10, `02 01`), call 0x225.
+        let poll = |call| {
+            Request {
+                protocol: PROTOCOL_FRIENDS,
+                call,
+                method: 10,
+                parameters: vec![2, 1],
+            }
+            .encode()
+        };
+        let mut body = vec![0];
+        body.extend(pack(&poll(0x225)));
+        let replies = old.handle(peer(), &packet(TYPE_DATA, 2, body), [0; 4]);
+        assert_eq!(replies.len(), 2, "acknowledgement and response");
+
+        let mut new = Server::new(Service::Secure, config);
+        new.restore(&old.save()).unwrap();
+        assert_eq!(new.answer_open_polls(), 1);
+        let sent = new.take_outbox();
+        assert_eq!(sent.len(), 1);
+        let packet = Packet::parse(&sent[0].1).unwrap();
+        let message = unpack(&payload_cipher(&packet.body[1..])).unwrap();
+        let mut body = Reader(Reader(&message).buffer().unwrap());
+        assert_eq!(body.u8(), Some(PROTOCOL_FRIENDS));
+        assert_eq!(body.u8(), Some(1), "a success");
+        assert_eq!(body.u32(), Some(0x226), "the call after the last one seen");
+        // Only once.
+        assert_eq!(new.answer_open_polls(), 0);
+    }
+
+    #[test]
+    fn a_call_other_than_a_poll_is_not_answered_after_a_restart() {
+        let config = config();
+        let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
+        auth.handle(peer(), &packet(TYPE_CONNECT, 1, vec![9; 4]), [0; 4]);
+        let mut old = Server::new(Service::Secure, Arc::clone(&config));
+        old.connections = std::mem::take(&mut auth.connections);
+        let connection = old.connections.values_mut().next().unwrap();
+        connection.pid = Some(1000);
+        connection.last_call = Some(LastCall {
+            protocol: PROTOCOL_MATCHMAKING,
+            method: 6,
+            call: 7,
+            parameters: Vec::new(),
+            at: Instant::now(),
+        });
+        let mut new = Server::new(Service::Secure, config);
+        new.restore(&old.save()).unwrap();
+        assert_eq!(new.answer_open_polls(), 0);
+        assert!(new.take_outbox().is_empty());
     }
 
     #[test]

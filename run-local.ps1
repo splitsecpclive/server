@@ -14,6 +14,12 @@
 # lobbies. While players are online it refuses; -Force overrides that, but a
 # restart in the middle of a race can freeze the games when they leave it.
 # -NoStandin leaves the fake third player out, for a baseline with real players.
+#
+# It builds first, into target-next (the running exe locks target-fixed), and
+# only then stops the old server, copies the new exe over and starts it: a
+# game whose friends-list poll goes unanswered for 0.6 s freezes, so the gap
+# must be short. The new server also answers the poll each game most likely
+# sent while it was down.
 param([switch]$Restart, [switch]$Stop, [switch]$Force, [switch]$NoStandin)
 
 $ErrorActionPreference = 'Stop'
@@ -58,25 +64,29 @@ function Stop-Server {
     } catch {
         Write-Host 'The API did not answer; its lobbies cannot be saved.'
     }
-    for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 500
-        if (-not (Get-DevServer)) {
-            return $true
-        }
+    try {
+        Get-DevServer | Wait-Process -Timeout 10 -ErrorAction Stop
+    } catch {
+        Write-Host 'The server did not stop; forcing it.'
+        Get-DevServer | Stop-Process -Force
+        Get-DevServer | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
     }
-    Write-Host 'The server did not stop; forcing it.'
-    Get-DevServer | Stop-Process -Force
-    Start-Sleep -Seconds 2
     return $true
 }
 
-if ($Restart -or $Stop) {
+if ($Stop) {
     if (-not (Stop-Server)) {
         exit 1
     }
-}
-if ($Stop) {
     exit
+}
+
+$env:CARGO_TARGET_DIR = Join-Path $root 'target-next'
+cargo build --quiet
+$built = $LASTEXITCODE
+Remove-Item Env:CARGO_TARGET_DIR
+if ($built -ne 0) {
+    throw 'The build failed; the running server was left alone.'
 }
 
 # Postgres runs natively on Windows (no WSL, so it cannot idle out): the
@@ -114,8 +124,12 @@ if (-not (Test-Port 5433)) {
     'Started the game database on port 5433.'
 }
 
-# Rebuild into target-fixed first; the running exe locks itself while it runs:
-#   $env:CARGO_TARGET_DIR = 'target-fixed'; cargo build
+if ($Restart -and -not (Stop-Server)) {
+    exit 1
+}
+$exe = Join-Path $root 'target-fixed\debug\splitsecpclive.exe'
+New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null
+Copy-Item (Join-Path $root 'target-next\debug\splitsecpclive.exe') $exe -Force
 Start-Process `
     -FilePath (Join-Path $root 'target-fixed\debug\splitsecpclive.exe') `
     -ArgumentList 'server', '0.0.0.0:31120' `
