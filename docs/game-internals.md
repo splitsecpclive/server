@@ -160,6 +160,43 @@ what the game decided, so reading it works for any car. The scoring settings
 (min/max)` (`0xD7E8F8`–`0xD7E910`) are registered and clamped but have no
 other reader.
 
+### Car axes and the signed slip angle
+
+**Checked.** Rotation row 2 (`V+0x179C`) is the car's nose (the velocity of a
+car driving straight is along it) and row 0 (`V+0x177C`) its **left**: with
+the steering at −1 (left, per `race-protocol.md`) the nose turned toward row 0
+in 18 of 23 samples, and away from it in 38 of 47 at +1. Row 1 is up.
+
+The game's slip angle (`D+0xF58`) has no sign. The angle of the nose relative
+to the direction of travel is `atan2(v·row0, v·row2)`, positive when the nose
+points right of travel. A recorded drift gave +47.5° (nose right) with the
+steering at −1, which is counter-steering, as expected.
+
+## Camera
+
+**Checked** with the chase camera in a race (2026-12-07). The camera code is
+the `Tripod` library: `cCameraManager`, `cCamera`, `cCameraBlender`, with the
+game's `Cameras::cCameraDirector` and `cChaseCamera`, `cBumperCamera`,
+`cBonnetCamera` (18, 12 and 6 instances in that race).
+
+`[0xD67710]` is the one `Tripod::cCameraManager` (vtable `0xC5249C`), 0x10
+bytes into the `cCameraDirector` (`[0xD6770C]`). The rendered view is at
+manager+0x430:
+
+| Field | Offset |
+|---|---|
+| position x, y, z | `+0x430` |
+| forward | `+0x440` |
+| up | `+0x450` |
+| side | `+0x460` |
+| two angles in radians | `+0x470`, `+0x474` |
+| `1000.0` (likely the far plane) | `+0x494` |
+
+The forward row pointed at the car in every sample (dot product 0.95–0.99),
+4–8 m away. The two angles grew with speed (1.221/0.916 to 1.243/0.933), so
+they are likely the fields of view; which is horizontal is not confirmed.
+Not yet checked: the bumper and bonnet views, replays and the takedown cameras.
+
 ## Other names worth knowing
 
 **Read**, from strings only:
