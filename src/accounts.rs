@@ -836,7 +836,8 @@ impl Accounts for Database {
                                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                         p.pid, COALESCE(a.username, p.pid::text), p.car,
                         m.replay_file IS NOT NULL
-                 FROM (SELECT * FROM matches ORDER BY started_at DESC, id DESC LIMIT $1) m
+                 FROM (SELECT * FROM matches WHERE ended_at IS NOT NULL
+                       ORDER BY started_at DESC, id DESC LIMIT $1) m
                  JOIN match_players p ON p.match_id = m.id
                  LEFT JOIN accounts host ON host.pid = m.host_pid
                  LEFT JOIN accounts a ON a.pid = p.pid
@@ -1079,6 +1080,23 @@ mod tests {
             .players
             .iter()
             .any(|player| player.pid == host && player.car.as_deref() == Some("Musclecar_01")));
+
+        // A lobby that never played a race stays out of the history.
+        let pending = database
+            .match_started(9_000_001, host, Some(0), Some(1), &[host])
+            .unwrap();
+        assert!(!database
+            .matches(100)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == pending));
+        database
+            .client
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM matches WHERE id = $1", &[&pending])
+            .unwrap();
+
         database
             .client
             .lock()
