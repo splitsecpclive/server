@@ -80,6 +80,8 @@ pub struct MatchRow {
 /// A match's private replay file and the players it belongs to.
 pub struct ReplayRow {
     pub file: String,
+    /// The track byte from the tunnel, so the viewer can pick the right map.
+    pub track: Option<i16>,
     pub players: Vec<MatchPlayerRow>,
 }
 
@@ -889,7 +891,7 @@ impl Accounts for Database {
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
             .query(
-                "SELECT m.replay_file, p.pid, COALESCE(a.username, p.pid::text), p.car
+                "SELECT m.replay_file, m.track, p.pid, COALESCE(a.username, p.pid::text), p.car
                  FROM matches m
                  JOIN match_players p ON p.match_id = m.id
                  LEFT JOIN accounts a ON a.pid = p.pid
@@ -903,12 +905,13 @@ impl Accounts for Database {
         };
         Ok(Some(ReplayRow {
             file: first.get(0),
+            track: first.get(1),
             players: rows
                 .iter()
                 .map(|row| MatchPlayerRow {
-                    pid: row.get::<_, i32>(1).unsigned_abs(),
-                    name: row.get(2),
-                    car: row.get(3),
+                    pid: row.get::<_, i32>(2).unsigned_abs(),
+                    name: row.get(3),
+                    car: row.get(4),
                 })
                 .collect(),
         }))

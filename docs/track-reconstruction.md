@@ -206,6 +206,26 @@ them is ever rendered, keep it to coarse hitboxes/occlusion boxes, not the
 original geometry. The public viewer and the files in `docs/track/` are built
 only from our own race telemetry.
 
+## Recording another track
+
+The table covers Downtown Central only. A new track needs, in this order:
+
+1. **Survey race** (one per track, this is match 24's recipe): two laps, AIs
+   off, lap 1 hugged to the left edge and lap 2 to the right edge, no route
+   change, no wrecks, and the second player parked on its grid slot for the
+   whole race as a fixed world reference. That produces the tile chain, the
+   width profile and the centreline.
+2. **Grid race**: nobody moves for the first ~5 s, once with a full AI field
+   and once with none, then finish. It gives every grid slot's tile and local
+   position, which is what the viewer's start has to reproduce.
+3. **Order race** (optional per track): AIs on, the player finishes **last**.
+   That is the decisive test for whether the transmitted AI positions can carry
+   the classification.
+
+Video of the same races is the ground truth: grid order, HUD places and the
+results screen. The survey needs two laps because the left and right runs have
+to be compared pair by pair; a one-lap race cannot do it.
+
 ## Caveats and next steps
 
 - The driver did not touch the exact wall in every corner, so the width has
@@ -216,5 +236,10 @@ only from our own race telemetry.
 - The tile/cell size is still a guess. The 512 in `replay.rs` is not what
   these positions use; the chain works from the per-tile origin shifts, not
   from a fixed wrap size.
-- The next step is the 3D road ribbon with a proper loop closure, then feeding
-  the reconstructed frame into the `/matches/{id}` viewer.
+- The viewer now picks a track model per match (`web/resources/js/lib/tracks/
+  index.ts`) and falls back to the raw start grid and events for tracks with
+  none, so a new survey only has to add its model to that registry.
+- Tracks 4, 5 and 6 share the internal level `downtown`. Surveying Expressway
+  (5) or Construction Site (6) first tells us whether the tile ids are scoped
+  per level or per subtrack, which decides how much of each table can be
+  shared.

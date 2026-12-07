@@ -244,6 +244,8 @@ struct ReplayCarView {
 struct ReplayView {
     id: i64,
     cell: f32,
+    /// The track byte from the tunnel, 0 to 14, or unknown.
+    track: Option<i16>,
     players: Vec<MatchPlayerView>,
     frames: Vec<ReplayFrameView>,
     events: Vec<ReplayEventView>,
@@ -511,6 +513,7 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                     &ReplayView {
                         id,
                         cell,
+                        track: row.track,
                         players: row
                             .players
                             .into_iter()
