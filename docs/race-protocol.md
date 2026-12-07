@@ -139,17 +139,47 @@ AI cars use it too.
 
 | Offset | Size | Field | Status |
 |---|---|---|---|
-| 20 | 4 | which power play on the track | Likely |
-| 24 | 4 | unknown | |
-| 28 | 4 | unknown | |
+| 20 | 4 | ID of the power play: the same whichever car fires it, in every race on that track | Confirmed |
+| 24 | 4 | a small index, 0–25 seen, fixed per ID: likely its number on the track | Likely |
+| 28 | 4 | another small index, usually fixed per ID but not always, see below | |
 | 32 | 4 | car that fired it, 0–7 | Confirmed |
 | 36 | 4 | millisecond timestamp | Likely |
 
-With two machines, the captured machine only sent power plays for even car
-numbers and the other only for odd ones. How cars are shared out among more
-players is unknown.
+The ID looks like a hash of a name, not an index. One ID, `d94c76f5` on
+Downtown Central, came with 11, 12 or 15 at offset 28 (car 7 sent both 11
+and 15), so that word may name which of several trigger points was used.
+
+With two machines, each sends the power plays of the cars it owns (its player
+and its AI cars): confirmed on 2026-12-07 against the server's recording of
+both senders, one machine sending only even car numbers and the other only
+odd ones. How cars are shared out among more players is unknown.
 
 No field has been found that separates level 1 from level 2.
+
+#### Which track sections a power play opens
+
+**Confirmed** on 2026-12-07 by firing power plays with the overlay logging the
+game's track sections (its `overlay.log`) and `mods/telemetry-log` logging the
+datagrams, lined up by wall clock (`decode.py --events --overlay`). A link
+`a->b` is between two of the game's track nodes, as the server's replays and
+road maps number them.
+
+| Track | ID | Kind | Opens | Closes |
+|---|---|---|---|---|
+| Downtown Central | `0cbdebba` (25, 25) | route change, fired by the player | the section from link 39->231 (the branch the website draws), 6.3 s after firing | the section from link 0->1 |
+| Race 3's track (track byte not read) | `1fd321e6` (2, 3) | route change, fired by the player | the sections from links 21->367 and 99->375, 7.0 s after firing | the sections from links 99->270 and 21->309 |
+| Race 3's track | `18056958` (1, 1) | shortcut, fired by the player and AI cars alike | the section from link 129->380, within 2 s, for about 4 s | the same section again |
+
+A route change stays changed for the rest of the race. In the race where the
+player fired nothing, no section changed: AI cars fired 17 power plays on
+Downtown Central, never `0cbdebba`. Takedowns by a route change's collapse
+name it and come about 6 s after it was fired. The overlay reads the sections
+every 2 s, so its times are only that close.
+
+The race traffic carries the power play, never the sections: a game that knows
+which sections each ID opens (the table above, or the game's own data) can
+follow the track's state from the events alone. The server could do the same
+from its replays.
 
 ### Takedown (kind `0x68`, 36 bytes)
 
@@ -157,9 +187,9 @@ No field has been found that separates level 1 from level 2.
 |---|---|---|---|
 | 20 | 1 | car that caused the wreck | Confirmed |
 | 21 | 1 | car that was wrecked | Confirmed |
-| 22 | 2 | unknown | |
+| 22 | 2 | 0, 2 or 4; with 4, offset 28 holds the power play's two indexes | |
 | 24 | 4 | the power play responsible, as in its own message | Confirmed |
-| 28 | 8 | `ff ff 00 00 ff ff 00 00` | |
+| 28 | 8 | `ff ff 00 00 ff ff 00 00`, or the power play's words at its offsets 24 and 28 | Confirmed |
 
 In 46 of 46 captured, the car at offset 20 had fired a power play with the same
 ID in the 15 seconds before, and in 45 the car at offset 21 reported a wreck
@@ -181,6 +211,18 @@ addresses.
 Not found yet: the power play meter, and lap and finish times. A complete race
 was searched for the times on its results screen, and no server call was seen in
 the 20 seconds after it.
+
+Probably not sent at all (2026-12-07, every datagram in eight in-game captures,
+74,701 sent by one machine, searched; not yet checked from the game's code):
+
+- **AI driver names**: none appears as text, ASCII or UTF-16, while player
+  names do (in the 41-byte type `0x02` message). If they are shared, it is as
+  a number, in a message not decoded yet.
+- **The power play meter**: every byte of the car update is accounted for, and
+  the power play event's fields depend on the power play, not on who fired it
+  or how full their meter was. The only frequent message is the car update, so
+  a meter that changes all the time is not streamed; a rare message carrying
+  it is not ruled out.
 
 ## Watching in the race tunnel
 
