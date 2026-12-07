@@ -49,11 +49,14 @@ For local use only; do not load it in public online play.
 
 `build.cmd` also runs `make_data.py`, which writes `overlay-font.bin` (the
 game's HUD font) and `overlay-track.bin` next to the DLL: the website's whole
-Downtown reconstruction in game coordinates. That is the main loop and the
-route-change branch as roads (`downtown.ts`, `branch.ts`), and every solved
-tile (`downtown.ts` and `downtownExtras.ts`). The overlay draws the roads, and
-joins the tiles along the game's open links (the tile key is the game's node
-index), so the extras and a route change show too. Without the file only the
+Downtown reconstruction in game coordinates: above all the road graph
+(`downtownRoads.ts`, from the website's `scripts/derive_roads.py`), one road
+node per game track node with its two edges from where cars drove there, and
+the driven links between them. The tile key is the game's node index, so each
+road link is drawn exactly while the game's matching link is open: a route
+change shows once it is switched to, and roads side by side (a split
+carriageway) stay apart. The file also carries the older single-loop model,
+the branch and every solved tile, used only when there is no road graph. Without the file only the
 game's AI line and the cars show.
 
 The AI line only covers open track sections reachable from the rest: a

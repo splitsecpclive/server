@@ -8,11 +8,14 @@ overlay-font.bin   a glyph atlas for ASCII 32-126 in the game's own HUD font,
                    width, cell height, columns, rows, atlas width, atlas
                    height, padding, then 95 u16 advances, then the bytes.
 overlay-track.bin  the website's reconstruction in game coordinates (metres):
-                   "SST2", u32 line count, then per line u32 closed, u32
+                   "SST3", u32 line count, then per line u32 closed, u32
                    count, count * (x, y, z, width) floats (the main loop, then
                    the route-change branch); then u32 tile count and per tile
                    u32 node (place | extra << 8), x, y, z floats: every solved
-                   tile, the table's and the extras'.
+                   tile, the table's and the extras'; then the road graph
+                   (downtownRoads.ts): u32 node count, per node u32 node,
+                   one edge x, y, z and the other x, y, z floats; u32 link
+                   count, per link u32 from node, u32 to node.
 
 The track comes from the website's model (see ../local-state/probe.py); only
 Downtown has a model-to-game frame so far.
@@ -195,7 +198,7 @@ def track(model: str) -> bytes:
     d = probe.DOWNTOWN
     frame = probe.Frame(d["scale"], d["dx"], d["dy"], d["dz"])
     lines = [(1, centreline)] + ([(0, branch)] if branch else [])
-    out = [struct.pack("<4sI", b"SST2", len(lines))]
+    out = [struct.pack("<4sI", b"SST3", len(lines))]
     for closed, points in lines:
         out.append(struct.pack("<II", closed, len(points)))
         for x, y, z, width in points:
@@ -204,7 +207,21 @@ def track(model: str) -> bytes:
     out.append(struct.pack("<I", len(tiles)))
     for (place, extra), origin in sorted(tiles.items()):
         out.append(struct.pack("<I3f", place | extra << 8, *frame.game(origin)))
-    print(f"track: {len(centreline)}-point loop, {len(branch)}-point branch, {len(tiles)} tiles")
+    roads_path = os.path.join(os.path.dirname(model), "downtownRoads.ts")
+    text = open(roads_path, encoding="utf-8").read() if os.path.exists(roads_path) else ""
+    nodes = re.findall(
+        r"place: (\d+), extra: (\d+), samples: \d+, ax: (\S+), ay: (\S+), az: (\S+), bx: (\S+), by: (\S+), bz: (\S+) ", text)
+    links = re.findall(r"\['(\d+):(\d+)', '(\d+):(\d+)'\]", text)
+    out.append(struct.pack("<I", len(nodes)))
+    for place, extra, ax, ay, az, bx, by, bz in nodes:
+        a = frame.game((float(ax), float(ay), float(az)))
+        b = frame.game((float(bx), float(by), float(bz)))
+        out.append(struct.pack("<I6f", int(place) | int(extra) << 8, *a, *b))
+    out.append(struct.pack("<I", len(links)))
+    for p1, e1, p2, e2 in links:
+        out.append(struct.pack("<II", int(p1) | int(e1) << 8, int(p2) | int(e2) << 8))
+    print(f"track: {len(centreline)}-point loop, {len(branch)}-point branch, {len(tiles)} tiles, "
+          f"road graph {len(nodes)} nodes, {len(links)} links")
     return b"".join(out)
 
 

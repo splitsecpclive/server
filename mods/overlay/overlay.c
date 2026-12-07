@@ -412,6 +412,25 @@ static Road g_track, g_model;
    MODEL_LINK_RANGE), so the website's road is drawn only where the game's
    track is open, e.g. the route-change branch only once it is switched to. */
 static short g_model_link[MAX_NODES];
+/* g_roads: the reconstruction as a graph of the game's own nodes (node index
+   = tile key), each node with its two edges from where cars drove on it, so
+   roads side by side stay apart. g_road_link: the game link each road link
+   is, -1 if the game has none (hidden while the game's graph is read). */
+static int model_link_open(int l);
+static Road g_roads;
+static short g_road_link[MAX_NODES];
+static int road_link_open(int l) {
+    int k = g_road_link[l];
+    return !g_track.from_game || (k >= 0 && g_track.drivable[k]);
+}
+/* Whether a link of `road` is drawn: the road graph and the model only
+   where the game's track is open there. */
+static int link_shown(const Road *road, int l) {
+    if (!road->drivable[l]) return 0;
+    if (road == &g_roads) return road_link_open(l);
+    if (road == &g_model) return model_link_open(l);
+    return 1;
+}
 #define MODEL_LINK_RANGE 30.0f
 static int model_link_open(int l) {
     int k = g_model_link[l];
@@ -454,8 +473,9 @@ static void load_track(void) {
     size_t size = 0, at = 8;
     BYTE *data = (BYTE *)load_file("overlay-track.bin", &size);
     DWORD lines = 0, tiles = 0;
-    if (!data || size < 8 || memcmp(data, "SST2", 4) != 0) {
-        say("no overlay-track.bin (SST2): the map shows the game's AI line and cars only");
+    int v3 = data && size >= 8 && memcmp(data, "SST3", 4) == 0;
+    if (!data || size < 8 || (!v3 && memcmp(data, "SST2", 4) != 0)) {
+        say("no overlay-track.bin (SST2/SST3): the map shows the game's AI line and cars only");
         free(data);
         return;
     }
@@ -481,8 +501,33 @@ static void load_track(void) {
         g_tile_ok[node] = 1;
         placed++;
     }
+    DWORD road_nodes = 0, road_links = 0;
+    memset(&g_roads, 0, sizeof g_roads);
+    if (v3 && at + 4 <= size) memcpy(&road_nodes, data + at, 4), at += 4;
+    for (DWORD k = 0; k < road_nodes && at + 28 <= size; k++, at += 28) {
+        DWORD node;
+        float e[6];
+        memcpy(&node, data + at, 4);
+        memcpy(e, data + at + 4, 24);
+        if (node >= MAX_NODES) continue;
+        memcpy(g_roads.left[node], e, 12);
+        memcpy(g_roads.right[node], e + 3, 12);
+        for (int c = 0; c < 3; c++) g_roads.centre[node][c] = (e[c] + e[c + 3]) * 0.5f;
+        if ((int)node >= g_roads.n) g_roads.n = (int)node + 1;
+    }
+    if (v3 && at + 4 <= size) memcpy(&road_links, data + at, 4), at += 4;
+    for (DWORD k = 0; k < road_links && at + 8 <= size && g_roads.links < MAX_NODES; k++, at += 8) {
+        DWORD a, b;
+        memcpy(&a, data + at, 4);
+        memcpy(&b, data + at + 4, 4);
+        if (a >= MAX_NODES || b >= MAX_NODES) continue;
+        g_roads.a[g_roads.links] = (int)a;
+        g_roads.b[g_roads.links] = (int)b;
+        g_roads.drivable[g_roads.links++] = 1;
+    }
     free(data);
-    say("track file: %lu roads, %d points, %d tiles", (unsigned long)lines, g_model.n, placed);
+    say("track file: %lu roads, %d points, %d tiles, road graph %d links", (unsigned long)lines, g_model.n,
+        placed, g_roads.links);
 }
 
 /* SSAITrack: statics hold the node array (vtable, data, index; 12 bytes each)
@@ -590,6 +635,14 @@ static void read_track_graph(void) {
     g_track.n = n;
     g_track.links = m;
     g_track.from_game = 1;
+    if (remap)
+        for (int l = 0; l < g_roads.links; l++) {
+            g_road_link[l] = -1;
+            for (int k = 0; k < m && g_road_link[l] < 0; k++)
+                if (g_track.a[k] == g_roads.a[l] && g_track.b[k] == g_roads.b[l]) g_road_link[l] = (short)k;
+            for (int k = 0; k < m && g_road_link[l] < 0; k++) /* driven the other way */
+                if (g_track.a[k] == g_roads.b[l] && g_track.b[k] == g_roads.a[l]) g_road_link[l] = (short)k;
+        }
     if (remap)
         for (int l = 0; l < g_model.links; l++) {
             const float *a = g_model.centre[g_model.a[l]], *b = g_model.centre[g_model.b[l]];
@@ -836,9 +889,9 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     t.cy = py + ph * 0.62f;
 
     /* Road: the website's (where cars drive), else the game's AI corridor */
-    const Road *road = g_model.links ? &g_model : &g_track;
+    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
+        if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
         float xy[8];
         top_point(&t, road->left[i], xy);
@@ -848,7 +901,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         quad(L_MAP, xy, C_TRACK);
     }
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
+        if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
         top_line(&t, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
         top_line(&t, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
@@ -934,14 +987,14 @@ static void label(float x, float y, float ui, DWORD c, const char *s) {
 static void draw_world(const View *pv, float ui, const Car *cars, int count, const Car *you) {
     const View v = *pv;
     /* Track ribbon */
-    const Road *road = g_model.links ? &g_model : &g_track;
+    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
+        if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
         world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(75, 85, 99, 45));
     }
     for (int l = 0; l < road->links; l++) {
-        if (!road->drivable[l] || (road == &g_model && !model_link_open(l))) continue;
+        if (!link_shown(road, l)) continue;
         int i = road->a[l], j = road->b[l];
         world_line(&v, road->left[i], road->left[j], 3 * ui, COL(34, 211, 238, 220));
         world_line(&v, road->right[i], road->right[j], 3 * ui, COL(34, 211, 238, 220));
