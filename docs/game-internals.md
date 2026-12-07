@@ -187,6 +187,42 @@ to the direction of travel is `atan2(v·row0, v·row2)`, positive when the nose
 points right of travel. A recorded drift gave +47.5° (nose right) with the
 steering at −1, which is counter-steering, as expected.
 
+## Gear and engine RPM
+
+**Checked** in a race on 2026-12-07 (Downtown, a 4-gear car): the cars drive
+on the game's own physics, not Havok's vehicle (`hkpVehicleInstance` has
+`rpm` +0xB8 and `currentGear` +0xCD, but only two instances exist and they do
+not move). Gears and revs come from the engine **sound**, which runs its own
+gearbox: a static array of audio state entries, one per engine-sound settings
+index (`mStateEngineSettingsIndex`, looked up by `0x856050`):
+
+```
+E = 0xD8CD50 + 0x7C8 * index      the local player's car was index 0
+```
+
+| Field | Offset |
+|---|---|
+| gear count (at most 7; `SettingGearCount`) | `+0x33C` (i32) |
+| per gear g (1-based), 0x2C bytes from `+0x328 + 0x2C*g`: speed band low, high (`+0x08`, `+0x0C`, on a 0–150 scale), RPM low, high, entry (`+0x18`, `+0x1C`, `+0x20`) | |
+| **current gear** | `+0x698` (i32) |
+| **engine RPM** (the sound's: rises with throttle within a gear, sags off it, capped at 6000 on that car) | `+0x684` |
+| current gear's RPM low, high, entry | `+0x6B0`, `+0x6B4`, `+0x6B8` |
+| current gear's speed band, mph (the 0–150 band × `[+0x754]`/150) | `+0x6C4`, `+0x6C8` |
+| top speed the bands are scaled to (130 mph on that car) | `+0x754` |
+| speed driving it, mph (also at `+0x474`, `+0x688`) | `+0x758` |
+
+The gear is picked from the speed against the bands (`0x85D610`), stepped up
+by the gear-up callback (`0x85EF00`, `cGearChangeUpCallback`), and down on
+braking; over three minutes of racing it went 1 → 4 and back down to 2. The
+other seven entries (AI cars) stayed in gear 1 and did not change: only the
+player's engine runs the gearbox. Reverse is not represented here.
+
+The engine sound's player objects (`Audio::Tonic::Grain::Playback::
+cPlaybackEnginePlayer`, vtable `0xC32278`, four of them for the nearest cars)
+smooth a target RPM at `+0x20` into `+0x298` for the grain playback
+(`0x8A1C5E`); the debug line `rpm [%.2f] rpm rate-of-change [%.2f] load
+[%.2f]` prints it.
+
 ## Race progress
 
 **Checked** in a race on 2026-12-07 (Downtown, eight cars). The game logic
