@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use crate::raceprotocol;
+use crate::raceprotocol::{self, RaceEvent};
 
 const MAGIC: &[u8; 8] = b"SSRACE1\0";
 const VERSION: u32 = 1;
@@ -124,6 +124,8 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
     // The file records the players in the lobby when the host launched, so a
     // guest who joined later is only known from the car updates themselves.
     let mut senders = players.clone();
+    // Per sender, how many of its events named an even and an odd car.
+    let mut parity: HashMap<u32, [u32; 2]> = HashMap::new();
     while data.len() >= 10 {
         let time_ms = take_u32(&mut data)?;
         let sender = take_u32(&mut data)?;
@@ -134,6 +136,15 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         let (datagram, tail) = data.split_at(length);
         data = tail;
         for (event, key) in raceprotocol::race_events(datagram) {
+            // Only the machine that runs a car sends its power plays, wrecks
+            // and resets (verified 2026-12-07 against both senders); takedowns
+            // are left out, as they name two cars.
+            if let RaceEvent::PowerPlay { car }
+            | RaceEvent::Wreck { car }
+            | RaceEvent::Reset { car } = event
+            {
+                parity.entry(sender).or_default()[usize::from(car % 2)] += 1;
+            }
             if event_keys.insert(key) {
                 events.push(Event { time_ms, event });
             }
@@ -170,7 +181,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
             });
             if frames.len() >= MAX_FRAMES {
                 unwrap(&mut frames, cell);
-                let cars = cars_of(&senders, &order);
+                let cars = cars_of(&even_first(&senders, &parity), &order);
                 return Ok(Replay {
                     match_id,
                     players,
@@ -183,7 +194,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         }
     }
     unwrap(&mut frames, cell);
-    let cars = cars_of(&senders, &order);
+    let cars = cars_of(&even_first(&senders, &parity), &order);
     Ok(Replay {
         match_id,
         players,
@@ -192,6 +203,21 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         events,
         cars,
     })
+}
+
+/// The first two senders, the one whose events name even cars first. The
+/// header's order (host first) decides only when the events do not.
+fn even_first(senders: &[u32], parity: &HashMap<u32, [u32; 2]>) -> Vec<u32> {
+    let mut out = senders.to_vec();
+    if out.len() >= 2 {
+        let votes = |pid: u32| parity.get(&pid).copied().unwrap_or_default();
+        let ([a_even, a_odd], [b_even, b_odd]) = (votes(out[0]), votes(out[1]));
+        // How strongly the events say the second sender has the even cars.
+        if i64::from(b_even) + i64::from(a_odd) > i64::from(a_even) + i64::from(b_odd) {
+            out.swap(0, 1);
+        }
+    }
+    out
 }
 
 /// Maps the game's car numbers to object IDs. The host's machine sends the
@@ -369,6 +395,72 @@ mod tests {
         fs::write(&path, &file).unwrap();
         let replay = read(&path).unwrap();
         fs::remove_file(&path).ok();
+        assert_eq!(
+            replay.cars,
+            [
+                Car {
+                    number: 0,
+                    object: 7,
+                    sender: 1000,
+                },
+                Car {
+                    number: 1,
+                    object: 9,
+                    sender: 1005,
+                },
+            ]
+        );
+    }
+
+    /// One car update and, after it, a power play by `car`.
+    fn car_and_power_play(object: u32, car: u32) -> Vec<u8> {
+        let mut update = vec![0; 29];
+        update[0] = 0x02;
+        update[1..5].copy_from_slice(&object.to_le_bytes());
+        update[5] = 0x01;
+        let mut play = vec![0; 20];
+        (play[0], play[17], play[18]) = (0x0a, 0x64, 20);
+        for word in [0xcbdebba, 25, 25, car, 1000] {
+            play.extend_from_slice(&u32::to_le_bytes(word));
+        }
+        let mut list = Vec::new();
+        for message in [&update, &play] {
+            list.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            list.extend_from_slice(message);
+        }
+        list.extend_from_slice(&0u32.to_le_bytes());
+        let mut payload = (list.len() as u32 + 1).to_le_bytes().to_vec();
+        payload.push(0x0f);
+        payload.extend(list);
+        payload.push(0);
+        packet(&payload)
+    }
+
+    #[test]
+    fn the_events_say_whose_cars_are_even() {
+        // A rematch's header used to list its players in any order: here the
+        // guest first. The host's power play for car 0 shows the even cars are
+        // the host's.
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&7u32.to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&1005u32.to_le_bytes());
+        file.extend_from_slice(&1000u32.to_le_bytes());
+        for (time, sender, datagram) in [
+            (0u32, 1005u32, car_datagram_of(9)),
+            (250, 1000, car_and_power_play(7, 0)),
+        ] {
+            file.extend_from_slice(&time.to_le_bytes());
+            file.extend_from_slice(&sender.to_le_bytes());
+            file.extend_from_slice(&(datagram.len() as u16).to_le_bytes());
+            file.extend_from_slice(&datagram);
+        }
+        let path = std::env::temp_dir().join(format!("ssr-replay-owner-{}", std::process::id()));
+        fs::write(&path, &file).unwrap();
+        let replay = read(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(replay.events.len(), 1);
         assert_eq!(
             replay.cars,
             [

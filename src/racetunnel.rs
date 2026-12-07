@@ -111,6 +111,10 @@ struct ActiveMatch {
     /// PIDs in the race, and the car each was seen in.
     players: HashMap<u32, Option<String>>,
     setup: Option<(u8, u8)>,
+    /// A mode and track chosen in the lobby after this race was under way:
+    /// the next race's, never this one's (the host changes the event between
+    /// rematches, while this row is still the current one).
+    next_setup: Option<(u8, u8)>,
     /// When this race's replay file started, for its timestamps.
     started: Instant,
     /// The last datagram of this race, to spot the next one.
@@ -269,7 +273,9 @@ impl Table {
                     active.last_cars = now;
                 }
                 if let Some((mode, track)) = info.setup.filter(|&setup| valid_setup(setup)) {
-                    if active.setup != Some((mode, track)) {
+                    if active.cars > 0 {
+                        active.next_setup = Some((mode, track));
+                    } else if active.setup != Some((mode, track)) {
                         active.setup = Some((mode, track));
                         updates.push(MatchUpdate::Track(match_id, mode, track));
                     }
@@ -404,7 +410,7 @@ impl Table {
         let (info, players, setup, session) = (
             active.info,
             active.players.clone(),
-            active.setup,
+            active.next_setup.or(active.setup),
             active.session,
         );
         self.end_race(old_id);
@@ -414,7 +420,10 @@ impl Table {
         let Some(accounts) = self.accounts.clone() else {
             return;
         };
-        let participants: Vec<u32> = players.keys().copied().collect();
+        // Host first, as the lobby lists them for the first race: the replay
+        // reader falls back on that order to tell whose cars are even.
+        let mut participants: Vec<u32> = players.keys().copied().collect();
+        participants.sort_by_key(|&pid| (pid != info.host, pid));
         let id = match accounts.match_started(
             info.lobby,
             info.host,
@@ -449,6 +458,7 @@ impl Table {
                 info: Some(info),
                 players: players.clone(),
                 setup,
+                next_setup: None,
                 started: now,
                 last: now,
                 last_cars: now,
@@ -557,6 +567,7 @@ impl RaceTunnel {
                 info: Some(info),
                 players,
                 setup,
+                next_setup: None,
                 started: now,
                 last: now,
                 last_cars: now,
@@ -1040,6 +1051,66 @@ mod tests {
         assert!(log.iter().any(|line| line.starts_with("start 1 1")));
         tunnel.end_match(7);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_event_changed_between_rematches_belongs_to_the_next_race() {
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41302);
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        let setup = |track: u8| {
+            packet(&bundle(&[&[
+                0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x20, 0, track,
+            ]]))
+        };
+        let now = Instant::now();
+        let watch = |tunnel: &RaceTunnel, datagram: &[u8], at: u64| {
+            tunnel
+                .table
+                .lock()
+                .unwrap()
+                .watch(1, datagram, now + Duration::from_secs(at));
+        };
+        watch(&tunnel, &setup(4), 0);
+        tunnel.start_match(
+            7,
+            &[1, 2],
+            MatchInfo {
+                lobby: 1,
+                host: 1,
+                mode: Some(0),
+                visibility: Some(2),
+            },
+        );
+        let mut update = vec![0u8; 29];
+        update[0] = 0x02;
+        update[1..5].copy_from_slice(&7u32.to_le_bytes());
+        update[5] = 0x01;
+        let car_update = packet(&bundle(&[&update]));
+        watch(&tunnel, &car_update, 1);
+
+        // Back in the lobby, the host switches the event to track 0, and the
+        // rematch is raced there: the race just run stays on track 4.
+        watch(&tunnel, &setup(0), 30);
+        watch(&tunnel, &car_update, 45);
+        let log = accounts.0.lock().unwrap().clone();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.starts_with("track"))
+                .collect::<Vec<_>>(),
+            [
+                "track 7 0 4",
+                &format!(
+                    "track {} 0 0",
+                    200 + log
+                        .iter()
+                        .position(|line| line.starts_with("start"))
+                        .unwrap() as i64
+                        + 1
+                )
+            ]
+        );
+        tunnel.end_match(7);
     }
 
     #[test]
