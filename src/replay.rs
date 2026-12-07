@@ -193,6 +193,10 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
 /// appear in the car updates.
 fn cars_of(players: &[u32], order: &HashMap<u32, Vec<u32>>) -> Vec<Car> {
     let mut cars = Vec::new();
+    // Both machines relay each other's cars, so the same object id arrives from
+    // both senders. It is one car: the first sender that reported it owns the
+    // entry and the number.
+    let mut seen = HashSet::new();
     for (index, &pid) in players.iter().take(2).enumerate() {
         let numbers: [u8; 4] = if index == 0 {
             [0, 2, 4, 6]
@@ -201,6 +205,9 @@ fn cars_of(players: &[u32], order: &HashMap<u32, Vec<u32>>) -> Vec<Car> {
         };
         if let Some(objects) = order.get(&pid) {
             for (slot, &object) in objects.iter().take(4).enumerate() {
+                if !seen.insert(object) {
+                    continue;
+                }
                 cars.push(Car {
                     number: numbers[slot],
                     object,
@@ -364,6 +371,50 @@ mod tests {
                     number: 1,
                     object: 9,
                     sender: 1005,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_car_relayed_by_both_machines_is_one_car() {
+        // The games send updates for each other's cars, so the same objects come
+        // from both senders in the tunnel. That is two cars, not four.
+        let first = car_datagram_of(7);
+        let second = car_datagram_of(9);
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&7u32.to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&1000u32.to_le_bytes());
+        file.extend_from_slice(&1005u32.to_le_bytes());
+        for (time, sender, datagram) in [
+            (0u32, 1000u32, &first),
+            (0, 1000, &second),
+            (250, 1005, &first),
+            (250, 1005, &second),
+        ] {
+            file.extend_from_slice(&time.to_le_bytes());
+            file.extend_from_slice(&sender.to_le_bytes());
+            file.extend_from_slice(&(datagram.len() as u16).to_le_bytes());
+            file.extend_from_slice(datagram);
+        }
+        let path = std::env::temp_dir().join(format!("ssr-replay-relay-{}", std::process::id()));
+        fs::write(&path, &file).unwrap();
+        let replay = read(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(
+            replay.cars,
+            [
+                Car {
+                    number: 0,
+                    object: 7,
+                    sender: 1000,
+                },
+                Car {
+                    number: 2,
+                    object: 9,
+                    sender: 1000,
                 },
             ]
         );
