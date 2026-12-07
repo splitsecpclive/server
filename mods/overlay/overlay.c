@@ -512,6 +512,11 @@ static int link_shown(const Road *road, int l) {
     if (road == &g_model) return model_link_open(l);
     return 1;
 }
+/* Per road link: its edges as smooth curves (SST4), g_curve_count[l] points
+   from g_curve_start[l] in the pool; 0 points: straight from node to node. */
+#define MAX_CURVE_POINTS 32768
+static float g_curve_left[MAX_CURVE_POINTS][3], g_curve_right[MAX_CURVE_POINTS][3];
+static int g_curve_start[MAX_NODES], g_curve_count[MAX_NODES];
 #define MODEL_LINK_RANGE 30.0f
 static int model_link_open(int l) {
     int k = g_model_link[l];
@@ -554,9 +559,10 @@ static void load_track(void) {
     size_t size = 0, at = 8;
     BYTE *data = (BYTE *)load_file("overlay-track.bin", &size);
     DWORD lines = 0, tiles = 0;
-    int v3 = data && size >= 8 && memcmp(data, "SST3", 4) == 0;
+    int v4 = data && size >= 8 && memcmp(data, "SST4", 4) == 0;
+    int v3 = v4 || (data && size >= 8 && memcmp(data, "SST3", 4) == 0);
     if (!data || size < 8 || (!v3 && memcmp(data, "SST2", 4) != 0)) {
-        say("no overlay-track.bin (SST2/SST3): the map shows the game's AI line and cars only");
+        say("no overlay-track.bin (SST2-SST4): the map shows the game's AI line and cars only");
         free(data);
         return;
     }
@@ -597,18 +603,39 @@ static void load_track(void) {
         if ((int)node >= g_roads.n) g_roads.n = (int)node + 1;
     }
     if (v3 && at + 4 <= size) memcpy(&road_links, data + at, 4), at += 4;
-    for (DWORD k = 0; k < road_links && at + 8 <= size && g_roads.links < MAX_NODES; k++, at += 8) {
-        DWORD a, b;
+    int pool = 0;
+    for (DWORD k = 0; k < road_links && at + 8 <= size && g_roads.links < MAX_NODES; k++) {
+        DWORD a, b, points = 0;
         memcpy(&a, data + at, 4);
         memcpy(&b, data + at + 4, 4);
+        at += 8;
+        if (v4) {
+            if (at + 4 > size) break;
+            memcpy(&points, data + at, 4);
+            at += 4;
+            if (at + (size_t)points * 24 > size) break;
+        }
+        const BYTE *curve = data + at;
+        at += (size_t)points * 24;
         if (a >= MAX_NODES || b >= MAX_NODES) continue;
-        g_roads.a[g_roads.links] = (int)a;
-        g_roads.b[g_roads.links] = (int)b;
-        g_roads.drivable[g_roads.links++] = 1;
+        int l = g_roads.links++;
+        g_roads.a[l] = (int)a;
+        g_roads.b[l] = (int)b;
+        g_roads.drivable[l] = 1;
+        g_curve_start[l] = pool;
+        g_curve_count[l] = 0;
+        if (points >= 2 && pool + (int)points <= MAX_CURVE_POINTS) {
+            for (DWORD i = 0; i < points; i++) {
+                memcpy(g_curve_left[pool + i], curve + 24 * i, 12);
+                memcpy(g_curve_right[pool + i], curve + 24 * i + 12, 12);
+            }
+            g_curve_count[l] = (int)points;
+            pool += (int)points;
+        }
     }
     free(data);
-    say("track file: %lu roads, %d points, %d tiles, road graph %d links", (unsigned long)lines, g_model.n,
-        placed, g_roads.links);
+    say("track file: %lu roads, %d points, %d tiles, road graph %d links, %d curve points", (unsigned long)lines,
+        g_model.n, placed, g_roads.links, pool);
 }
 
 /* SSAITrack: statics hold the node array (vtable, data, index; 12 bytes each)
@@ -918,6 +945,38 @@ static void world_box(const View *v, const Car *c, float width, DWORD colour, DW
                 world_line(v, p[i], p[i | bit], width, (i & 4) && bit != 4 ? nose : colour);
 }
 
+/* The road's surface and edges, each link along its curve when it has one.
+   outline: edges first, then an opaque surface over them, so where links
+   overlap (junctions, node chains side by side) the edges inside the road
+   are covered and only its outline shows; give twice the visible width. */
+static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int outline) {
+    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
+    for (int step = 0; step < 2; step++) {
+        int pass = outline ? 1 - step : step;
+        for (int l = 0; l < road->links; l++) {
+            if (!link_shown(road, l)) continue;
+            int i = road->a[l], j = road->b[l];
+            if (road == &g_roads && g_curve_count[l] >= 2) {
+                const int s0 = g_curve_start[l];
+                for (int k = s0; k + 1 < s0 + g_curve_count[l]; k++) {
+                    if (pass == 0)
+                        world_quad(v, g_curve_left[k], g_curve_left[k + 1], g_curve_right[k + 1], g_curve_right[k],
+                                   fill);
+                    else {
+                        world_line(v, g_curve_left[k], g_curve_left[k + 1], width, edge);
+                        world_line(v, g_curve_right[k], g_curve_right[k + 1], width, edge);
+                    }
+                }
+            } else if (pass == 0) {
+                world_quad(v, road->left[i], road->left[j], road->right[j], road->right[i], fill);
+            } else {
+                world_line(v, road->left[i], road->left[j], width, edge);
+                world_line(v, road->right[i], road->right[j], width, edge);
+            }
+        }
+    }
+}
+
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
 static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
@@ -972,19 +1031,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     v.far_z = span * 4.0f;
     g_world_layer = L_MAP;
 
-    /* Road */
-    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
-    for (int l = 0; l < road->links; l++) {
-        if (!link_shown(road, l)) continue;
-        int i = road->a[l], j = road->b[l];
-        world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(30, 50, 70, 235));
-    }
-    for (int l = 0; l < road->links; l++) {
-        if (!link_shown(road, l)) continue;
-        int i = road->a[l], j = road->b[l];
-        world_line(&v, road->left[i], road->left[j], 2 * ui, COL(47, 211, 245, 210));
-        world_line(&v, road->right[i], road->right[j], 2 * ui, COL(47, 211, 245, 210));
-    }
+    draw_road(&v, COL(30, 50, 70, 255), COL(47, 211, 245, 230), 4 * ui, 1);
 
     if (g_debug) {
         /* The AI's line through the drivable sections */
@@ -1051,18 +1098,7 @@ static void label(float x, float y, float ui, DWORD c, const char *s) {
 static void draw_world(const View *pv, float ui, const Car *cars, int count, const Car *you) {
     const View v = *pv;
     /* Track ribbon */
-    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
-    for (int l = 0; l < road->links; l++) {
-        if (!link_shown(road, l)) continue;
-        int i = road->a[l], j = road->b[l];
-        world_quad(&v, road->left[i], road->left[j], road->right[j], road->right[i], COL(75, 85, 99, 45));
-    }
-    for (int l = 0; l < road->links; l++) {
-        if (!link_shown(road, l)) continue;
-        int i = road->a[l], j = road->b[l];
-        world_line(&v, road->left[i], road->left[j], 3 * ui, COL(34, 211, 238, 220));
-        world_line(&v, road->right[i], road->right[j], 3 * ui, COL(34, 211, 238, 220));
-    }
+    draw_road(&v, COL(75, 85, 99, 45), COL(34, 211, 238, 220), 3 * ui, 0);
     /* The reconstructed tiles joined along the game's open links */
     if (g_track.from_game)
         for (int l = 0; l < g_track.links; l++) {

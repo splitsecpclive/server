@@ -8,19 +8,22 @@ overlay-font.bin   a glyph atlas for ASCII 32-126 in the game's own HUD font,
                    width, cell height, columns, rows, atlas width, atlas
                    height, padding, then 95 u16 advances, then the bytes.
 overlay-track.bin  the website's reconstruction in game coordinates (metres):
-                   "SST3", u32 line count, then per line u32 closed, u32
+                   "SST4", u32 line count, then per line u32 closed, u32
                    count, count * (x, y, z, width) floats (the main loop, then
                    the route-change branch); then u32 tile count and per tile
                    u32 node (place | extra << 8), x, y, z floats: every solved
                    tile, the table's and the extras'; then the road graph
                    (downtownRoads.ts): u32 node count, per node u32 node,
                    one edge x, y, z and the other x, y, z floats; u32 link
-                   count, per link u32 from node, u32 to node.
+                   count, per link u32 from node, u32 to node, u32 point
+                   count, then per point one edge x, y, z and the other: the
+                   link's edges as smooth curves (road_curves).
 
 The track comes from the website's model (see ../local-state/probe.py); only
 Downtown has a model-to-game frame so far.
 """
 import argparse
+import math
 import os
 import re
 import struct
@@ -185,6 +188,54 @@ def font_atlas(gfx: str, name: str, size: int = 64) -> bytes:
     return header + advances + image.tobytes()
 
 
+CURVE_STEP = 4.0  # metres between the points of a link's curved edges
+
+
+def road_curves(edges, links):
+    """Each link's two edges as Hermite curves, CURVE_STEP apart.
+
+    A node's tangent runs from its through predecessor's edge point to its
+    through successor's (the most crossed link in and out), so the links on
+    either side of a node share it and the edge turns without a corner. The
+    tangent is scaled to the link's length: nodes are 15 to 170 m apart, and
+    a fixed scale would bulge the long links or kink the short ones.
+    """
+    before, after = {}, {}
+    for a, b, n in links:
+        if b not in before or n > before[b][1]:
+            before[b] = (a, n)
+        if a not in after or n > after[a][1]:
+            after[a] = (b, n)
+
+    def direction(node, side):
+        p = edges[before[node][0]][side] if node in before else edges[node][side]
+        q = edges[after[node][0]][side] if node in after else edges[node][side]
+        d = [q[k] - p[k] for k in range(3)]
+        length = math.sqrt(sum(v * v for v in d))
+        return [v / length for v in d] if length > 1e-3 else None
+
+    curves = []
+    for a, b, _ in links:
+        points = []
+        sides = []
+        for side in (0, 1):
+            p0, p1 = edges[a][side], edges[b][side]
+            chord = [p1[k] - p0[k] for k in range(3)]
+            length = math.sqrt(sum(v * v for v in chord))
+            da = direction(a, side) or [v / max(length, 1e-3) for v in chord]
+            db = direction(b, side) or [v / max(length, 1e-3) for v in chord]
+            sides.append((p0, p1, [v * length for v in da], [v * length for v in db], length))
+        steps = max(1, math.ceil(max(sides[0][4], sides[1][4]) / CURVE_STEP))
+        for i in range(steps + 1):
+            t = i / steps
+            h00, h10, h01, h11 = 2*t**3 - 3*t**2 + 1, t**3 - 2*t**2 + t, -2*t**3 + 3*t**2, t**3 - t**2
+            points.append(tuple(
+                tuple(h00 * p0[k] + h10 * m0[k] + h01 * p1[k] + h11 * m1[k] for k in range(3))
+                for p0, p1, m0, m1, _ in sides))
+        curves.append(points)
+    return curves
+
+
 def track(model: str) -> bytes:
     tiles, centreline = probe.load_tiles(model, probe.default_extras(model))
     branch_path = os.path.join(os.path.dirname(model), "branch.ts")
@@ -198,7 +249,7 @@ def track(model: str) -> bytes:
     d = probe.DOWNTOWN
     frame = probe.Frame(d["scale"], d["dx"], d["dy"], d["dz"])
     lines = [(1, centreline)] + ([(0, branch)] if branch else [])
-    out = [struct.pack("<4sI", b"SST3", len(lines))]
+    out = [struct.pack("<4sI", b"SST4", len(lines))]
     for closed, points in lines:
         out.append(struct.pack("<II", closed, len(points)))
         for x, y, z, width in points:
@@ -211,15 +262,24 @@ def track(model: str) -> bytes:
     text = open(roads_path, encoding="utf-8").read() if os.path.exists(roads_path) else ""
     nodes = re.findall(
         r"place: (\d+), extra: (\d+), samples: \d+, ax: (\S+), ay: (\S+), az: (\S+), bx: (\S+), by: (\S+), bz: (\S+) ", text)
-    links = re.findall(r"\['(\d+):(\d+)', '(\d+):(\d+)'\]", text)
+    links = [
+        (int(p1) | int(e1) << 8, int(p2) | int(e2) << 8, int(n))
+        for p1, e1, p2, e2, n in re.findall(r"\['(\d+):(\d+)', '(\d+):(\d+)', (\d+)\]", text)
+    ]
+    edges = {}
     out.append(struct.pack("<I", len(nodes)))
     for place, extra, ax, ay, az, bx, by, bz in nodes:
         a = frame.game((float(ax), float(ay), float(az)))
         b = frame.game((float(bx), float(by), float(bz)))
+        edges[int(place) | int(extra) << 8] = (a, b)
         out.append(struct.pack("<I6f", int(place) | int(extra) << 8, *a, *b))
+    links = [link for link in links if link[0] in edges and link[1] in edges]
+    curves = road_curves(edges, links)
     out.append(struct.pack("<I", len(links)))
-    for p1, e1, p2, e2 in links:
-        out.append(struct.pack("<II", int(p1) | int(e1) << 8, int(p2) | int(e2) << 8))
+    for (a, b, _), points in zip(links, curves):
+        out.append(struct.pack("<III", a, b, len(points)))
+        for left, right in points:
+            out.append(struct.pack("<6f", *left, *right))
     print(f"track: {len(centreline)}-point loop, {len(branch)}-point branch, {len(tiles)} tiles, "
           f"road graph {len(nodes)} nodes, {len(links)} links")
     return b"".join(out)
