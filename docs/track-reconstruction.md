@@ -1,10 +1,40 @@
 # Track reconstruction from race replays
 
-Status: first pass, 2026-12-06. Derived from one two-lap session on
-**Downtown Central** (track 4). This is a rough centreline and width model,
-not a finished mesh.
+Status: Downtown Central rebuilt 2026-12-07 from a dedicated survey; the method
+below is the one that produced it.
 
-## Result
+## 2026-12-07 survey (current table)
+
+Two races from one lobby (match 87), AIs off, the PC driving and the ThinkPad
+left parked (DNF), so every width sample comes from two clean runs:
+
+- **left** — race 1, lap 2 (lap 1 hit an obstacle on the left, so it is not used)
+- **right** — race 3, lap 1
+
+Results:
+
+| Quantity | Value |
+|---|---|
+| Tiles (left run order) | 203 |
+| Centreline points | 189, resampled every 20 m |
+| Lap length | 3.78 km |
+| Width (centreline to centreline) | median 20.0 m, p10 11.2, p90 28.3 |
+| Aligned tile instances | 175 (all with positive lateral separation) |
+| Loop closure before correction | 24.6 m (0.65 %), down from 50.4 m |
+| Bounds | x -92..1202, z -373..474 |
+
+The chain starts at the line crossing, so the grid and the start/finish area sit
+at the ends of the chain where the closure correction closes the loop; the
+earlier table had its seam in the middle of the grid. The tile order and
+`tiles[0]` (53:0) are unchanged, so the viewer's helpers that key off the first
+tile still work.
+
+Only the left lap's tiles are in the table; the right lap visits 10 more that the
+left line cut. Frames on those are interpolated by the viewer, as before.
+
+The older numbers below are kept for the method and as a comparison.
+
+## Result (2026-12-06, match 24)
 
 | Quantity | Value |
 |---|---|
