@@ -177,6 +177,35 @@ to the direction of travel is `atan2(v·row0, v·row2)`, positive when the nose
 points right of travel. A recorded drift gave +47.5° (nose right) with the
 steering at −1, which is counter-steering, as expected.
 
+## Race progress
+
+**Checked** in a race on 2026-12-07 (Downtown, eight cars). The game logic
+keeps one `GameLogicNew::cPlayerLogic` per car, in slot order:
+
+```
+G     = [S+0xE4]                   GameLogicNew::cGameLogic (vtable 0xBA9A74); S as above
+count = [G+0x18]                   8
+L     = [G+0x70+4*slot]            cPlayerLogic (vtable 0xBA63D4)
+T     = [[L+0xB0]+0x2C]            cTrackLogicOutput (vtable 0xBA7AB4)
+A     = [L+0xB4]                   cLaps (vtable 0xBA8DE8)
+```
+
+| Field | Offset |
+|---|---|
+| distance along the lap, metres | `T+0x24` |
+| lap length, metres (5037.8 on Downtown) | `T+0x2C` |
+| laps completed | `A+0x3C` |
+| 2 in both races seen, maybe the number of laps (not confirmed) | `A+0x8C` |
+| race time, seconds (also `A+0xC0` in hundredths) | `A+0xBC` |
+
+The distance rose with each car's driving (about 30–40 m/s). Ordering the
+cars by laps × lap length + distance matched the game's own ranking (the
+second `cRanking` of each car's `cRankingManager`, `[L+0x114]+0x38`, output
+at `+0x24`, 0 = first) as cars overtook each other.
+
+The player record's byte at `P+0xB0` is a permutation of 0–7 that did not
+change while cars overtook: likely the starting grid, not the place.
+
 ## Camera
 
 **Checked** with the chase camera in a race (2026-12-07). The camera code is
