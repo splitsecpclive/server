@@ -101,18 +101,31 @@ sent is the world position minus the origin of a track node found by
 Velocity is copied unscaled, so packet positions and velocities share the
 game's world units.
 
-Pointer chain to the local cars:
+Pointer chain to every car (**Checked** in a race on 2026-12-07, one human
+and three AI cars per machine; except `track`, which is **Read**):
 
 ```
-X    = heap object whose first dword is 0x00BA36A4   (cInGameRunState)
+X    = 0xD66B14                    static cInGameRunState (first dword 0x00BA36A4)
 R    = [X+0x10]                    race object; frame counter at +0x1A738
 S    = [R+0x14]
-U    = [S+0x130]                   local updaters; count at [U+4]
+U    = [S+0x130]                   one updater per car slot, local or not; count at [U+4] (8)
 G    = [S+0x134]
 upd  = [U+8+4n]                    slot at [upd+0x14], cRemoteDataNetUpdater at [upd+0x1C]
+P    = [[upd+0x20]+0x18]           player record, static at 0xD6F1C0 + 0xC8*slot
 V    = [[G+0x20+0x20n] + 4 + 4*slot]
 track = [[G+0x18+0x20n] + 0xF4]
 ```
+
+Byte `[P+0x6C]` holds the player's flags: bit 4 set means the car is driven by
+another machine (`0x78F780`, the gate in `0xAB8CB0`), bit 3 set means AI.
+Seen: `0x42` local human, `0x52` remote human, `0x08` local AI, `0x18` remote
+AI. Every machine holds all cars; each sends only its own.
+
+Checked against the packets the machine sent at the same time: each local
+car's velocity matched one sent car object, with a median speed ratio
+(packet/memory) of 0.985–0.991 and a median velocity difference of about 1
+unit/s, which is the 10-bit truncation plus up to 250 ms between a packet and
+the sample.
 
 ## Other names worth knowing
 
@@ -126,8 +139,6 @@ track = [[G+0x18+0x20n] + 0xF4]
 
 ## Open
 
-- Whether the pointer chain holds at run time (`carmem.py` follows it; not yet
-  run during a race).
 - The track lookup at `0x8B89A0` could give each node's exact origin, which
   would replace the reconstructed tile chain in `track-reconstruction.md`.
 - Whether the world units are metres.
