@@ -17,7 +17,7 @@ loading: the race's frame counter stops, or you have finished):
   arc past it, notches without numbers, and red stripes at the end that
   flash at the shift point. In the middle the gear (N standing, R rolling
   backwards; the top gear's loops counted on, as the engine sound shifts)
-  and the speed in km/h, plus DRIFT while the game counts a drift. Before the
+  and the speed (km/h, or mph with F7), plus DRIFT while the game counts a drift. Before the
   start the car is held: 0 km/h in N, the needle following the throttle;
   while wrecked (until the respawn) it reads 0 km/h in N too. Gear and RPM
   are the engine sound's own (`docs/game-internals.md`, "Gear and engine
@@ -71,7 +71,7 @@ route change that has not been taken is hidden, and every section's opening or
 closing is logged to `build\x86\overlay.log` ("track section N ... is now
 OPEN").
 
-Keys, while the game has focus: **F8** shows or hides the HUD; **F9** zooms
+Keys, while the game has focus: **F7** switches the speed between km/h and mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9** zooms
 the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
 turns the debug layer on and off; **F11** (debug only) switches how the
 camera's two angles are read as the field of view. It logs to `build\x86\overlay.log`.

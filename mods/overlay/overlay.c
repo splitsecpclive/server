@@ -896,6 +896,8 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
 /* g_visible: the HUD (F8). g_debug: the full-screen projection, the AI line,
    other cars, your trail and the input readouts (F10). */
 static int g_visible = 1, g_debug = 0;
+/* Speed in mph instead of km/h (F7; kept in overlay.ini as units = mph). */
+static int g_mph;
 static float g_lead = 0.033f; /* seconds; see read_settings */
 
 #define TRAIL 1500
@@ -1454,10 +1456,11 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     glow_text(cx - text_width(gs, buf) * 0.5f, cy - gs * 0.78f, gs, shift && blink ? C_RED : C_WHITE,
               shift ? C_GLOW_RED : C_GLOW, buf);
 
-    snprintf(buf, sizeof buf, "%.0f", speed * 3.6f);
+    snprintf(buf, sizeof buf, "%.0f", speed * (g_mph ? 2.23694f : 3.6f));
     float ss = 56 * ui;
     glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
-    text(cx - text_width(18 * ui, "KM/H") * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, "KM/H");
+    const char *unit = g_mph ? "MPH" : "KM/H";
+    text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, unit);
 
     if (you->drifting)
         glow_text(cx - text_width(30 * ui, "DRIFT") * 0.5f, py - 34 * ui, 30 * ui, C_DRIFT, COL(251, 146, 60, 40),
@@ -1712,6 +1715,8 @@ static void read_settings(void) {
     float lead = (float)atof(value);
     if (lead != g_lead) say("lead %.4f s", lead);
     g_lead = lead;
+    GetPrivateProfileStringA("overlay", "units", "kmh", value, sizeof value, path);
+    g_mph = _stricmp(value, "mph") == 0;
     GetPrivateProfileStringA("overlay", "width_scale", "0.5", value, sizeof value, path);
     float scale = (float)atof(value);
     if (scale > 0 && scale != g_width_scale) say("width_scale %.3f", scale);
@@ -1778,6 +1783,12 @@ static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3
 static void overlay(IDirect3DDevice9 *d) {
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
+        if (key_pressed(VK_F7)) {
+            char path[MAX_PATH];
+            g_mph = !g_mph;
+            snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+            WritePrivateProfileStringA("overlay", "units", g_mph ? "mph" : "kmh", path);
+        }
         if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
         if (key_pressed(VK_F10)) g_debug = !g_debug;
         if (g_debug && key_pressed(VK_F11)) g_fov_mode = (g_fov_mode + 1) % 4;
