@@ -233,8 +233,11 @@ as heard.
 the speed at `+0xF4C`) is 7 while the car drives and 2 from a wreck until
 its respawn; `+0xF64` goes 29 → 17 and the floats at `+0xF6C`/`+0xF70` read
 −1.0 over the same span (one wreck, 2026-12-07). It stayed 7 while the car
-was held at the start. The pause menu of an online race changed nothing
-seen in `.data` or these blocks: the race goes on behind it.
+was held at the start. The pause menu: the byte at `0xD8B104` (static, `.data`) is 1 while it
+is open and 0 otherwise (two pauses in one online race, 2026-12-07). The
+race goes on behind the menu online, so the race's frame counter does not
+show it. `0xD49808` changes with the menu too, through several values
+(its selection or animation).
 
 The engine sound's player objects (`Audio::Tonic::Grain::Playback::
 cPlaybackEnginePlayer`, vtable `0xC32278`, four of them for the nearest cars)

@@ -1481,6 +1481,7 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
 /* Whether a race is running: the race's frame counter moved in the last
    0.4 s (it stops in menus, the pause screen and loading), and you have not
    finished. */
+#define PAUSE_MENU 0x00D8B104u
 static int race_running(const Car *you) {
     static DWORD last;
     static ULONGLONG moved;
@@ -1491,6 +1492,11 @@ static int race_running(const Car *you) {
         ULONGLONG now = GetTickCount64();
         if (frame != last) moved = now, last = frame;
         running = frame && now - moved < 400;
+        /* The pause menu: 1 while it is open (online the race goes on
+           behind it, so the frame counter does not stop). Found by
+           pausing in a race, 2026-12-07. */
+        BYTE paused = 0;
+        if (running && peek(PAUSE_MENU, &paused, 1) && paused == 1) running = 0;
         if (running) {
             Progress progress[16];
             int n = read_progress(progress, 16);
