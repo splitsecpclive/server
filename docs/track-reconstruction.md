@@ -3,6 +3,21 @@
 Status: Downtown Central rebuilt 2026-12-07 from a dedicated survey; the method
 below is the one that produced it.
 
+## Display frame
+
+The table and the telemetry are in the raw game frame `(x, y, z)`. A map or
+overlay must draw it as `(-x, y, -z)` in 3D, or `(x_screen, y_screen) = (-x, -z)`
+on a 2D canvas whose y grows downwards. Both horizontal axes are negated: that
+is a 180° rotation about the vertical axis, not a mirror. Negating only one
+axis mirrors the track, and that mistake has recurred in every visualisation so
+far (the replay viewer, the matplotlib overlays and the local-state window).
+
+Display only. Never apply it to the tile table, the centreline, the collision
+alignment or the decoded positions; the Havok mesh, the Track nodes and the
+telemetry all share the raw frame. The website repository's
+`docs/replay-viewer.md` ("Display frame") has the same rule with the viewer's
+implementations to copy.
+
 ## 2026-12-07 survey (current table)
 
 Two races from one lobby (match 87), AIs off, the PC driving and the ThinkPad
