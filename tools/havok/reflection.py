@@ -56,14 +56,17 @@ class SectionView:
         self.section = section
         self.base = section.start
         self.limit = section.start + section.exports
-        self.local = self._read_fixups(section.local, 8)
-        self.glob = self._read_fixups(section.glob, 12)
+        self.local = self._read_fixups(section.local, 8, section.glob)
+        self.glob = self._read_fixups(section.glob, 12, section.virtual)
         self.objects = self._read_objects()
 
-    def _read_fixups(self, offset: int, stride: int) -> dict[int, int]:
+    def _read_fixups(self, offset: int, stride: int, end_offset: int) -> dict[int, int]:
         result: dict[int, int] = {}
         at = self.base + offset
-        end = self.base + self.section.exports
+        # The tables have no terminator of their own: each ends where the next
+        # one starts. Reading past that boundary turns the next table's words
+        # into pairs of the wrong width and invents pointers.
+        end = self.base + end_offset
         while at + stride <= end:
             if stride == 8:
                 src, dst = struct.unpack_from("<II", self.data, at)

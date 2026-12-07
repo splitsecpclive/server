@@ -31,8 +31,12 @@ runs of 1–22, spaced median 22–26 m.
   entry immediately after. A virtual fixup names a class by the offset of the
   **name string**, not of the entry.
 - `__data__`: objects, each named by a virtual fixup `(src, section, name)`.
-  Local fixups are `(src, dst)` pairs, sorted by src, both relative to the
+- Local fixups are `(src, dst)` pairs, sorted by src, both relative to the
   section start.
+- The local and global fixup tables have **no terminator**: each ends where the
+  next table starts (local → global → virtual). Reading past that boundary
+  misinterprets the next table's words as pairs of the wrong width and invents
+  pointers. The virtual table ends at the exports offset.
 
 ## Collision mesh
 
@@ -69,12 +73,65 @@ vehicles). Downtown, for example, has seven packs with a shape, four of which
 carry a mesh (337: 15 subparts, 153,902 triangles, 74,071 vertices, 66% of them
 horizontal), while 120, 28 and 583 are animation and prop packs with no mesh.
 
+## Drivable surface
+
+A floor triangle faces up: the game winds collision triangles clockwise, so its
+normal's y is strongly negative. `surface.py` keeps those (upward only, so
+`ny < -0.7`) and indexes them by x/z:
+
+| Question | Call |
+|---|---|
+| floor heights under a point, every deck | `FloorIndex.heights_at(x, z)` |
+| the deck nearest a reference height | `FloorIndex.nearest_height(x, z, y, tolerance)` |
+| total and projected area | `area(floors)`, `projected_area(floors)` |
+
+Downtown's 337.dat has 100,057 floor triangles and 2.34 km² of surface
+(2.34 km² seen from above), bounds x −1784..215, y −26..200, z −1183..1056.
+337 is the world; 585 (226 floors), 331 (226) and 63 (136) are walls and
+furniture.
+
+The level's `Track` files give respot nodes in the same world frame. 308 of 310
+Downtown nodes have a floor triangle under their xz, and the floor is within
+0.5 m of the node's y for 126 of them (median −0.5 m). That makes the nodes a
+reliable route reference for the telemetry model, which lives in an anchored
+frame: it lines up with the route at x/z ×1.25, translation
+(−1477.24, +313.66) and +4.00 m in y.
+
+## Prop packs
+
+`props.py` reads every `hkpRigidBody` and the shape it collides with. Derived
+layout:
+
+* body shape pointer at +0x10; `hkpBvShape` wraps its bounding volume at +0x10;
+* the motion is inline at +0xd0 and its transform at +0xe0: three basis rows,
+  translation at +0x110;
+* box half extents +0x20; convex AABB half extents +0x20 and centre +0x30;
+  sphere radius +0x10.
+
+Downtown 583.dat: 269 placed props (54 boxes, 159 convex, 56 spheres), all with
+a rigid transform. 583, 120 and 28 repeat the same props per sector, so dedupe
+with `unique_props`. The boxes are large (unique longest side median 63 m); 71
+of 162 unique boxes contain a respot node, so they are trigger/animated volumes
+rather than solid road walls. The drivable boundary is the floor mesh, not the
+boxes.
+
+## Tests
+
+```
+python -m unittest tools.havok.test_havok
+```
+
+The pack tests are skipped unless `SPLITSECP_HAVOK_DIR` points at an extracted
+level directory; the geometry tests use synthetic triangles.
+
 ## State
 
 `packfile.py` reads the container, class names and object table; `reflection.py`
 parses `__types__` as a packfile of `hkClass`/`hkClassMember`; `classes.py` dumps
 one class's member offsets; `mesh.py` reads every subpart's indices and
-vertices.
+vertices; `surface.py` reduces a mesh to up-facing floor triangles and a height
+index; `props.py` reads rigid bodies, boxes, convex shapes and spheres with
+their world transforms.
 
 Verified on Downtown: 337.dat parses as 15 subparts, 153,902 triangles,
 74,071 vertices, bounds x −1947..215, y −43..200, z −1183..1056. Airport's
@@ -102,9 +159,9 @@ spheres or cylinders), an animation pack, or a convex container whose
 `shapesSubparts` is full but whose `trianglesSubparts` is empty (docks 388 and
 441).
 
-Next: reduce each mesh to the parameters our model needs — a centreline, a width
-and an elevation profile per sector, plus obstacle boxes — and fit them to the
-telemetry-derived track rather than to the game's coordinates.
+The next step is to use the game frame to validate the remaining telemetry
+model: widths against the drivable corridor and obstacles against the prop
+shapes, rather than fitting coordinates.
 
 ## Use
 
@@ -112,6 +169,9 @@ telemetry-derived track rather than to the game's coordinates.
 python -m tools.havok.packfile <pack>.dat
 python -m tools.havok.classes <pack>.dat hkpExtendedMeshShape
 python -m tools.havok.mesh <pack>.dat
+python -m tools.havok.surface <pack>.dat
+python -m tools.havok.props <pack>.dat
+python -m unittest tools.havok.test_havok
 ```
 
 Extract the level ark first with `Split_Second_ARK_Tool.exe -e <level>.ark <dir>`
