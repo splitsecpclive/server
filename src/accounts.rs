@@ -4,6 +4,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::metrics::Timer;
+use crate::roads;
 use postgres::error::SqlState;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::{Client, NoTls};
@@ -215,6 +216,37 @@ pub trait Accounts: Send + Sync {
     /// A match's private replay file and its players, if it has one.
     fn match_replay(&self, _id: i64) -> Result<Option<ReplayRow>, String> {
         Ok(None)
+    }
+
+    /// Adds one match's road totals to its track's. False, and nothing
+    /// added, if that match was folded in before.
+    fn road_fold(
+        &self,
+        _match_id: i64,
+        _track: i16,
+        _totals: &roads::Totals,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// A track's road totals, every folded match together.
+    fn road_totals(&self, _track: i16) -> Result<roads::Totals, String> {
+        Ok(roads::Totals::default())
+    }
+
+    fn road_map_save(&self, _track: i16, _map: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The last map built for a track, as JSON.
+    fn road_map(&self, _track: i16) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Ended matches with a replay and a known track, not yet folded into the
+    /// road totals, oldest first: (match, track).
+    fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -702,6 +734,156 @@ pub fn watch_passwords(url: &str, mut changed: impl FnMut(u32)) -> Result<(), St
 const NAME_TAKEN: &str = "SELECT 1 FROM accounts WHERE lower(username) = lower($1) AND pid <> $2";
 
 impl Accounts for Database {
+    fn road_fold(&self, match_id: i64, track: i16, totals: &roads::Totals) -> Result<bool, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let mut tx = client.transaction().map_err(|e| e.to_string())?;
+        let new = tx
+            .execute(
+                "INSERT INTO road_matches (match_id, track) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                &[&match_id, &track],
+            )
+            .map_err(|e| e.to_string())?;
+        if new == 0 {
+            return Ok(false);
+        }
+        let mut nodes = Vec::new();
+        let (mut cx, mut cz, mut hits, mut y_sum) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (&(node, x, z), &(h, y)) in &totals.cells {
+            nodes.push(i32::from(node));
+            cx.push(x);
+            cz.push(z);
+            hits.push(i32::try_from(h).unwrap_or(i32::MAX));
+            y_sum.push(y);
+        }
+        tx.execute(
+            "INSERT INTO road_cells (track, node, cx, cz, hits, y_sum)
+             SELECT $1, * FROM unnest($2::int[], $3::smallint[], $4::smallint[], $5::int[], $6::real[])
+             ON CONFLICT (track, node, cx, cz) DO UPDATE
+             SET hits = road_cells.hits + excluded.hits, y_sum = road_cells.y_sum + excluded.y_sum",
+            &[&track, &nodes, &cx, &cz, &hits, &y_sum],
+        )
+        .map_err(|e| e.to_string())?;
+        let keep = (roads::RESERVOIR * roads::CROSSING_BYTES) as i32;
+        let statement = tx
+            .prepare(
+                "INSERT INTO road_crossings (track, a, b, total, recent) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (track, a, b) DO UPDATE
+                 SET total = road_crossings.total + excluded.total,
+                     recent = substring(road_crossings.recent || excluded.recent
+                         from greatest(1, octet_length(road_crossings.recent || excluded.recent) - $6 + 1))",
+            )
+            .map_err(|e| e.to_string())?;
+        for (&(a, b), (total, recent)) in &totals.crossings {
+            let bytes: Vec<u8> = recent.iter().flat_map(|c| c.to_bytes()).collect();
+            let total = i64::try_from(*total).unwrap_or(i64::MAX);
+            tx.execute(
+                &statement,
+                &[&track, &i32::from(a), &i32::from(b), &total, &bytes, &keep],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO road_calibration (track, top, bottom) VALUES ($1, $2, $3)
+             ON CONFLICT (track) DO UPDATE
+             SET top = road_calibration.top + excluded.top, bottom = road_calibration.bottom + excluded.bottom",
+            &[&track, &totals.calibration.0, &totals.calibration.1],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn road_totals(&self, track: i16) -> Result<roads::Totals, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let mut totals = roads::Totals::default();
+        for row in client
+            .query(
+                "SELECT node, cx, cz, hits, y_sum FROM road_cells WHERE track = $1",
+                &[&track],
+            )
+            .map_err(|e| e.to_string())?
+        {
+            let node = u16::try_from(row.get::<_, i32>(0)).map_err(|e| e.to_string())?;
+            let hits = u32::try_from(row.get::<_, i32>(3)).unwrap_or(0);
+            totals
+                .cells
+                .insert((node, row.get(1), row.get(2)), (hits, row.get(4)));
+        }
+        for row in client
+            .query(
+                "SELECT a, b, total, recent FROM road_crossings WHERE track = $1",
+                &[&track],
+            )
+            .map_err(|e| e.to_string())?
+        {
+            let a = u16::try_from(row.get::<_, i32>(0)).map_err(|e| e.to_string())?;
+            let b = u16::try_from(row.get::<_, i32>(1)).map_err(|e| e.to_string())?;
+            let total = u64::try_from(row.get::<_, i64>(2)).unwrap_or(0);
+            let recent: Vec<u8> = row.get(3);
+            totals
+                .crossings
+                .insert((a, b), (total, roads::Crossing::from_bytes(&recent)));
+        }
+        if let Some(row) = client
+            .query_opt(
+                "SELECT top, bottom FROM road_calibration WHERE track = $1",
+                &[&track],
+            )
+            .map_err(|e| e.to_string())?
+        {
+            totals.calibration = (row.get(0), row.get(1));
+        }
+        let matches: i64 = client
+            .query_one(
+                "SELECT count(*) FROM road_matches WHERE track = $1",
+                &[&track],
+            )
+            .map_err(|e| e.to_string())?
+            .get(0);
+        totals.matches = u32::try_from(matches).unwrap_or(u32::MAX);
+        Ok(totals)
+    }
+
+    fn road_map_save(&self, track: i16, map: &str) -> Result<(), String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "INSERT INTO road_maps (track, map) VALUES ($1, $2)
+                 ON CONFLICT (track) DO UPDATE SET map = excluded.map, built_at = now()",
+                &[&track, &map],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn road_map(&self, track: i16) -> Result<Option<String>, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query_opt("SELECT map FROM road_maps WHERE track = $1", &[&track])
+            .map(|row| row.map(|row| row.get(0)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query(
+                "SELECT m.id, m.track FROM matches m
+                 WHERE m.ended_at IS NOT NULL AND m.replay_file IS NOT NULL AND m.track IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM road_matches r WHERE r.match_id = m.id)
+                 ORDER BY m.id",
+                &[],
+            )
+            .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+            .map_err(|e| e.to_string())
+    }
+
     fn blocks(&self) -> Result<Vec<(u32, u32)>, String> {
         let _timer = Timer::start("splitsecpc_database_query_seconds", "");
         let mut client = self.client.lock().map_err(|e| e.to_string())?;

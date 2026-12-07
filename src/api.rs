@@ -455,6 +455,17 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 Err(error) => account_error(error),
             }
         }
+        ("GET", ["api", "v1", "tracks", track, "roads"]) => {
+            let Ok(track) = track.parse::<i16>() else {
+                return error(400, "invalid", "invalid track");
+            };
+            match state.database.road_map(track) {
+                // Stored as the JSON it is served as.
+                Ok(Some(map)) => (200, map),
+                Ok(None) => error(404, "not_found", "No road map for that track yet."),
+                Err(message) => account_error(AccountError::Database(message)),
+            }
+        }
         ("GET", ["api", "v1", "matches"]) => {
             let limit = request
                 .query

@@ -10,6 +10,7 @@ mod migrate;
 mod raceprotocol;
 mod racetunnel;
 mod replay;
+mod roads;
 mod server;
 mod stats;
 mod tunnel;
@@ -30,6 +31,13 @@ const USAGE: &str = "Usage:
   splitsecpclive migrate                  create or update the game database
   splitsecpclive replay <file> [cell]     decoded car frames as CSV;
                                           default cell 512, 0 for raw
+  splitsecpclive roads update             fold every stored replay not yet in
+                                          the road totals and rebuild those
+                                          tracks' maps (needs the database and
+                                          SPLITSECPC_REPLAY_DIR)
+  splitsecpclive roads rebuild <track>    rebuild one track's map from its totals
+  splitsecpclive roads build <track> <file.race|file.csv>...
+                                          a map from files alone, as JSON
 
 Addresses are host:port. The secure server uses the next port up.
 
@@ -118,6 +126,50 @@ fn replay_csv(path: &str, cell: Option<f32>) -> io::Result<()> {
     Ok(())
 }
 
+fn roads_update() -> io::Result<()> {
+    let dir = std::env::var("SPLITSECPC_REPLAY_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| io::Error::other("SPLITSECPC_REPLAY_DIR is not set"))?;
+    let database = accounts::Database::connect(&database_url()).map_err(io::Error::other)?;
+    let tracks = roads::update(&database, std::path::Path::new(&dir)).map_err(io::Error::other)?;
+    println!("Rebuilt the road maps of tracks {tracks:?}.");
+    Ok(())
+}
+
+fn roads_rebuild(track: &str) -> io::Result<()> {
+    let track: i16 = track
+        .parse()
+        .map_err(|_| io::Error::other("the track is a number, 0 to 14"))?;
+    let database = accounts::Database::connect(&database_url()).map_err(io::Error::other)?;
+    let map = roads::rebuild(&database, track).map_err(io::Error::other)?;
+    println!(
+        "Track {track}: {} nodes, {} links from {} matches.",
+        map.nodes.len(),
+        map.links.len(),
+        map.matches
+    );
+    Ok(())
+}
+
+fn roads_build(track: &str, files: &[&str]) -> io::Result<()> {
+    let track: i16 = track
+        .parse()
+        .map_err(|_| io::Error::other("the track is a number, 0 to 14"))?;
+    let mut totals = roads::Totals::default();
+    for file in files {
+        let replay = if file.ends_with(".csv") {
+            roads::read_csv(&std::fs::read_to_string(file)?).map_err(io::Error::other)?
+        } else {
+            replay::read(std::path::Path::new(file))?
+        };
+        totals.add(&roads::fold(&replay));
+    }
+    let map = roads::build(track, &totals);
+    println!("{}", serde_json::to_string(&map).map_err(io::Error::other)?);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -130,6 +182,9 @@ fn main() -> ExitCode {
         ["relay", remote] => relay::run(&format!("127.0.0.1:{DEFAULT_PORT}"), remote),
         ["relay", remote, listen] => relay::run(listen, remote),
         ["replay", file] => replay_csv(file, None),
+        ["roads", "update"] => roads_update(),
+        ["roads", "rebuild", track] => roads_rebuild(track),
+        ["roads", "build", track, ref files @ ..] if !files.is_empty() => roads_build(track, files),
         ["replay", file, cell] => {
             replay_csv(file, Some(cell.parse().unwrap_or(replay::DEFAULT_CELL)))
         }

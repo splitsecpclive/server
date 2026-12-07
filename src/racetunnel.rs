@@ -370,6 +370,9 @@ impl Table {
                     .map(|(name, bytes, hash)| (name.as_str(), *bytes, *hash));
                 if let Err(error) = accounts.match_ended(id, replay) {
                     log_warn!("Match history: ending match {id} failed: {error}");
+                } else if let (Some(_), Some(dir)) = (replay, self.replay_dir.as_ref()) {
+                    // Fold the race into the road map, off this thread.
+                    crate::roads::after_match(Arc::clone(accounts), dir.clone());
                 }
             } else if let Err(error) = accounts.match_discarded(id) {
                 log_warn!("Match history: dropping match {id} failed: {error}");
