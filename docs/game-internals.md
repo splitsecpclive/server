@@ -242,6 +242,19 @@ link). The width is the full width: over 984 samples of all eight cars, the
 distance from the link's centreline was within 0.44 of the width 90% of the
 time and 0.55 98% of the time.
 
+**Sections.** Every link's data holds at `+0xCC` a pointer to its section's
+entry (8 bytes: vtable `0xC64E58`, data); Downtown has 24 sections in one
+array. Section data: `+0x10` up to four sections leading into it, `+0x20` up
+to four it leads to (zeros unused), `+0x30` a pointer to a 16-byte state whose
+first float is **1.0 while the section is open and 0.0 while it is closed**.
+Checked in a Downtown race: the four closed sections were the route-change
+branch (links 39→231 … 238→239) and three alternatives whose nodes (72–81 with
+276–277, 244–252, 259–264) no car visited in 70 recorded races. A section open
+in itself can still be unreachable: Downtown's section 9 (nodes 89–98,
+154–163, 201–226) is entered only through node 93, from the two branch tails
+that follow the route change. Not yet seen: the state flipping when a route
+change is triggered mid-race.
+
 These are the nodes the car updates are encoded against: `0xAB8CB0` takes
 the car's AI follower (`[[G+0x18+0x20n]+0xF4]`, a `cTrackLink`), and
 `0xA1BC50` returns whichever of its two nodes is closer; the u16 sent is the
