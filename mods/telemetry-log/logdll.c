@@ -10,7 +10,9 @@
  *
  * Log format, all little-endian:
  *   header: magic 'STLM', u16 version, u16 header size, u64 qpc frequency,
- *           u32 pid, u32 max payload, u32 image base
+ *           u32 pid, u32 max payload, u32 image base; from version 3 also
+ *           u64 wall clock (FILETIME, UTC) and u64 qpc, read together, to
+ *           line records up with other logs (the overlay's) by time
  *   record: u64 qpc, i32 result, u32 length, u32 total, u8 direction (0=send,
  *           1=recv), u8 family, u16 port (host order), u32 address[4]
  *           (network order; IPv4 in address[0]), u32 caller RVA, then
@@ -29,7 +31,7 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #define LOG_MAGIC 0x4D4C5453u /* 'STLM' */
-#define LOG_VERSION 2
+#define LOG_VERSION 3
 #define MAX_PAYLOAD 4096
 
 typedef int(WSAAPI *SendToFn)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const struct sockaddr *, int,
@@ -46,6 +48,8 @@ typedef struct {
     uint32_t pid;
     uint32_t max_payload;
     uint32_t image_base;
+    uint64_t wall_clock; /* FILETIME, UTC */
+    uint64_t wall_qpc;   /* the performance counter read with it */
 } LogHeader;
 
 typedef struct {
@@ -232,7 +236,10 @@ static void open_log(void) {
     if (override != NULL && override[0] != '\0') {
         snprintf(name, sizeof(name), "%s", override);
     } else {
-        snprintf(name, sizeof(name), "%s\\telemetry-%lu.bin", path, (unsigned long)GetCurrentProcessId());
+        /* A file per load: injected again into the same game, the log must
+           not gain a second header in the middle. */
+        snprintf(name, sizeof(name), "%s\\telemetry-%lu-%llu.bin", path, (unsigned long)GetCurrentProcessId(),
+                 (unsigned long long)GetTickCount64());
     }
     g_file = CreateFileA(name, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_file == INVALID_HANDLE_VALUE)
@@ -245,6 +252,10 @@ static void open_log(void) {
     header.pid = GetCurrentProcessId();
     header.max_payload = MAX_PAYLOAD;
     header.image_base = g_image_base;
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    QueryPerformanceCounter((LARGE_INTEGER *)&header.wall_qpc);
+    header.wall_clock = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
     DWORD written = 0;
     WriteFile(g_file, &header, sizeof(header), &written, NULL);
 }
