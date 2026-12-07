@@ -977,6 +977,21 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     }
 }
 
+/* Fades the vertices from `first` on in `layer` towards the edges of r: a
+   vignette, alpha scaled by a smoothstep over `fx`/`fy` pixels from each
+   side (both near a corner). */
+static void vignette(int layer, int first, RECT r, float fx, float fy) {
+    Layer *l = &g_layers[layer];
+    for (int i = first; i < l->n; i++) {
+        Vtx *o = &l->v[i];
+        float tx = clampf(fminf(o->x - r.left, r.right - o->x) / fx, 0, 1);
+        float ty = clampf(fminf(o->y - r.top, r.bottom - o->y) / fy, 0, 1);
+        float f = (tx * tx * (3 - 2 * tx)) * (ty * ty * (3 - 2 * ty));
+        DWORD a = (DWORD)((o->colour >> 24) * f);
+        o->colour = (o->colour & 0x00FFFFFF) | (a << 24);
+    }
+}
+
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
 static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
@@ -986,7 +1001,8 @@ static int g_map_heading_ok;
 
 static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
                       const Car *you) {
-    panel(px, py, pw, ph, ui);
+    /* No panel: just the road, floating over the game, faded at the sides */
+    int first = g_layers[L_MAP].n;
     g_map_rect.left = (LONG)px;
     g_map_rect.top = (LONG)py;
     g_map_rect.right = (LONG)(px + pw);
@@ -1046,20 +1062,21 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
             world_line(&v, g_trail[a].pos, g_trail[b].pos, 2.5f * ui,
                        g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 180));
         }
-        /* Other cars, with names */
-        g_label_bounds = g_map_rect;
-        for (int i = 0; i < count; i++) {
-            const Car *c = &cars[i];
-            if (c == you) continue;
-            float o[3], s2[2];
-            to_view(&v, c->pos, o);
-            if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
-            to_screen(&v, o, s2);
-            DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
-            float r = 5 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
-            quad(L_MAP, xy, colour);
-            label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
-        }
+    }
+
+    /* Other cars: grey AI, pink players; names only in debug */
+    g_label_bounds = g_map_rect;
+    for (int i = 0; i < count; i++) {
+        const Car *c = &cars[i];
+        if (c == you) continue;
+        float o[3], s2[2];
+        to_view(&v, c->pos, o);
+        if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
+        to_screen(&v, o, s2);
+        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+        float r = 6 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
+        quad(L_MAP, xy, colour);
+        if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
     /* You: a chevron on the road, pointing along your nose */
@@ -1076,6 +1093,8 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     const float *t1[3] = {tip, bl, notch}, *t2[3] = {tip, notch, br};
     world_poly(&v, t1, 3, me);
     world_poly(&v, t2, 3, me);
+
+    vignette(L_MAP, first, g_map_rect, pw * 0.28f, ph * 0.32f);
 
     if (g_debug) {
         char buf[64];

@@ -9,8 +9,9 @@ loading: the race's frame counter stops, or you have finished):
   every car's progress along the lap, and the live standings with each car's
   gap to the leader (metres, or laps).
 - **Bottom left: a map**, a zoomed-out chase view from behind and above your
-  car (smoothed, not the game camera): the reconstructed road where the
-  game's track is open, and you as a chevron.
+  car (smoothed, not the game camera), with no panel behind it and faded out
+  towards its sides: the reconstructed road where the game's track is open,
+  the other cars (grey AI, pink players) and you as a chevron.
 - **Bottom right: a rev gauge.** Engine RPM on an arc with the red line,
   the gear in the middle (flashing red at the shift point, R when rolling
   backwards), the speed in km/h, brake and throttle, and DRIFT while the game
@@ -19,7 +20,7 @@ loading: the race's frame counter stops, or you have finished):
 
 The debug layer (F10, off by default) adds the full-screen projection (the
 road, the game's AI line, every car's bounding box and name in the game
-camera's own projection), the AI line, other cars and your trail on the map,
+camera's own projection), the AI line, your trail and the cars' names on the map,
 and steering, slip and RPM readouts.
 
 Everything comes from the game's memory, with the addresses in
