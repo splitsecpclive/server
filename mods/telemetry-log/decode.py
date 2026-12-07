@@ -218,7 +218,12 @@ def read_race(path: str) -> list[RaceEntry]:
     data = open(path, "rb").read()
     if not data.startswith(RACE_MAGIC):
         raise ValueError(f"{path}: not a race file")
-    offset = len(RACE_MAGIC)
+    # Then u32 version (1), u32 match id, u32 player count and a u32 PID each,
+    # as src/racetunnel.rs writes them.
+    version, _match_id, players = struct.unpack_from("<III", data, len(RACE_MAGIC))
+    if version != 1:
+        raise ValueError(f"{path}: unsupported race file version {version}")
+    offset = len(RACE_MAGIC) + 12 + 4 * players
     entries = []
     while offset + 10 <= len(data):
         time_ms, sender, length = struct.unpack_from("<IIH", data, offset)
