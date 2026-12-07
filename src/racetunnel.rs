@@ -237,7 +237,12 @@ impl Table {
         let mut finish = None;
         if let Some(&match_id) = self.active.get(&sender) {
             if let Some(active) = self.matches.get(&match_id) {
-                if has_cars && now.duration_since(active.last) > RACE_GAP {
+                // A rematch starts when car updates resume after a gap. The
+                // tunnel also carries lobby traffic, so the gap has to be
+                // measured on car updates alone: the lobby is never quiet
+                // between races. A row that never saw a car is still the race
+                // being set up, not a stale one.
+                if has_cars && active.cars > 0 && now.duration_since(active.last_cars) > RACE_GAP {
                     next = Some(match_id);
                 } else if !active.ended
                     && active.cars > 0
@@ -1011,8 +1016,14 @@ mod tests {
             .contains(&"end 7 match-7.race".to_string()));
         assert!(dir.join("match-7.race").exists());
 
-        // A rematch in the same lobby starts its own row, and the finished one
-        // is not ended a second time.
+        // A rematch in the same lobby starts its own row. The lobby is talking
+        // right up to the first car update, which must not stop the split: it
+        // is car traffic that marks the boundary, not tunnel silence.
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(1, &talk, now + Duration::from_secs(44));
         tunnel
             .table
             .lock()
