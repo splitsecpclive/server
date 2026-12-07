@@ -15,22 +15,25 @@ Results:
 
 | Quantity | Value |
 |---|---|
-| Tiles (left run order) | 203 |
-| Centreline points | 189, resampled every 20 m |
-| Lap length | 3.78 km |
+| Tiles | 217 (203 from the left lap plus 17 the right lap alone visits; 3 already present) |
+| Centreline points | 187, resampled every 20 m |
+| Lap length | 3.75 km |
 | Width (centreline to centreline) | median 20.0 m, p10 11.2, p90 28.3 |
-| Aligned tile instances | 175 (all with positive lateral separation) |
-| Loop closure before correction | 24.6 m (0.65 %), down from 50.4 m |
-| Bounds | x -92..1202, z -373..474 |
+| Aligned tile instances | 175 of 188 matched pairs (all with positive lateral separation) |
+| Loop closure before correction | 24.6 m left (0.65 %), 36.6 m right; down from 50.4 m |
+| Frame offset between the two chains | (8.8, 6.0) m, from the median over shared tiles |
+| Bounds | x -97..1194, z -371..461 |
+
+Both laps are chained. The right lap is chained in its own frame and shifted by
+the median offset over the tiles both laps visit, so its extra tiles land in the
+left lap's frame; the left lap is the backbone of the tile order because it
+starts at 53:0. When the two chains disagree in between, the difference is a few
+metres and is not corrected further.
 
 The chain starts at the line crossing, so the grid and the start/finish area sit
 at the ends of the chain where the closure correction closes the loop; the
-earlier table had its seam in the middle of the grid. The tile order and
-`tiles[0]` (53:0) are unchanged, so the viewer's helpers that key off the first
-tile still work.
-
-Only the left lap's tiles are in the table; the right lap visits 10 more that the
-left line cut. Frames on those are interpolated by the viewer, as before.
+earlier table had its seam in the middle of the grid. `tiles[0]` is still 53:0,
+so the viewer's helpers that key off the first tile work unchanged.
 
 The older numbers below are kept for the method and as a comparison.
 
@@ -214,8 +217,8 @@ Committed under `docs/track/`:
 | `downtown-map.png` | top-down reconstruction in `(x, -z)` |
 | `downtown-width.png` | per-tile left/right separation |
 | `downtown-ribbon.png` | filled ribbon surface |
-| `downtown-centreline.csv` | 188 centreline points: `t_ms, x, y, z, place, extra, width_m` |
-| `downtown-width.csv` | per-tile `seq, place, extra, t_lap1, t_lap2, width_m, long_m, span1_m, span2_m` |
+| `downtown-centreline.csv` | 187 centreline points: `seq, arc_m, x, y, z, width_m` |
+| `downtown-width.csv` | per aligned pair: `seq, place, extra, width_m, lateral_m, along_m` |
 | `downtown-left.csv` | reconstructed left-edge path: `t_ms, x, y, z, place, extra` |
 | `downtown-right.csv` | reconstructed right-edge path |
 | `downtown-ribbon.obj` | 749-quad ribbon in `(x, y, -z)` |
