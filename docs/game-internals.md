@@ -255,6 +255,28 @@ still over 21 m, so the model's shape is off in places, not just its frame.
 Its reconstructed tile origins, compared node by node, are 36 m off at the
 median.
 
+**Checked** live with `mods/local-state/sentinel.py` (one race, 987 car
+updates sent and received, 157 nodes): node origin + the update's offset
+matched a car in memory (within 6 m plus 0.3 s of travel, the packets being
+older than the memory samples) for every update, so that is how the game
+encodes it. Against that, the website's placement (tile + offset, mapped
+through `probe.DOWNTOWN`) was off in every update:
+
+- in xz, 35 m at the median (8–64 m per node); the corrections lean one way
+  (about −18 m in x and +14 m in z in the model frame) but vary along the
+  track, so no single shift fixes them;
+- in elevation, 1.1–5.1 m too low (3.0 m at the median), also varying: about
+  2 m around nodes 45–48, 4.7 m around the start (51–53);
+- the car was outside the model's road while on the game's in half the
+  updates.
+
+The offset is in the game's metres while the model frame is scaled by 1.25,
+so tile + offset cannot be exact (its implied tile varies by about 1.3 m
+within a node). With the offset divided by the scale, the right tile is the
+node origin in the model frame; the sentinel writes that for all 310 nodes
+(`tiles_from_game.json`), including the 28 that have no tile in the model
+(72–81, 160, 244–252, 259–264, 276–277).
+
 ## Camera
 
 **Checked** with the chase camera in a race (2026-12-07). The camera code is
