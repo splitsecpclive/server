@@ -177,11 +177,16 @@ fn bundle_info(payload: &[u8], info: &mut MatchInfo) {
 }
 
 fn message_info(message: &[u8], info: &mut MatchInfo) {
-    // `02 05 00 00 06 01 20/21 <mode> <track>`.
+    // `02 05 00 00 06 01 <b6> <mode> <track>`. Only the last two bytes matter;
+    // the seventh varies with when the host sent it: `00` in most of the
+    // captures, `01` when it sends the event on a join or a change (match 82 and
+    // 86), and `20`/`21` in one earlier capture (match 30). All four are
+    // verified in our own recordings, and the mode and track are the same
+    // fields in each.
     if info.setup.is_none()
         && message.len() == 9
         && message.starts_with(&[0x02, 0x05, 0x00, 0x00, 0x06, 0x01])
-        && matches!(message[6], 0x20 | 0x21)
+        && matches!(message[6], 0x00 | 0x01 | 0x20 | 0x21)
     {
         info.setup = Some((message[7], message[8]));
     }
@@ -546,6 +551,32 @@ mod tests {
             Some("Supercar_04")
         );
         assert_eq!(match_info(b"not a packet"), MatchInfo::default());
+    }
+
+    #[test]
+    fn reads_every_observed_form_of_the_setup_message() {
+        // The ninth bytes are real: match 82 and 86 carry the `01` form, and the
+        // older captures carry `00`; all say Downtown Central (mode 0, track 4).
+        for setup in [
+            [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x00, 0x00, 0x04],
+            [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x01, 0x00, 0x04],
+            [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x20, 0x00, 0x04],
+            [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x21, 0x00, 0x04],
+        ] {
+            assert_eq!(
+                match_info(&packet(&bundle(&[&setup]))).setup,
+                Some((0, 4)),
+                "setup {}",
+                crate::hex(&setup)
+            );
+        }
+        // A mode and a track the game never sends stay readable; the caller
+        // validates them.
+        let pontiac = [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x01, 0x07, 0x0e];
+        assert_eq!(
+            match_info(&packet(&bundle(&[&pontiac]))).setup,
+            Some((7, 14))
+        );
     }
 
     #[test]

@@ -65,9 +65,9 @@ classified.
 race-protocol bundle:
 
 ```
-02 05 00 00 06 01 20 <mode> <track>
-                    ^^
-                    also seen as 21
+02 05 00 00 06 01 <b6> <mode> <track>
+                 ^^
+                 also seen as 01, 20 and 21
 ```
 
 | Offset | Size | Field |
@@ -77,12 +77,19 @@ race-protocol bundle:
 | 2-3 | 2 | `0x0000` |
 | 4 | 1 | `0x06` |
 | 5 | 1 | `0x01` |
-| 6 | 1 | `0x20` or `0x21` |
+| 6 | 1 | `0x00`, `0x01`, `0x20` or `0x21` |
 | 7 | 1 | mode |
 | 8 | 1 | track |
 
-The last two bytes are the useful ones. The host sends this message when it
-changes the event in the lobby. The secure server sees nothing.
+The last two bytes are the useful ones; byte 6 changes with when the host sent
+the message and says nothing about the race. All four values are in our own
+recordings: `00` in the older captures, `01` in matches 82 and 86, `20`/`21` in
+match 30. Earlier code accepted only `20`/`21`, which is why most stored matches
+had no track.
+
+The host sends this message when it changes the event in the lobby **and when a
+player joins**, so a race that goes through the tunnel always carries it; no
+separate lobby record is needed. The secure server sees nothing.
 
 ## Track IDs
 
