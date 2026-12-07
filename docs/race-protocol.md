@@ -91,7 +91,8 @@ w)`, which is left out and made positive; bits 2–11, 12–21 and 22–31 hold 
 other three in order, each `n / 1023 · √2 − 1/√2`. Checked: the car's local
 `+z` axis points along its velocity.
 
-Velocity and position are in the same world units, with no scale applied.
+Velocity and position are in the same world units, with no scale applied: metres
+(the game's own mph field is the velocity × 2.237; `game-internals.md`).
 
 Tested with a keyboard and an Xbox controller. The 15 steering levels are
 `0, 18, 36, 54, 73, 91, 109, 127, 145, 163, 181, 200, 218, 236, 254`; no car in

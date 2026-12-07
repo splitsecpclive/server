@@ -127,6 +127,39 @@ car's velocity matched one sent car object, with a median speed ratio
 unit/s, which is the 10-bit truncation plus up to 250 ms between a packet and
 the sample.
 
+## Handling and drifting
+
+**Checked** in a race on 2026-12-07 (one car). A second per-car block holds
+the handling state:
+
+```
+D = [0xD6A04C] + 0xFA8 * index
+```
+
+The rumble code (`0x4CD610`) gets the index from a per-player table
+(`0x78E490`: `[players + n*4 + 0xD0]`); in that race block n matched slot n
+for all eight cars (by speed).
+
+| Field | Offset |
+|---|---|
+| wheel blocks, 0x94 bytes apart (4) | `+0xC40` |
+| wheel slip velocity, per wheel | `+0xC50`, `+0xCE4`, `+0xD78`, `+0xE0C` |
+| steering | `+0xE54` |
+| speed in mph | `+0xF4C` |
+| slip angle in degrees (90 when stopped) | `+0xF58` |
+| drifting (byte, the game's own flag) | `+0xF88` |
+
+Speed in mph is the vehicle's velocity × 2.237, so **the world units are
+metres**.
+
+The drifting flag was checked by recording 30 s of drifts at 10 Hz: it was set
+through every drift. With that car it turned on at about 9–10° of slip and off
+below about 5–7°. The thresholds may depend on the car; the flag itself is
+what the game decided, so reading it works for any car. The scoring settings
+`RaceSetup/Scoring/Drifting/Angle in degrees (min/max)` and `Speed in mph
+(min/max)` (`0xD7E8F8`–`0xD7E910`) are registered and clamped but have no
+other reader.
+
 ## Other names worth knowing
 
 **Read**, from strings only:
@@ -141,4 +174,5 @@ the sample.
 
 - The track lookup at `0x8B89A0` could give each node's exact origin, which
   would replace the reconstructed tile chain in `track-reconstruction.md`.
-- Whether the world units are metres.
+- Whether the drift thresholds differ between cars, and where the game
+  stores them.
