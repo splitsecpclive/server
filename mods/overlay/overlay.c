@@ -1278,7 +1278,7 @@ static void bar(float x, float y, float w, float ui, const char *label, float va
 #define C_RED_ON COL(244, 63, 70, 240)
 #define C_RED_OFF COL(244, 63, 70, 45)
 
-/* A lit arc segment: soft halo behind, body, a bright outer rim. */
+/* A lit arc segment: soft halo behind, then its body. */
 static void lit_arc(float cx, float cy, float r0, float r1, float a0, float a1, DWORD body, DWORD rim,
                     DWORD glow, float ui) {
     static const float spread[3] = {3, 7, 12};
@@ -1287,7 +1287,7 @@ static void lit_arc(float cx, float cy, float r0, float r1, float a0, float a1, 
         arc(L_BG, cx, cy, r0 - spread[g] * ui, r1 + spread[g] * ui, a0, a1, (glow & 0x00FFFFFF) | a);
     }
     arc(L_FG, cx, cy, r0, r1, a0, a1, body);
-    arc(L_FG, cx, cy, r1 - 4 * ui, r1, a0, a1, rim);
+    (void)rim; /* a lighter rim read as dots at the slices' ends */
 }
 
 static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
@@ -1327,7 +1327,7 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
        past it one continuous red arc, like the power bar's notches and its
        full bar. */
     float t_red = clampf(red / top, 0, 1), a_red = A0 + SWEEP * t_red;
-    const float PITCH = 0.042f, SLICE = 0.026f; /* radians per slice and of it */
+    const float PITCH = 0.13f, SLICE = 0.095f; /* radians per slice and of it */
     int slices = (int)((a_red - A0) / PITCH);
     float a_lit = A0 + SWEEP * lit;
     for (int k = 0; k < slices; k++) {
