@@ -1,6 +1,6 @@
 [package]
 name = "splitsecpclive-protocol"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "The PRUDP, RMC, crypto, relay and logging code shared by the Split/Second server and tray app"
 license = "MIT"

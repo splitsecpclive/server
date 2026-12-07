@@ -36,7 +36,71 @@ struct Session {
     alive: Arc<AtomicBool>,
 }
 
+/// Ends a relay started with [`run_until`]. Clones share one signal.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<StopState>);
+
+#[derive(Default)]
+struct StopState {
+    stopped: AtomicBool,
+    /// The relay's own sockets, woken with an empty datagram when it stops.
+    bound: std::sync::Mutex<Vec<SocketAddr>>,
+}
+
+impl Stop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ends the relay: its listening threads are woken at once instead of
+    /// waiting for the next packet, and `run_until` returns once its sockets
+    /// are closed, so the ports can be bound again.
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        for address in self.0.bound.lock().unwrap().iter() {
+            wake(*address);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::SeqCst)
+    }
+
+    fn bound(&self, address: SocketAddr) {
+        self.0.bound.lock().unwrap().push(address);
+        // Stopped while this socket was being bound: nothing else will wake it.
+        if self.is_stopped() {
+            wake(address);
+        }
+    }
+}
+
+/// An empty datagram to a socket of ours, so that its `recv_from` returns.
+fn wake(mut address: SocketAddr) {
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let bind = if address.is_ipv4() {
+        "127.0.0.1:0"
+    } else {
+        "[::1]:0"
+    };
+    if let Err(error) = UdpSocket::bind(bind).and_then(|socket| socket.send_to(&[], address)) {
+        log_warn!("Waking the relay on {address} failed: {error}");
+    }
+}
+
+/// Relays until the process ends.
 pub fn run(listen: &str, remote: &str) -> io::Result<()> {
+    run_until(listen, remote, &Stop::new())
+}
+
+/// Relays until `stop` is stopped, then returns `Ok` with every socket closed.
+pub fn run_until(listen: &str, remote: &str, stop: &Stop) -> io::Result<()> {
     let remote = remote
         .to_socket_addrs()?
         .next()
@@ -66,14 +130,23 @@ pub fn run(listen: &str, remote: &str) -> io::Result<()> {
     let local_address = local.local_addr()?;
     let secure = UdpSocket::bind(next(local_address))?;
     let secure_remote = next(remote);
+    stop.bound(local_address);
+    stop.bound(secure.local_addr()?);
     log_info!("Relaying {} -> {remote}", local.local_addr()?);
     log_info!("Relaying {} -> {secure_remote}", secure.local_addr()?);
-    thread::spawn(move || {
-        if let Err(error) = forward(secure, secure_remote) {
+    let secure_stop = stop.clone();
+    let secure_thread = thread::spawn(move || {
+        if let Err(error) = forward(secure, secure_remote, &secure_stop) {
             log_error!("Secure relay stopped: {error}");
         }
     });
-    forward(local, remote)
+    let result = forward(local, remote, stop);
+    if result.is_err() {
+        // The secure side would otherwise go on alone, holding its port.
+        stop.stop();
+    }
+    let _ = secure_thread.join();
+    result
 }
 
 /// Whether a packet sent to `target` would come back to `bound`.
@@ -93,33 +166,39 @@ fn report(from: &str, datagram: &[u8]) {
     }
 }
 
-fn forward(local: UdpSocket, remote: SocketAddr) -> io::Result<()> {
+fn forward(local: UdpSocket, remote: SocketAddr, stop: &Stop) -> io::Result<()> {
     let local = Arc::new(local);
     let mut sessions: HashMap<SocketAddr, Session> = HashMap::new();
+    // Reply threads of sessions let go, kept to be waited for when stopping.
+    let mut retiring: Vec<JoinHandle<()>> = Vec::new();
     let mut buffer = [0; 65535];
-    loop {
-        let (length, client) = match local.recv_from(&mut buffer) {
+    let result = loop {
+        let received = local.recv_from(&mut buffer);
+        if stop.is_stopped() {
+            break Ok(());
+        }
+        let (length, client) = match received {
             Ok(received) => received,
             Err(error) if is_transient(&error) => continue,
-            Err(error) => return Err(error),
+            Err(error) => break Err(error),
         };
-        sessions.retain(|_, session| {
+        retiring.retain(|replies| !replies.is_finished());
+        let done = sessions.extract_if(|_, session| {
             let waiting = *session.waiting.lock().unwrap();
-            let keep = !session.replies.is_finished()
-                && waiting.is_none_or(|at| at.elapsed() < UNANSWERED);
-            if !keep {
-                session.alive.store(false, Ordering::Relaxed);
-            }
-            keep
+            session.replies.is_finished() || waiting.is_some_and(|at| at.elapsed() >= UNANSWERED)
         });
+        retiring.extend(done.map(|(_, session)| retire(session)));
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&client) {
-            retire_oldest(&mut sessions);
+            retiring.extend(retire_oldest(&mut sessions));
         }
         let session = match sessions.entry(client) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 log_info!("New client {client}");
-                entry.insert(open(Arc::clone(&local), client, remote)?)
+                match open(Arc::clone(&local), client, remote) {
+                    Ok(session) => entry.insert(session),
+                    Err(error) => break Err(error),
+                }
             }
         };
         report("Game", &buffer[..length]);
@@ -132,9 +211,23 @@ fn forward(local: UdpSocket, remote: SocketAddr) -> io::Result<()> {
         if let Err(error) = session.upstream.send(&buffer[..length]) {
             log_warn!("Send to {remote} failed: {error}");
             // The network may have changed: the next packet gets a new socket.
-            sessions.remove(&client);
+            retiring.extend(sessions.remove(&client).map(retire));
         }
+    };
+    // The reply threads hold the listening socket too: it is only closed, and
+    // its port free again, once they are gone (within `RELEASE_CHECK`).
+    retiring.extend(sessions.into_values().map(retire));
+    for replies in retiring {
+        let _ = replies.join();
     }
+    result
+}
+
+/// Tells a session's reply thread to end; it frees its sockets within
+/// `RELEASE_CHECK`.
+fn retire(session: Session) -> JoinHandle<()> {
+    session.alive.store(false, Ordering::Relaxed);
+    session.replies
 }
 
 fn open(local: Arc<UdpSocket>, client: SocketAddr, remote: SocketAddr) -> io::Result<Session> {
@@ -199,17 +292,14 @@ fn open(local: Arc<UdpSocket>, client: SocketAddr, remote: SocketAddr) -> io::Re
 }
 
 /// Drops the client that has gone quiet longest, freeing its socket now.
-fn retire_oldest(sessions: &mut HashMap<SocketAddr, Session>) {
-    let oldest = sessions
+fn retire_oldest(sessions: &mut HashMap<SocketAddr, Session>) -> Option<JoinHandle<()>> {
+    let client = sessions
         .iter()
         .min_by_key(|(_, session)| *session.last_sent.lock().unwrap())
-        .map(|(client, _)| *client);
-    if let Some(client) = oldest {
-        if let Some(session) = sessions.remove(&client) {
-            session.alive.store(false, Ordering::Relaxed);
-            log_info!("Client {client} dropped: too many at once");
-        }
-    }
+        .map(|(client, _)| *client)?;
+    let session = sessions.remove(&client)?;
+    log_info!("Client {client} dropped: too many at once");
+    Some(retire(session))
 }
 
 #[cfg(test)]
@@ -246,7 +336,7 @@ mod tests {
         let local = UdpSocket::bind("127.0.0.1:0").unwrap();
         let relay = local.local_addr().unwrap();
         let remote = server.local_addr().unwrap();
-        thread::spawn(move || forward(local, remote));
+        thread::spawn(move || forward(local, remote, &Stop::new()));
 
         let clients = [b"one", b"two"].map(|name| {
             let client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -263,5 +353,46 @@ mod tests {
             let (length, from) = client.recv_from(&mut buffer).unwrap();
             assert_eq!((&buffer[..length], from), (&name[..], relay));
         }
+    }
+
+    #[test]
+    fn stops_and_frees_its_ports() {
+        let timeout = Some(Duration::from_secs(5));
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(timeout).unwrap();
+        let remote = server.local_addr().unwrap().to_string();
+        // Two free ports in a row, for the relay and its secure side.
+        let port = (40000..60000)
+            .step_by(2)
+            .find(|port| {
+                UdpSocket::bind(("127.0.0.1", *port)).is_ok()
+                    && UdpSocket::bind(("127.0.0.1", port + 1)).is_ok()
+            })
+            .unwrap();
+        let listen = format!("127.0.0.1:{port}");
+        let stop = Stop::new();
+        let relay = {
+            let (listen, stop) = (listen.clone(), stop.clone());
+            thread::spawn(move || run_until(&listen, &remote, &stop))
+        };
+        // A client, so that a reply thread holds the socket too.
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buffer = [0; 16];
+        loop {
+            client.send_to(b"hello", &listen).unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            if server.recv_from(&mut buffer).is_ok() {
+                break;
+            }
+        }
+        stop.stop();
+        relay
+            .join()
+            .unwrap()
+            .expect("a stopped relay ends without an error");
+        UdpSocket::bind(&listen).expect("the port is free again");
+        UdpSocket::bind(("127.0.0.1", port + 1)).expect("the secure port is free again");
     }
 }
