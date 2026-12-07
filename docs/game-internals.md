@@ -186,14 +186,17 @@ manager+0x430:
 | Field | Offset |
 |---|---|
 | position x, y, z | `+0x430` |
-| forward | `+0x440` |
+| left | `+0x440` |
 | up | `+0x450` |
-| side | `+0x460` |
+| forward | `+0x460` |
 | two angles in radians | `+0x470`, `+0x474` |
 | `1000.0` (likely the far plane) | `+0x494` |
 
-The forward row pointed at the car in every sample (dot product 0.95–0.99),
-4–8 m away. The two angles grew with speed (1.221/0.916 to 1.243/0.933), so
+The same layout as the car's rotation rows. Checked: the forward row pointed
+at the car in every sample (dot product 0.93–0.99), 4–8 m away, and with the
+chase camera behind a car driving straight the three rows matched the car's
+left, up and nose rows (dot products 0.99–1.0). During the finish the camera
+was hundreds of metres from the car (cinematic cameras). The two angles grew with speed (1.221/0.916 to 1.243/0.933), so
 they are likely the fields of view; which is horizontal is not confirmed.
 Not yet checked: the bumper and bonnet views, replays and the takedown cameras.
 
