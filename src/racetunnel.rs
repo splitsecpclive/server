@@ -45,6 +45,10 @@ const CHECK: Duration = Duration::from_millis(500);
 /// the game starts a rematch from the lobby without launching a new session,
 /// so the tunnel itself is the only place a race boundary is visible.
 const RACE_GAP: Duration = Duration::from_secs(12);
+/// A race whose cars have been quiet this long is over, even while the games
+/// still talk: they are back in the lobby, so the replay is finished and stored
+/// then instead of waiting for the lobby to close.
+const RACE_END_GAP: Duration = Duration::from_secs(20);
 
 struct Port {
     socket: UdpSocket,
@@ -111,6 +115,13 @@ struct ActiveMatch {
     started: Instant,
     /// The last datagram of this race, to spot the next one.
     last: Instant,
+    /// The last datagram that carried a car update. A race whose cars have
+    /// been quiet for `RACE_GAP` while the lobby still talks is over: the
+    /// players are back in the lobby, so its replay file is finished and stored
+    /// straight away instead of waiting for the lobby to close.
+    last_cars: Instant,
+    /// Whether the row has already been ended and its replay stored.
+    ended: bool,
     /// Whether any car update was recorded; an empty "match" is not a race.
     cars: u64,
     replay: Option<ReplayFile>,
@@ -223,15 +234,26 @@ impl Table {
         let cars = crate::raceprotocol::car_samples(datagram);
         let has_cars = !cars.is_empty();
         let mut next = None;
+        let mut finish = None;
         if let Some(&match_id) = self.active.get(&sender) {
             if let Some(active) = self.matches.get(&match_id) {
                 if has_cars && now.duration_since(active.last) > RACE_GAP {
                     next = Some(match_id);
+                } else if !active.ended
+                    && active.cars > 0
+                    && now.duration_since(active.last_cars) > RACE_END_GAP
+                {
+                    // The cars have gone quiet while the lobby is still talking,
+                    // so the race is over and its replay is finished now.
+                    finish = Some(match_id);
                 }
             }
         }
         if let Some(old) = next {
             self.next_race(old, now);
+        }
+        if let Some(id) = finish {
+            self.finish_race(id);
         }
         let mut updates = Vec::new();
         if let Some(&match_id) = self.active.get(&sender) {
@@ -239,6 +261,7 @@ impl Table {
                 active.last = now;
                 if has_cars {
                     active.cars += 1;
+                    active.last_cars = now;
                 }
                 if let Some((mode, track)) = info.setup.filter(|&setup| valid_setup(setup)) {
                     if active.setup != Some((mode, track)) {
@@ -310,11 +333,24 @@ impl Table {
 impl Table {
     /// Ends one race row, or discards it when nothing was raced.
     fn end_race(&mut self, id: i64) {
-        let Some(active) = self.matches.remove(&id) else {
+        self.finish_race(id);
+        self.matches.remove(&id);
+        self.active.retain(|_, match_id| *match_id != id);
+    }
+
+    /// Finishes a race as soon as it is over: the replay file is closed and the
+    /// row gets its name, size and hash, without waiting for the lobby to close.
+    /// The match is kept so a rematch can start a new row from the same session;
+    /// ending it again does nothing.
+    fn finish_race(&mut self, id: i64) {
+        let Some(active) = self.matches.get_mut(&id) else {
             return;
         };
-        self.active.retain(|_, match_id| *match_id != id);
-        let replay = active.replay.and_then(|file| match file.finish() {
+        if active.ended {
+            return;
+        }
+        active.ended = true;
+        let replay = active.replay.take().and_then(|file| match file.finish() {
             Ok(replay) => Some(replay),
             Err(error) => {
                 log_warn!("Match history: finishing the replay file failed: {error}");
@@ -407,6 +443,8 @@ impl Table {
                 setup,
                 started: now,
                 last: now,
+                last_cars: now,
+                ended: false,
                 cars: 0,
                 replay,
             },
@@ -513,6 +551,8 @@ impl RaceTunnel {
                 setup,
                 started: now,
                 last: now,
+                last_cars: now,
+                ended: false,
                 cars: 0,
                 replay,
             },
@@ -925,6 +965,66 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&"end 7 match-7.race".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_race_is_stored_as_soon_as_its_cars_go_quiet() {
+        let dir = std::env::temp_dir().join(format!("ssr-match-end-{}", std::process::id()));
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41301);
+        tunnel.table.lock().unwrap().replay_dir = Some(dir.clone());
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+
+        tunnel.start_match(
+            7,
+            &[1, 2],
+            MatchInfo {
+                lobby: 1,
+                host: 1,
+                mode: Some(0),
+                visibility: Some(2),
+            },
+        );
+
+        let mut update = vec![0u8; 29];
+        update[0] = 0x02;
+        update[1..5].copy_from_slice(&7u32.to_le_bytes());
+        update[5] = 0x01;
+        let car_update = packet(&bundle(&[&update]));
+        let now = Instant::now();
+        tunnel.table.lock().unwrap().watch(1, &car_update, now);
+
+        // The lobby keeps talking, but no car has moved for 21 s: the players
+        // are back in the lobby, so the race is over and its replay is stored
+        // without waiting for the lobby itself to close.
+        let talk = packet(&bundle(&[b"lobby"]));
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(1, &talk, now + Duration::from_secs(21));
+        assert!(accounts
+            .0
+            .lock()
+            .unwrap()
+            .contains(&"end 7 match-7.race".to_string()));
+        assert!(dir.join("match-7.race").exists());
+
+        // A rematch in the same lobby starts its own row, and the finished one
+        // is not ended a second time.
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(1, &car_update, now + Duration::from_secs(45));
+        let log = accounts.0.lock().unwrap().clone();
+        assert_eq!(
+            log.iter().filter(|line| line.starts_with("end 7")).count(),
+            1
+        );
+        assert!(log.iter().any(|line| line.starts_with("start 1 1")));
+        tunnel.end_match(7);
         std::fs::remove_dir_all(&dir).ok();
     }
 
