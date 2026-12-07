@@ -1321,31 +1321,13 @@ static void rounded_quad(int layer, const float *xy, float r, DWORD c) {
     }
 }
 
-/* A ring segment with rounded corners. */
-static void rounded_arc(int layer, float cx, float cy, float r0, float r1, float a0, float a1, float r, DWORD c) {
-    float d = r / ((r0 + r1) * 0.5f);
-    if (a1 - a0 <= 2 * d) return;
-    for (int k = -1; k < 16; k++) {
-        float ox = k < 0 ? 0 : g_ring16[k][0] * r, oy = k < 0 ? 0 : g_ring16[k][1] * r;
-        arc(layer, cx + ox, cy + oy, r0 + r, r1 - r, a0 + d, a1 - d, c);
-    }
-}
-
-/* One zone of the gauge, a0 to a1, lit up to a_lit: one solid glowing arc
-   once full; while filling, slanted stripes up to a_lit like the power
-   bar's; a faint dotted line where it is empty. */
+/* One zone of the gauge, a0 to a1, lit up to a_lit: radial stripes with
+   rounded corners, pointing at the centre, glowing where lit; a faint dot in
+   each empty stripe's place. */
 static void gauge_zone(float cx, float cy, float r0, float r1, float a0, float a1, float a_lit, DWORD body,
                        DWORD glow, DWORD dots, float ui) {
     float rr = 3 * ui, rm = (r0 + r1) * 0.5f;
-    static const float spread[3] = {3, 7, 12};
-    if (a_lit >= a1 - 1e-3f) {
-        for (int g = 0; g < 3; g++)
-            arc(L_BG, cx, cy, r0 - spread[g] * ui, r1 + spread[g] * ui, a0, a1,
-                (glow & 0x00FFFFFF) | (((glow >> 24) >> g) << 24));
-        rounded_arc(L_FG, cx, cy, r0, r1, a0, a1, rr, body);
-        return;
-    }
-    const float w = 13 * ui / rm, pitch = 22 * ui / rm, slant = 9 * ui / rm;
+    const float w = 13 * ui / rm, pitch = 22 * ui / rm, slant = 0;
     int stripes = (int)((a1 - a0 - w - slant) / pitch) + 1;
     for (int k = 0; k < stripes; k++) {
         float s0 = a0 + pitch * k, s1 = s0 + w;
@@ -1401,12 +1383,11 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     float red = max_rpm * 0.9f;
     float lit = clampf(rpm / top, 0, 1);
 
-    /* Two zones, blue to the red line and red to the limiter, each filling
-       in stripes and turning solid once full, like the power bar */
+    /* Two zones of stripes, blue to the red line and red to the limiter */
     float a_red = A0 + SWEEP * clampf(red / top, 0, 1), a_lit = A0 + SWEEP * lit, gap = 0.035f;
     gauge_zone(cx, cy, R - band, R, A0, a_red - gap * 0.5f, a_lit, COL(47, 211, 245, 255), COL(47, 211, 245, 30),
                COL(47, 211, 245, 90), ui);
-    gauge_zone(cx, cy, R - band, R, a_red + gap * 0.5f, A0 + SWEEP, a_lit >= A0 + SWEEP * 0.995f ? A0 + SWEEP : a_lit,
+    gauge_zone(cx, cy, R - band, R, a_red + gap * 0.5f, A0 + SWEEP, a_lit,
                COL(244, 63, 70, 255), COL(244, 63, 70, 36), COL(244, 63, 70, 110), ui);
 
     /* The frame: a thin offset arc outside, a shorter one inside */
