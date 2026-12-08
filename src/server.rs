@@ -24,6 +24,7 @@ use crate::racetunnel::RaceTunnel;
 use crate::rmc::{Reader, Request, Writer};
 use crate::stats;
 use crate::tunnel::Tunnel;
+use crate::tunnelcontrol::RemoteTunnels;
 use crate::{hex, is_transient};
 
 const PROTOCOL_AUTHENTICATION: u8 = 0x0a;
@@ -57,7 +58,7 @@ const MAX_PER_ADDRESS: usize = 8;
 const MAX_AHEAD: u16 = 32;
 /// How long a ticket may be used to connect.
 const TICKET_LIFETIME: Duration = Duration::from_secs(120);
-const RACE_TUNNEL_PORT: u16 = 31200;
+pub const RACE_TUNNEL_PORT: u16 = 31200;
 /// Payload bytes of one DATA packet of ours.
 const MAX_FRAGMENT: usize = 900;
 const RESEND_AFTER: Duration = Duration::from_millis(1500);
@@ -163,7 +164,16 @@ struct LastCall {
     call: u32,
     parameters: Vec<u8>,
     at: Instant,
+    /// Read back from the saved state: the game has sent nothing since.
+    restored: bool,
 }
+
+/// How long after a restore a game may stay silent before its open poll is
+/// answered. A game whose poll was answered before the stop polls again
+/// within 0.5 s; one whose poll was lost sends nothing until answered
+/// (verified 2026-12-08). Answering a call the game had not sent yet broke
+/// its calls a few seconds later, and it froze on leaving the lobby.
+const SILENT_AFTER_RESTORE: Duration = Duration::from_secs(1);
 
 /// How recent a poll must be when the server stops for its successor to be
 /// answered after the restart. The game polls every 0.5 s (verified).
@@ -242,6 +252,8 @@ pub struct Server {
     limits: Limits,
     /// Number of our latest call to a client.
     calls: u32,
+    /// When to answer the polls of games still silent since a restore.
+    pub answer_polls_at: Option<Instant>,
 }
 
 fn unix_time() -> u32 {
@@ -305,6 +317,7 @@ impl Server {
             outbox: Vec::new(),
             limits: Limits::default(),
             calls: 0,
+            answer_polls_at: None,
         }
     }
 
@@ -558,6 +571,7 @@ impl Server {
                 call: r.u32()?,
                 parameters: r.buffer()?.to_vec(),
                 at: Instant::now(),
+                restored: true,
             };
             if let Some(connection) = self.connections.get_mut(&(peer, port)) {
                 connection.last_call = Some(call);
@@ -579,7 +593,7 @@ impl Server {
             .filter_map(|(&key, connection)| {
                 Some((key, connection.pid, connection.last_call.take()?))
             })
-            .filter(|(_, _, last)| describe::is_poll(last.protocol, last.method))
+            .filter(|(_, _, last)| last.restored && describe::is_poll(last.protocol, last.method))
             .collect();
         let mut answered = 0;
         for (key, pid, last) in open {
@@ -595,6 +609,11 @@ impl Server {
             let Some(connection) = self.connections.get_mut(&key) else {
                 continue;
             };
+            log_info!(
+                "Answered call {} of PID {} ahead, the one after its last before the stop",
+                request.call,
+                pid.unwrap_or(0)
+            );
             for datagram in connection.send(&response) {
                 self.outbox.push((key.0, datagram));
             }
@@ -670,6 +689,13 @@ impl Server {
     pub fn tick(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
         if self.service == Service::Secure {
             self.sign_out_changed_passwords();
+            if self.answer_polls_at.is_some_and(|at| now >= at) {
+                self.answer_polls_at = None;
+                let answered = self.answer_open_polls();
+                if answered > 0 {
+                    log_info!("Answered {answered} polls lost while the server was down");
+                }
+            }
         }
         let mut dead = Vec::new();
         for (&key, connection) in &mut self.connections {
@@ -847,9 +873,34 @@ impl Server {
             return Vec::new();
         };
         let behind = connection.expected.wrapping_sub(packet.sequence);
+        let mut skipped = Vec::new();
         if std::mem::take(&mut connection.resync) && !(1..0x8000).contains(&behind) {
+            // The packets sent while the server was down are acknowledged
+            // too: the game keeps them in its send window, and with seven
+            // more after one never acknowledged it stopped sending at all
+            // (2026-12-08, both games, after a lost poll was answered).
+            let gap = packet.sequence.wrapping_sub(connection.expected);
+            if gap <= MAX_AHEAD {
+                let signature = connection.client_signature;
+                for missing in 0..gap {
+                    let lost = Packet {
+                        sequence: connection.expected.wrapping_add(missing),
+                        ..packet.clone()
+                    };
+                    skipped.push(reply_to(&lost, FLAG_ACK, signature, vec![0]).encode());
+                }
+            }
             connection.expected = packet.sequence;
         }
+        let mut replies = skipped;
+        replies.extend(self.receive_in_order(key, packet));
+        replies
+    }
+
+    fn receive_in_order(&mut self, key: (SocketAddr, u8), packet: &Packet) -> Vec<Vec<u8>> {
+        let Some(connection) = self.connections.get_mut(&key) else {
+            return Vec::new();
+        };
         let ahead = packet.sequence.wrapping_sub(connection.expected);
         // Behind (a repeat) is dealt with by `data`.
         if ahead > 0 && ahead < 0x8000 {
@@ -993,6 +1044,7 @@ impl Server {
                 call: request.call,
                 parameters: request.parameters,
                 at: Instant::now(),
+                restored: false,
             });
         }
         [vec![ack], replies].concat()
@@ -1422,7 +1474,7 @@ fn serve(socket: UdpSocket, mut server: Server, stop: &AtomicBool) -> io::Result
     }
 }
 
-fn switched_on(variable: &str) -> bool {
+pub fn switched_on(variable: &str) -> bool {
     std::env::var(variable).is_ok_and(|value| value == "1")
 }
 
@@ -1438,11 +1490,11 @@ fn race_capacity() -> usize {
 }
 
 /// The port Back on Air's patch tunnels through.
-fn serve_tunnel(
+pub fn serve_tunnel(
     socket: UdpSocket,
-    config: Arc<Config>,
     stop: &AtomicBool,
     tunnel_only: bool,
+    together: &crate::tunnel::Together,
 ) -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut tunnel = Tunnel::default();
@@ -1462,10 +1514,7 @@ fn serve_tunnel(
         };
         metrics::received(metrics::PATCHED_TUNNEL, length);
         let started = Instant::now();
-        let reply = tunnel.datagram(&buffer[..length], from, Instant::now(), &|a, b| {
-            let lobbies = config.matchmaking.lock().expect("matchmaking lock");
-            lobbies.tunnel_pair(a, b)
-        });
+        let reply = tunnel.datagram(&buffer[..length], from, Instant::now(), together);
         if let Some((to, datagram)) = reply {
             let result = socket.send_to(&datagram, to);
             metrics::sent(metrics::PATCHED_TUNNEL, &result);
@@ -1486,6 +1535,32 @@ fn serve_tunnel(
 fn is_quiet(error: &io::Error) -> bool {
     let waiting = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
     is_transient(error) || waiting.contains(&error.kind())
+}
+
+/// `SPLITSECPC_RACE_TUNNEL`: the IPv4 address players send race traffic to.
+pub fn race_tunnel_ip() -> io::Result<Option<std::net::Ipv4Addr>> {
+    let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") else {
+        return Ok(None);
+    };
+    ip.parse().map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SPLITSECPC_RACE_TUNNEL must be an IPv4 address",
+        )
+    })
+}
+
+/// `SPLITSECPC_TUNNELS_TOKEN`, shared by the lobby and the tunnels process.
+pub fn tunnels_token() -> io::Result<String> {
+    std::env::var("SPLITSECPC_TUNNELS_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SPLITSECPC_TUNNELS_TOKEN is needed with a tunnels process",
+            )
+        })
 }
 
 /// Runs the authentication server on `listen` and the secure server one port up.
@@ -1520,17 +1595,26 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         notifications = true;
         log_info!("Public lobby stand-in: {name}, with join notifications on");
     }
-    if let Ok(ip) = std::env::var("SPLITSECPC_RACE_TUNNEL") {
-        let ip = ip.parse().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SPLITSECPC_RACE_TUNNEL must be an IPv4 address",
-            )
-        })?;
-        log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
-        let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
-        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
-        matchmaking.race_tunnel = Some(tunnel);
+    // With SPLITSECPC_TUNNELS, both tunnels run in their own process
+    // (`splitsecpclive tunnels`), so that races outlive a restart of this one.
+    let remote = std::env::var("SPLITSECPC_TUNNELS")
+        .ok()
+        .filter(|address| !address.is_empty());
+    if let Some(ip) = race_tunnel_ip()? {
+        match &remote {
+            Some(address) => {
+                let token = tunnels_token()?;
+                log_info!("Race tunnel on {ip}, in the tunnels process at {address}");
+                let tunnels = RemoteTunnels::new(address.clone(), token, ip);
+                matchmaking.race_tunnel = Some(Box::new(tunnels));
+            }
+            None => {
+                log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
+                let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
+                tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+                matchmaking.race_tunnel = Some(Box::new(tunnel));
+            }
+        }
     }
     matchmaking.blocks = accounts
         .blocks()
@@ -1592,9 +1676,21 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                     "Restored {} connections (race tunnel: {race_tunnel})",
                     secure_server.connections.len()
                 );
-                let answered = secure_server.answer_open_polls();
-                if answered > 0 {
-                    log_info!("Answered {answered} polls sent while the server was down");
+                // The connections are the record of who is signed in: tell
+                // the race tunnel again, whatever its own saved part held.
+                let signed_in: Vec<(u32, SocketAddr)> = secure_server
+                    .connections
+                    .iter()
+                    .filter_map(|(&(peer, _), c)| Some((c.pid?, peer)))
+                    .filter(|&(pid, _)| pid != GUEST_PID)
+                    .collect();
+                for (pid, peer) in signed_in {
+                    secure_server.lobbies().signed_in_from(pid, peer);
+                }
+                // Only games still silent by then lost their poll.
+                // `SPLITSECPC_NO_POLL_ANSWER=1` turns this off, for testing.
+                if !switched_on("SPLITSECPC_NO_POLL_ANSWER") {
+                    secure_server.answer_polls_at = Some(Instant::now() + SILENT_AFTER_RESTORE);
                 }
             }
             None => {
@@ -1605,11 +1701,23 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         }
     }
 
+    if let Some(tunnel) = config
+        .matchmaking
+        .lock()
+        .expect("lobby lock")
+        .race_tunnel
+        .as_mut()
+    {
+        tunnel.connect();
+    }
+
     let stop = Arc::clone(&config.stop);
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
-    if switched_on("SPLITSECPC_TUNNEL") {
+    if remote.is_some() {
+        log_info!("The tunnel for patched games, if on, is the tunnels process's");
+    } else if switched_on("SPLITSECPC_TUNNEL") {
         // The patch expects it two ports above the one the game dials.
         let mut address = address;
         address.set_port(address.port().saturating_add(1));
@@ -1619,7 +1727,11 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         log_info!("Tunnel for patched games on {address}{how}");
         let (config, stopping) = (Arc::clone(&config), Arc::clone(&stop));
         thread::spawn(move || {
-            if let Err(error) = serve_tunnel(socket, config, &stopping, tunnel_only) {
+            let together = |a, b| {
+                let lobbies = config.matchmaking.lock().expect("matchmaking lock");
+                lobbies.tunnel_pair(a, b)
+            };
+            if let Err(error) = serve_tunnel(socket, &stopping, tunnel_only, &together) {
                 log_error!("Tunnel stopped: {error}");
             }
         });
@@ -1640,7 +1752,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         .race_tunnel
         .as_mut()
     {
-        tunnel.finish_matches();
+        tunnel.lobby_stopping();
     }
 
     let state = SavedState {
@@ -1956,11 +2068,26 @@ mod tests {
             Packet::parse(&first[0]).unwrap().sequence + 1
         );
 
-        // Packet numbers lost while the server was down are not waited for.
-        let late = packet(TYPE_DATA, 40, vec![0, 1, 2]);
-        new.handle(peer(), &late, [0; 4]);
+        // Packet numbers lost while the server was down are not waited for,
+        // but acknowledged, so they leave the game's send window.
+        let expected = new.connections.values().next().unwrap().expected;
+        let late = packet(TYPE_DATA, expected + 3, vec![0, 1, 2]);
+        let replies = new.handle(peer(), &late, [0; 4]);
+        let acknowledged: Vec<u16> = replies
+            .iter()
+            .filter_map(|datagram| Packet::parse(datagram).ok())
+            .filter(|reply| reply.kind == TYPE_DATA && reply.flags & FLAG_ACK != 0)
+            .map(|reply| reply.sequence)
+            .collect();
+        assert_eq!(
+            acknowledged,
+            [expected, expected + 1, expected + 2, expected + 3]
+        );
         let connection = new.connections.values().next().unwrap();
-        assert_eq!((connection.expected, connection.ahead.len()), (41, 0));
+        assert_eq!(
+            (connection.expected, connection.ahead.len()),
+            (expected + 4, 0)
+        );
     }
 
     #[test]
@@ -2033,8 +2160,78 @@ mod tests {
         assert_eq!(new.answer_open_polls(), 1);
         for n in 22..=40u16 {
             let replies = new.handle(peer(), &poll(n, 0x200 + u32::from(n)), [0; 4]);
-            assert_eq!(replies.len(), 2, "poll {n} after the restart");
+            // The first also acknowledges 21, lost while the server was down.
+            let expected = if n == 22 { 3 } else { 2 };
+            assert_eq!(replies.len(), expected, "poll {n} after the restart");
         }
+    }
+
+    #[test]
+    fn a_game_that_polls_again_after_a_restart_is_not_answered_ahead() {
+        // 2026-12-08: the ThinkPad's poll was answered before the stop; it
+        // polled again 50 ms after the restore. An answer to a call it had
+        // not sent yet broke its calls.
+        let config = config();
+        let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
+        auth.handle(peer(), &packet(TYPE_CONNECT, 1, vec![9; 4]), [0; 4]);
+        let mut old = Server::new(Service::Secure, Arc::clone(&config));
+        old.connections = std::mem::take(&mut auth.connections);
+        old.connections.values_mut().next().unwrap().pid = Some(1000);
+        let poll = |sequence: u16, call: u32| {
+            let mut body = vec![0];
+            body.extend(pack(
+                &Request {
+                    protocol: PROTOCOL_FRIENDS,
+                    call,
+                    method: 10,
+                    parameters: vec![2, 1],
+                }
+                .encode(),
+            ));
+            packet(TYPE_DATA, sequence, body)
+        };
+        old.handle(peer(), &poll(2, 0x202), [0; 4]);
+        let mut new = Server::new(Service::Secure, config);
+        new.restore(&old.save()).unwrap();
+        let restored = Instant::now();
+        new.answer_polls_at = Some(restored + SILENT_AFTER_RESTORE);
+        new.handle(peer(), &poll(3, 0x203), [0; 4]);
+        new.tick(restored + SILENT_AFTER_RESTORE);
+        assert_eq!(new.answer_polls_at, None, "the check is done once");
+        assert_eq!(new.answer_open_polls(), 0);
+    }
+
+    #[test]
+    fn a_game_silent_after_a_restart_is_answered_once_the_wait_is_over() {
+        let config = config();
+        let mut auth = Server::new(Service::Authentication, Arc::clone(&config));
+        auth.handle(peer(), &packet(TYPE_CONNECT, 1, vec![9; 4]), [0; 4]);
+        let mut old = Server::new(Service::Secure, Arc::clone(&config));
+        old.connections = std::mem::take(&mut auth.connections);
+        let connection = old.connections.values_mut().next().unwrap();
+        connection.pid = Some(1000);
+        connection.last_call = Some(LastCall {
+            protocol: PROTOCOL_FRIENDS,
+            method: 10,
+            call: 0x202,
+            parameters: vec![2, 1],
+            at: Instant::now(),
+            restored: false,
+        });
+        let mut new = Server::new(Service::Secure, config);
+        new.restore(&old.save()).unwrap();
+        let restored = Instant::now();
+        new.answer_polls_at = Some(restored + SILENT_AFTER_RESTORE);
+        new.tick(restored);
+        assert!(new.answer_polls_at.is_some(), "not before the wait is over");
+        let sent = new.tick(restored + SILENT_AFTER_RESTORE);
+        assert_eq!(new.answer_polls_at, None);
+        let answers = sent
+            .iter()
+            .filter_map(|(_, datagram)| Packet::parse(datagram).ok())
+            .filter(|packet| packet.kind == TYPE_DATA)
+            .count();
+        assert_eq!(answers, 1);
     }
 
     #[test]
@@ -2052,6 +2249,7 @@ mod tests {
             call: 7,
             parameters: Vec::new(),
             at: Instant::now(),
+            restored: false,
         });
         let mut new = Server::new(Service::Secure, config);
         new.restore(&old.save()).unwrap();

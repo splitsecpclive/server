@@ -640,8 +640,11 @@ impl RaceTunnel {
     /// Where `pid` is signed in from. Without it they have no tunnel.
     pub fn set_player(&mut self, pid: u32, address: SocketAddr) {
         let mut table = self.table.lock().expect("tunnel lock");
-        table.players.insert(pid, address);
-        // They may have moved.
+        if table.players.insert(pid, address) == Some(address) {
+            return;
+        }
+        log_debug!("Race tunnel: PID {pid} is at {address}");
+        // They have moved.
         for (key, port) in &mut table.ports {
             if key.0 == pid {
                 port.seen = None;
@@ -760,6 +763,103 @@ impl RaceTunnel {
         let shared = Arc::clone(&self.table);
         thread::spawn(move || forward(receiver, shared, key, number));
         Ok(())
+    }
+}
+
+impl RaceTunnel {
+    /// The signed-in players it knows, and where from.
+    pub fn players(&self) -> Vec<(u32, SocketAddr)> {
+        let table = self.table.lock().expect("tunnel lock");
+        let mut players: Vec<_> = table.players.iter().map(|(&pid, &a)| (pid, a)).collect();
+        players.sort_unstable();
+        players
+    }
+
+    /// The sessions (lobby launches) it is recording.
+    pub fn sessions(&self) -> Vec<i64> {
+        let table = self.table.lock().expect("tunnel lock");
+        let mut sessions: Vec<i64> = table.matches.values().map(|m| m.session).collect();
+        sessions.sort_unstable();
+        sessions.dedup();
+        sessions
+    }
+
+    /// When the race still under way will count as over (`RACE_END_GAP`
+    /// after its last car update, if nothing more comes); `None` when no car
+    /// is racing. For a stop that waits for races to finish.
+    pub fn racing_until(&self) -> Option<Instant> {
+        let table = self.table.lock().expect("tunnel lock");
+        let now = Instant::now();
+        table
+            .matches
+            .values()
+            .filter(|m| m.cars > 0 && !m.ended)
+            .map(|m| m.last_cars + RACE_END_GAP)
+            .filter(|&until| until > now)
+            .max()
+    }
+}
+
+/// What the lobby asks of a race tunnel: the one in this process, or the
+/// tunnels process over its control connection (`tunnelcontrol.rs`).
+pub trait RaceTunnels: Send {
+    fn ip(&self) -> Ipv4Addr;
+    fn set_player(&mut self, pid: u32, address: SocketAddr);
+    fn forget(&mut self, pid: u32);
+    fn port(&mut self, viewer: u32, target: u32) -> io::Result<u16>;
+    fn target(&mut self, viewer: u32, number: u16) -> Option<u32>;
+    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo);
+    fn add_player(&mut self, session: i64, pid: u32);
+    fn end_match(&mut self, session: i64);
+    /// Ports in use, when this process can count them.
+    fn ports(&self) -> Option<usize>;
+    /// What to keep in the lobby's saved state across its restart.
+    fn save(&self) -> Vec<u8>;
+    fn restore(&mut self, data: &[u8]) -> Option<()>;
+    /// Called when the lobby stops: a tunnel in this process ends its matches
+    /// with it; a separate one goes on.
+    fn lobby_stopping(&mut self);
+    /// Called once the lobby has restored its state, to bring a separate
+    /// tunnels process in step at once.
+    fn connect(&mut self) {}
+}
+
+impl RaceTunnels for RaceTunnel {
+    fn ip(&self) -> Ipv4Addr {
+        RaceTunnel::ip(self)
+    }
+    fn set_player(&mut self, pid: u32, address: SocketAddr) {
+        RaceTunnel::set_player(self, pid, address);
+    }
+    fn forget(&mut self, pid: u32) {
+        RaceTunnel::forget(self, pid);
+    }
+    fn port(&mut self, viewer: u32, target: u32) -> io::Result<u16> {
+        RaceTunnel::port(self, viewer, target)
+    }
+    fn target(&mut self, viewer: u32, number: u16) -> Option<u32> {
+        RaceTunnel::target(self, viewer, number)
+    }
+    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo) {
+        RaceTunnel::start_match(self, id, participants, info);
+    }
+    fn add_player(&mut self, session: i64, pid: u32) {
+        RaceTunnel::add_player(self, session, pid);
+    }
+    fn end_match(&mut self, session: i64) {
+        RaceTunnel::end_match(self, session);
+    }
+    fn ports(&self) -> Option<usize> {
+        Some(RaceTunnel::ports(self))
+    }
+    fn save(&self) -> Vec<u8> {
+        RaceTunnel::save(self)
+    }
+    fn restore(&mut self, data: &[u8]) -> Option<()> {
+        RaceTunnel::restore(self, data)
+    }
+    fn lobby_stopping(&mut self) {
+        self.finish_matches();
     }
 }
 

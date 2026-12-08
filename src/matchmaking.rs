@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::accounts::Accounts;
 use crate::metrics;
-use crate::racetunnel::RaceTunnel;
+use crate::racetunnel::RaceTunnels;
 use crate::rmc::{Reader, Writer};
 use crate::stats::ModeCounts;
 use crate::tunnel::{virtual_address, VirtualAddress};
@@ -185,7 +185,7 @@ pub struct Matchmaking {
     invitations: Vec<Invitation>,
     names: HashMap<u32, String>,
     /// Set to send players' traffic to each other through us.
-    pub race_tunnel: Option<RaceTunnel>,
+    pub race_tunnel: Option<Box<dyn RaceTunnels>>,
     /// Who accepted whom, stored both ways.
     friendships: HashSet<(u32, u32)>,
     /// (who blocked, whom), as kept in the database. Everybody else is a friend.
@@ -297,7 +297,7 @@ impl Matchmaking {
         for (&pid, &(vip, ip)) in &self.tunnelled {
             w = w.u32(pid).bytes(&vip).string(&ip.to_string());
         }
-        let tunnel = self.race_tunnel.as_ref().map(RaceTunnel::save);
+        let tunnel = self.race_tunnel.as_ref().map(|tunnel| tunnel.save());
         w.buffer(&tunnel.unwrap_or_default()).0
     }
 
@@ -337,7 +337,11 @@ impl Matchmaking {
         }
         let saved = r.buffer()?;
         if let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| !saved.is_empty()) {
-            tunnel.restore(saved)?;
+            // Saved by a server whose tunnel ran in another form (in this
+            // process, or a separate one): the lobbies and sessions still count.
+            if tunnel.restore(saved).is_none() {
+                log_warn!("Race tunnel: its saved part is of another kind; starting it empty");
+            }
         }
         Some(())
     }
@@ -384,7 +388,7 @@ impl Matchmaking {
     /// For NAT traversal: `pid` wants these stations to probe it. Returns the
     /// URL they should probe and who they are.
     pub fn probe(&mut self, pid: u32, targets: &[String]) -> Option<(String, Vec<u32>)> {
-        if let Some(tunnel) = &self.race_tunnel {
+        if let Some(tunnel) = &mut self.race_tunnel {
             // The targets are our ports. A probe goes to one player at a time,
             // so that its URL can be the one meant for them.
             let ip = tunnel.ip().to_string();
@@ -888,8 +892,10 @@ impl Matchmaking {
             .sum();
         metrics::set("splitsecpc_lobbies", "", self.gatherings.len());
         metrics::set("splitsecpc_lobby_players", "", players);
-        let ports = self.race_tunnel.as_ref().map_or(0, RaceTunnel::ports);
-        metrics::set("splitsecpc_race_tunnel_ports", "", ports);
+        // A separate tunnels process reports its own.
+        if let Some(ports) = self.race_tunnel.as_ref().and_then(|tunnel| tunnel.ports()) {
+            metrics::set("splitsecpc_race_tunnel_ports", "", ports);
+        }
     }
 
     /// Whether the player shares a gathering with somebody else.

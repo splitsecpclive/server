@@ -18,6 +18,7 @@ use crate::accounts::{AccountError, Accounts, Database, MatchRow, NowRow};
 use crate::replay;
 use crate::server::Config;
 use crate::stats::ModeCounts;
+use crate::tunnel::{virtual_address, VirtualAddress};
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
@@ -284,6 +285,16 @@ fn account_error(cause: AccountError) -> (u16, String) {
     }
 }
 
+/// A patched game in a tunnel-pair query: `10.254.x.y/real-ip`.
+fn tunnelled_game(query: &str, key: &str) -> Option<(VirtualAddress, std::net::IpAddr)> {
+    let value = query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })?;
+    let (virtual_ip, ip) = value.split_once('/')?;
+    Some((virtual_address(virtual_ip)?, ip.parse().ok()?))
+}
+
 fn user_id(query: &str) -> Option<i64> {
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
@@ -314,6 +325,22 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 200,
                 &serde_json::json!({ "lobbies": lobbies, "players": players }),
             )
+        }
+        // For a separate tunnels process: may these two patched games talk?
+        ("GET", ["api", "v1", "tunnel-pair"]) => {
+            let (Some(a), Some(b)) = (
+                tunnelled_game(&request.query, "a"),
+                tunnelled_game(&request.query, "b"),
+            ) else {
+                return error(400, "invalid", "a and b are required");
+            };
+            let pair = state
+                .config
+                .matchmaking
+                .lock()
+                .expect("matchmaking lock")
+                .tunnel_pair(a, b);
+            json(200, &serde_json::json!({ "pair": pair }))
         }
         ("POST", ["api", "v1", "shutdown"]) => {
             log_info!("API: asked to stop and save");

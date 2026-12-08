@@ -14,6 +14,8 @@ mod roads;
 mod server;
 mod stats;
 mod tunnel;
+mod tunnelcontrol;
+mod tunnels;
 
 // The protocol code lives in `protocol/` and is shared with the tray app.
 pub use splitsecpclive_protocol::{crypto, describe, is_transient, prudp, relay, rmc};
@@ -25,6 +27,10 @@ const DEFAULT_PORT: u16 = 31120;
 
 const USAGE: &str = "Usage:
   splitsecpclive server [listen]          default: 0.0.0.0:31120
+  splitsecpclive tunnels                  both tunnels in their own process, so
+                                          races outlive a server restart (see
+                                          src/tunnels.rs for its environment)
+  splitsecpclive tunnels stop             ask it to stop after its races
   splitsecpclive relay <remote> [listen]  default: 127.0.0.1:31120
   splitsecpclive account <username> [-]   create or reset a game password;
                                           with -, read it from standard input
@@ -50,7 +56,11 @@ Environment:
   SPLITSECPC_API       host:port for the website's private API (default: off)
   SPLITSECPC_API_TOKEN the token that API requires (unset means off)
   SPLITSECPC_LOG       error, warn, info or debug (default: warn; debug in
-                       debug builds)";
+                       debug builds)
+  SPLITSECPC_TUNNELS   host:port of a tunnels process's control listener: the
+                       server then leaves both tunnels to it (default: off)
+  SPLITSECPC_TUNNELS_TOKEN
+                       the token both sides share for that";
 
 /// Parses a hex string, as used by the captures and the tests.
 fn hex(data: &[u8]) -> String {
@@ -92,6 +102,12 @@ fn server(listen: &str) -> io::Result<()> {
         &database_url(),
         &env("SPLITSECPC_ADDRESS", "127.0.0.1"),
     )
+}
+
+/// Asks the tunnels process at `SPLITSECPC_TUNNELS` to stop after its races.
+fn tunnels_stop() -> io::Result<()> {
+    let address = env("SPLITSECPC_TUNNELS", "127.0.0.1:9466");
+    tunnelcontrol::request_shutdown(&address, &server::tunnels_token()?)
 }
 
 /// Writes a replay's decoded car frames as CSV, for track work. No packet,
@@ -179,6 +195,8 @@ fn main() -> ExitCode {
         ["migrate"] => migrate::run(&database_url()).map_err(io::Error::other),
         ["server"] => server(&format!("0.0.0.0:{DEFAULT_PORT}")),
         ["server", listen] => server(listen),
+        ["tunnels"] => tunnels::run(&database_url()),
+        ["tunnels", "stop"] => tunnels_stop(),
         ["relay", remote] => relay::run(&format!("127.0.0.1:{DEFAULT_PORT}"), remote),
         ["relay", remote, listen] => relay::run(listen, remote),
         ["replay", file] => replay_csv(file, None),

@@ -101,9 +101,11 @@ Optional switches, each enabled by setting it to `1`:
 
 With both on, two games patched with Back on Air signed in automatically and joined a private lobby. The tunnel carried traffic only briefly before the games connected directly, so a race through it is untested.
 
-Stop the server with Ctrl+C, `SIGTERM`, or `POST /api/v1/shutdown` (with the API token) and it saves its sessions and lobbies to the database; started again within five minutes, it carries on with them, including public lobbies and their stand-in. Restart between races: a game that was in a race during the restart can freeze when it leaves it, and then sends the server no calls at all. A server that is killed or crashes loses the state, and signed-in games hang until closed.
+Stop the server with Ctrl+C, `SIGTERM`, or `POST /api/v1/shutdown` (with the API token) and it saves its sessions and lobbies to the database; started again within five minutes, it carries on with them, including public lobbies and their stand-in. Games in a lobby carried on through a stop of about 6 seconds; a race through a restart has not been tried since a fix for games that stopped sending afterwards. A server that is killed or crashes loses the state, and signed-in games hang until closed.
 
 **Race tunnel for unpatched games:** players normally send race traffic directly to each other. Set `SPLITSECPC_RACE_TUNNEL` to the server's IPv4 address, as players reach it, to carry that traffic through the server instead, on UDP ports `31200` to `32767`, which must be reachable. It only sends to the addresses players are signed in from, frees ports when they leave and limits each port's rate. It also watches what passes, without dropping or changing it: power plays, wrecks and takedowns are counted in the metrics, and traffic unlike any seen from a game is counted and logged (see `docs/race-protocol.md`; not yet run against a live game). A two-player race between different networks has worked. The server must see players' real IP addresses.
+
+**Tunnels in their own process:** `splitsecpclive tunnels` runs both tunnels (the race tunnel, and the patched-game tunnel with `SPLITSECPC_TUNNEL=1`) apart from the lobby server, so the lobby server can be restarted or deployed while races go on. Start the lobby server with `SPLITSECPC_TUNNELS` set to the tunnels' control address and both with the same `SPLITSECPC_TUNNELS_TOKEN`; the lobby tells the tunnels who is signed in and which matches run, and sends the whole list again whenever it connects, so either can restart. The tunnels process takes `SPLITSECPC_RACE_TUNNEL`, `SPLITSECPC_REPLAY_DIR`, `SPLITSECPC_METRICS` and the database like the server, plus `SPLITSECPC_TUNNELS_CONTROL` (where to listen, default `0.0.0.0:9466`; keep it private), `SPLITSECPC_TUNNEL_LISTEN` (default `0.0.0.0:31122`), and `SPLITSECPC_LOBBY_API` with `SPLITSECPC_API_TOKEN` (the lobby's API, which says whether two patched games may talk). On `SIGTERM` it waits until no race has sent anything for 20 s, at most `SPLITSECPC_TUNNELS_DRAIN` seconds (default 600), then saves and exits; `splitsecpclive tunnels stop` asks the same (for Windows). Without `SPLITSECPC_TUNNELS` the server runs the tunnels itself, as before. Tried locally with two games in a lobby; not yet with a race or deployed.
 
 Set `SPLITSECPC_RACE_PORTS` to how many of those ports the deployment exposes, so the statistics page can show the capacity: one player per seven ports, since a full eight-player lobby needs seven tunnels per player. For example, `1568` ports are 224 players. Unset or zero means the capacity is unknown.
 
@@ -118,6 +120,8 @@ splitsecpclive server [listen]          default: 0.0.0.0:31120
 splitsecpclive relay <remote> [listen]  default: 127.0.0.1:31120
 splitsecpclive account <username> [-]   with -, reads the password from standard input
 splitsecpclive migrate                  create or update the game database
+splitsecpclive tunnels                  run the tunnels apart from the server
+splitsecpclive tunnels stop             ask them to stop once races have ended
 ```
 
 The server uses two UDP ports: the one given (authentication) and the next one up (secure server), so `31120` and `31121` by default. The relay forwards both.

@@ -281,6 +281,10 @@ fn automatic_tag(name: &str) -> Option<&str> {
         .then_some(tag)
 }
 
+/// `server_state` rows: the lobby server's, and a separate tunnels process's.
+pub const LOBBY_STATE: i32 = 1;
+pub const TUNNELS_STATE: i32 = 2;
+
 pub struct Database {
     url: String,
     client: Mutex<Client>,
@@ -345,11 +349,16 @@ impl Database {
 
     /// Keeps the server's state for its next start.
     pub fn save_state(&self, data: &[u8]) -> Result<(), postgres::Error> {
+        self.save_state_as(LOBBY_STATE, data)
+    }
+
+    /// One row per process that carries state over a restart.
+    pub fn save_state_as(&self, id: i32, data: &[u8]) -> Result<(), postgres::Error> {
         let mut client = self.client.lock().expect("database lock");
         client.execute(
-            "INSERT INTO server_state (id, data, saved_at) VALUES (1, $1, LOCALTIMESTAMP)
+            "INSERT INTO server_state (id, data, saved_at) VALUES ($1, $2, LOCALTIMESTAMP)
              ON CONFLICT (id) DO UPDATE SET data = excluded.data, saved_at = excluded.saved_at",
-            &[&data],
+            &[&id, &data],
         )?;
         Ok(())
     }
@@ -357,11 +366,15 @@ impl Database {
     /// Removes the saved state, returning it if it is recent enough for games
     /// to still be waiting.
     pub fn take_state(&self) -> Result<Option<Vec<u8>>, postgres::Error> {
+        self.take_state_as(LOBBY_STATE)
+    }
+
+    pub fn take_state_as(&self, id: i32) -> Result<Option<Vec<u8>>, postgres::Error> {
         let mut client = self.client.lock().expect("database lock");
         let row = client.query_opt(
-            "DELETE FROM server_state WHERE id = 1
+            "DELETE FROM server_state WHERE id = $1
              RETURNING data, saved_at > LOCALTIMESTAMP - interval '5 minutes'",
-            &[],
+            &[&id],
         )?;
         Ok(row.filter(|row| row.get(1)).map(|row| row.get(0)))
     }

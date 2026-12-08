@@ -1,0 +1,625 @@
+//! The control connection between the lobby server and a tunnels process
+//! (`tunnels.rs`), so that the tunnels, and the races they carry, outlive a
+//! restart of the lobby server.
+//!
+//! One TCP connection, opened by the lobby. Every frame is a little-endian
+//! `u32` length and that many bytes. The lobby first sends a greeting with
+//! the shared token, then a snapshot of what it knows (who is signed in from
+//! where, which sessions are recording); after that, one request frame gets
+//! one answer frame.
+//!
+//! The lobby keeps that snapshot itself and sends it again on every new
+//! connection, so whichever side restarted, the tunnels end up agreeing with
+//! the lobby: a player it no longer knows loses their ports, a session it no
+//! longer knows is ended. The snapshot is part of the lobby's saved state, so
+//! a lobby restart keeps it. A session the tunnels do not know is never
+//! started from a snapshot: it may be one they already finished, and starting
+//! it again would overwrite its replay file.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::racetunnel::{MatchInfo, RaceTunnel, RaceTunnels};
+use crate::rmc::{Reader, Writer};
+
+const GREETING: &[u8] = b"SSTC\x01";
+const MAX_FRAME: usize = 1 << 20;
+/// The lobby holds its lock while it asks, so it never waits long.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a failed connection, calls fail at once for this long.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+const SYNC: u8 = 1;
+const SET_PLAYER: u8 = 2;
+const FORGET: u8 = 3;
+const PORT: u8 = 4;
+const TARGET: u8 = 5;
+const START_MATCH: u8 = 6;
+const ADD_PLAYER: u8 = 7;
+const END_MATCH: u8 = 8;
+const SHUTDOWN: u8 = 9;
+
+fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too long"));
+    }
+    let mut frame = vec![0; length];
+    stream.read_exact(&mut frame)?;
+    Ok(frame)
+}
+
+fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> io::Result<()> {
+    let mut out = (frame.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(frame);
+    stream.write_all(&out)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "malformed control frame")
+}
+
+fn write_i64(w: Writer, value: i64) -> Writer {
+    w.bytes(&value.to_le_bytes())
+}
+
+fn read_i64(r: &mut Reader) -> Option<i64> {
+    Some(i64::from_le_bytes(r.bytes(8)?.try_into().ok()?))
+}
+
+fn write_info(w: Writer, info: &MatchInfo) -> Writer {
+    w.u32(info.lobby)
+        .u32(info.host)
+        .u8(info.mode.unwrap_or(u8::MAX))
+        .u8(info.visibility.unwrap_or(u8::MAX))
+}
+
+fn read_info(r: &mut Reader) -> Option<MatchInfo> {
+    Some(MatchInfo {
+        lobby: r.u32()?,
+        host: r.u32()?,
+        mode: Some(r.u8()?).filter(|&mode| mode != u8::MAX),
+        visibility: Some(r.u8()?).filter(|&visibility| visibility != u8::MAX),
+    })
+}
+
+fn write_pids(w: Writer, pids: &[u32]) -> Writer {
+    pids.iter()
+        .fold(w.u32(pids.len() as u32), |w, &pid| w.u32(pid))
+}
+
+fn read_pids(r: &mut Reader) -> Option<Vec<u32>> {
+    let count = r.u32()?.min(64);
+    (0..count).map(|_| r.u32()).collect()
+}
+
+/// What the lobby has told the tunnels, to tell them again.
+#[derive(Default)]
+struct Snapshot {
+    players: BTreeMap<u32, SocketAddr>,
+    /// Sessions being recorded, with their players and lobby.
+    sessions: BTreeMap<i64, (Vec<u32>, MatchInfo)>,
+}
+
+impl Snapshot {
+    fn write(&self, w: Writer) -> Writer {
+        let mut w = w.u32(self.players.len() as u32);
+        for (&pid, address) in &self.players {
+            w = w.u32(pid).string(&address.to_string());
+        }
+        w = w.u32(self.sessions.len() as u32);
+        for (&id, (pids, info)) in &self.sessions {
+            w = write_info(write_pids(write_i64(w, id), pids), info);
+        }
+        w
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        let mut snapshot = Snapshot::default();
+        for _ in 0..r.u32()? {
+            let pid = r.u32()?;
+            snapshot.players.insert(pid, r.string()?.parse().ok()?);
+        }
+        for _ in 0..r.u32()? {
+            let id = read_i64(r)?;
+            let pids = read_pids(r)?;
+            snapshot.sessions.insert(id, (pids, read_info(r)?));
+        }
+        Some(snapshot)
+    }
+}
+
+/// The lobby's side: a race tunnel in another process.
+pub struct RemoteTunnels {
+    address: String,
+    token: String,
+    ip: Ipv4Addr,
+    stream: Option<TcpStream>,
+    failed_at: Option<Instant>,
+    snapshot: Snapshot,
+    /// Not before `connect_now`: while the lobby restores itself, what it
+    /// tells only goes into the snapshot, so the first one sent is whole.
+    ready: bool,
+}
+
+impl RemoteTunnels {
+    /// `address` is the tunnels' control listener (`host:port`); `ip` the
+    /// address players are told to send their race traffic to.
+    pub fn new(address: String, token: String, ip: Ipv4Addr) -> Self {
+        RemoteTunnels {
+            address,
+            token,
+            ip,
+            stream: None,
+            failed_at: None,
+            snapshot: Snapshot::default(),
+            ready: false,
+        }
+    }
+
+    /// Connects and syncs now rather than on the first call, so that what a
+    /// restart changed reaches the tunnels at once.
+    pub fn connect_now(&mut self) {
+        self.ready = true;
+        if self.call(&[]).is_some() {
+            log_info!("Tunnels: connected to {}", self.address);
+        }
+    }
+
+    /// Connects and greets; with `sync`, also sends the snapshot, which is
+    /// what the tunnels will then believe. Only the lobby may sync.
+    fn open(&self, sync: bool) -> io::Result<TcpStream> {
+        let address = self
+            .address
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::other("the tunnels address does not resolve"))?;
+        let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+        stream.set_write_timeout(Some(ANSWER_TIMEOUT))?;
+        let greeting = Writer::default().bytes(GREETING).string(&self.token).0;
+        write_frame(&mut stream, &greeting)?;
+        if read_frame(&mut stream)? != [1] {
+            return Err(io::Error::other("the tunnels refused the token"));
+        }
+        if sync {
+            let snapshot = self.snapshot.write(Writer::default().u8(SYNC)).0;
+            write_frame(&mut stream, &snapshot)?;
+            read_frame(&mut stream)?;
+        }
+        Ok(stream)
+    }
+
+    /// Sends one request and returns its answer; `None` while the tunnels
+    /// cannot be reached. An empty request only connects.
+    fn call(&mut self, request: &[u8]) -> Option<Vec<u8>> {
+        if !self.ready {
+            return None;
+        }
+        if self.stream.is_none() {
+            if self.failed_at.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+                return None;
+            }
+            match self.open(true) {
+                Ok(stream) => {
+                    if self.failed_at.take().is_some() {
+                        log_info!("Tunnels: reconnected");
+                    }
+                    self.stream = Some(stream);
+                }
+                Err(error) => {
+                    if self.failed_at.is_none() {
+                        log_warn!("Tunnels: cannot reach {}: {error}", self.address);
+                    }
+                    self.failed_at = Some(Instant::now());
+                    return None;
+                }
+            }
+        }
+        if request.is_empty() {
+            return Some(Vec::new());
+        }
+        let stream = self.stream.as_mut()?;
+        match write_frame(stream, request).and_then(|()| read_frame(stream)) {
+            Ok(answer) => Some(answer),
+            Err(error) => {
+                log_warn!("Tunnels: connection lost: {error}");
+                self.stream = None;
+                self.failed_at = Some(Instant::now());
+                None
+            }
+        }
+    }
+}
+
+impl RaceTunnels for RemoteTunnels {
+    fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+
+    fn set_player(&mut self, pid: u32, address: SocketAddr) {
+        self.snapshot.players.insert(pid, address);
+        let request = Writer::default()
+            .u8(SET_PLAYER)
+            .u32(pid)
+            .string(&address.to_string());
+        self.call(&request.0);
+    }
+
+    fn forget(&mut self, pid: u32) {
+        self.snapshot.players.remove(&pid);
+        self.call(&Writer::default().u8(FORGET).u32(pid).0);
+    }
+
+    fn port(&mut self, viewer: u32, target: u32) -> io::Result<u16> {
+        let request = Writer::default().u8(PORT).u32(viewer).u32(target);
+        let answer = self
+            .call(&request.0)
+            .ok_or_else(|| io::Error::other("the tunnels cannot be reached"))?;
+        let mut r = Reader(&answer);
+        match r.u8() {
+            Some(1) => r.u16().ok_or_else(invalid),
+            Some(0) => Err(io::Error::other(r.string().unwrap_or_default())),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn target(&mut self, viewer: u32, number: u16) -> Option<u32> {
+        let request = Writer::default().u8(TARGET).u32(viewer).u16(number);
+        let answer = self.call(&request.0)?;
+        let mut r = Reader(&answer);
+        (r.u8()? == 1).then(|| r.u32())?
+    }
+
+    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo) {
+        self.snapshot
+            .sessions
+            .insert(id, (participants.to_vec(), info));
+        let w = write_i64(Writer::default().u8(START_MATCH), id);
+        self.call(&write_info(write_pids(w, participants), &info).0);
+    }
+
+    fn add_player(&mut self, session: i64, pid: u32) {
+        if let Some((pids, _)) = self.snapshot.sessions.get_mut(&session) {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        self.call(
+            &write_i64(Writer::default().u8(ADD_PLAYER), session)
+                .u32(pid)
+                .0,
+        );
+    }
+
+    fn end_match(&mut self, session: i64) {
+        self.snapshot.sessions.remove(&session);
+        self.call(&write_i64(Writer::default().u8(END_MATCH), session).0);
+    }
+
+    fn ports(&self) -> Option<usize> {
+        None
+    }
+
+    fn save(&self) -> Vec<u8> {
+        self.snapshot.write(Writer::default()).0
+    }
+
+    fn restore(&mut self, data: &[u8]) -> Option<()> {
+        self.snapshot = Snapshot::read(&mut Reader(data))?;
+        Some(())
+    }
+
+    fn lobby_stopping(&mut self) {}
+
+    fn connect(&mut self) {
+        self.connect_now();
+    }
+}
+
+/// Asks a tunnels process to stop (after its races), as `SIGTERM` would.
+/// It knows nothing of the lobby, so it never syncs.
+pub fn request_shutdown(address: &str, token: &str) -> io::Result<()> {
+    let remote = RemoteTunnels::new(address.into(), token.into(), Ipv4Addr::UNSPECIFIED);
+    let mut stream = remote.open(false)?;
+    write_frame(&mut stream, &[SHUTDOWN])?;
+    read_frame(&mut stream)?;
+    Ok(())
+}
+
+/// The tunnels' side: answers the lobby. `stop` is called on a shutdown
+/// request. Returns the address it listens on.
+pub fn serve(
+    listen: &str,
+    token: String,
+    tunnel: Arc<Mutex<RaceTunnel>>,
+    stop: Arc<dyn Fn() + Send + Sync>,
+) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(listen)?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let (token, tunnel, stop) = (token.clone(), Arc::clone(&tunnel), Arc::clone(&stop));
+            thread::spawn(move || {
+                if let Err(error) = answer(stream, &token, &tunnel, &*stop) {
+                    if error.kind() != io::ErrorKind::UnexpectedEof {
+                        log_warn!("Tunnels: control connection ended: {error}");
+                    }
+                }
+            });
+        }
+    });
+    Ok(address)
+}
+
+fn answer(
+    mut stream: TcpStream,
+    token: &str,
+    tunnel: &Mutex<RaceTunnel>,
+    stop: &dyn Fn(),
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    // A greeting must come at once; after it, the lobby may be idle for long.
+    stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+    let greeting = read_frame(&mut stream)?;
+    let mut r = Reader(&greeting);
+    let accepted = r.bytes(GREETING.len()) == Some(GREETING)
+        && r.string()
+            .is_some_and(|given| given.as_bytes() == token.as_bytes());
+    if !accepted {
+        log_warn!("Tunnels: refused a control connection with a wrong token");
+        return write_frame(&mut stream, &[0]);
+    }
+    write_frame(&mut stream, &[1])?;
+    stream.set_read_timeout(None)?;
+    loop {
+        let request = read_frame(&mut stream)?;
+        let mut r = Reader(&request);
+        let op = r.u8().ok_or_else(invalid)?;
+        if op == SHUTDOWN {
+            log_info!("Tunnels: asked to stop");
+            stop();
+            return write_frame(&mut stream, &[]);
+        }
+        let reply = {
+            let mut tunnel = tunnel.lock().expect("tunnels lock");
+            handle(op, &mut r, &mut tunnel).ok_or_else(invalid)?
+        };
+        write_frame(&mut stream, &reply)?;
+    }
+}
+
+/// One request; `None` if it is malformed.
+fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
+    let done = Vec::new();
+    match op {
+        SYNC => {
+            let snapshot = Snapshot::read(r)?;
+            sync(tunnel, &snapshot);
+            Some(done)
+        }
+        SET_PLAYER => {
+            let pid = r.u32()?;
+            tunnel.set_player(pid, r.string()?.parse().ok()?);
+            Some(done)
+        }
+        FORGET => {
+            tunnel.forget(r.u32()?);
+            ports_gauge(tunnel);
+            Some(done)
+        }
+        PORT => {
+            let (viewer, target) = (r.u32()?, r.u32()?);
+            let reply = match tunnel.port(viewer, target) {
+                Ok(port) => Writer::default().u8(1).u16(port),
+                Err(error) => Writer::default().u8(0).string(&error.to_string()),
+            };
+            ports_gauge(tunnel);
+            Some(reply.0)
+        }
+        TARGET => {
+            let (viewer, number) = (r.u32()?, r.u16()?);
+            Some(match tunnel.target(viewer, number) {
+                Some(pid) => Writer::default().u8(1).u32(pid).0,
+                None => vec![0],
+            })
+        }
+        START_MATCH => {
+            let id = read_i64(r)?;
+            let pids = read_pids(r)?;
+            tunnel.start_match(id, &pids, read_info(r)?);
+            Some(done)
+        }
+        ADD_PLAYER => {
+            let session = read_i64(r)?;
+            tunnel.add_player(session, r.u32()?);
+            Some(done)
+        }
+        END_MATCH => {
+            tunnel.end_match(read_i64(r)?);
+            Some(done)
+        }
+        _ => None,
+    }
+}
+
+fn ports_gauge(tunnel: &RaceTunnel) {
+    crate::metrics::set("splitsecpc_race_tunnel_ports", "", tunnel.ports());
+}
+
+/// Makes the tunnels agree with what the lobby knows.
+fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
+    let mut forgotten = 0;
+    for (pid, address) in tunnel.players() {
+        match snapshot.players.get(&pid) {
+            None => {
+                tunnel.forget(pid);
+                forgotten += 1;
+            }
+            // Setting a player again forgets where their ports saw them
+            // from, so only a move is passed on.
+            Some(&now) if now != address => tunnel.set_player(pid, now),
+            Some(_) => {}
+        }
+    }
+    let known: Vec<u32> = tunnel.players().into_iter().map(|(pid, _)| pid).collect();
+    for (&pid, &address) in &snapshot.players {
+        if !known.contains(&pid) {
+            tunnel.set_player(pid, address);
+        }
+    }
+    let running = tunnel.sessions();
+    for &session in &running {
+        if !snapshot.sessions.contains_key(&session) {
+            tunnel.end_match(session);
+        }
+    }
+    let unknown = snapshot
+        .sessions
+        .keys()
+        .filter(|id| !running.contains(id))
+        .count();
+    ports_gauge(tunnel);
+    log_info!(
+        "Tunnels: synced with the lobby: {} players ({forgotten} forgotten), {} sessions{}",
+        snapshot.players.len(),
+        snapshot.sessions.len(),
+        if unknown > 0 {
+            format!(", {unknown} unknown here and left unrecorded")
+        } else {
+            String::new()
+        }
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> MatchInfo {
+        MatchInfo {
+            lobby: 3,
+            host: 1000,
+            mode: Some(0),
+            visibility: None,
+        }
+    }
+
+    fn tunnels() -> (Arc<Mutex<RaceTunnel>>, String) {
+        // Ports from 40200 up, away from a server running on this machine.
+        let tunnel = Arc::new(Mutex::new(RaceTunnel::new(Ipv4Addr::LOCALHOST, 40200)));
+        let address = serve(
+            "127.0.0.1:0",
+            "secret".into(),
+            Arc::clone(&tunnel),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        (tunnel, address.to_string())
+    }
+
+    #[test]
+    fn the_lobby_drives_a_tunnels_process() {
+        let (tunnel, address) = tunnels();
+        let mut remote = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
+        remote.connect_now();
+        remote.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        remote.set_player(1001, "127.0.0.1:5001".parse().unwrap());
+        let port = remote.port(1000, 1001).unwrap();
+        assert_eq!(remote.target(1000, port), Some(1001));
+        assert_eq!(remote.target(1001, port), None);
+        remote.start_match(7, &[1000, 1001], info());
+        assert_eq!(tunnel.lock().unwrap().sessions(), [7]);
+        remote.end_match(7);
+        assert!(tunnel.lock().unwrap().sessions().is_empty());
+        remote.forget(1001);
+        assert_eq!(
+            tunnel.lock().unwrap().players(),
+            [(1000, "127.0.0.1:5000".parse().unwrap())]
+        );
+    }
+
+    #[test]
+    fn a_restarted_lobby_brings_the_tunnels_back_in_step() {
+        let (tunnel, address) = tunnels();
+        let mut before = RemoteTunnels::new(address.clone(), "secret".into(), Ipv4Addr::LOCALHOST);
+        before.connect_now();
+        before.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        before.set_player(1001, "127.0.0.1:5001".parse().unwrap());
+        before.start_match(8, &[1000, 1001], info());
+        let saved = before.save();
+        drop(before);
+        // While the lobby was down, nothing changed: the tunnels keep it all.
+        let mut after = RemoteTunnels::new(address.clone(), "secret".into(), Ipv4Addr::LOCALHOST);
+        after.restore(&saved).unwrap();
+        after.connect_now();
+        assert_eq!(tunnel.lock().unwrap().players().len(), 2);
+        assert_eq!(tunnel.lock().unwrap().sessions(), [8]);
+        // A lobby that lost its state takes the tunnels' along with it.
+        let mut fresh = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
+        fresh.connect_now();
+        assert!(tunnel.lock().unwrap().players().is_empty());
+        assert!(tunnel.lock().unwrap().sessions().is_empty());
+    }
+
+    #[test]
+    fn a_restoring_lobby_sends_its_whole_snapshot_first() {
+        let (tunnel, address) = tunnels();
+        let mut before = RemoteTunnels::new(address.clone(), "secret".into(), Ipv4Addr::LOCALHOST);
+        before.connect_now();
+        before.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        before.set_player(1001, "127.0.0.1:5001".parse().unwrap());
+        let port = before.port(1000, 1001).unwrap();
+        drop(before);
+        // A lobby whose saved snapshot lacked a player tells them again from
+        // its connections before it connects: nobody's ports are lost.
+        let mut after = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
+        after.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        assert_eq!(tunnel.lock().unwrap().players().len(), 2);
+        after.set_player(1001, "127.0.0.1:5001".parse().unwrap());
+        after.connect_now();
+        assert_eq!(after.port(1000, 1001).unwrap(), port);
+    }
+
+    #[test]
+    fn asking_to_stop_leaves_the_players_alone() {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tunnel = Arc::new(Mutex::new(RaceTunnel::new(Ipv4Addr::LOCALHOST, 40300)));
+        let flag = Arc::clone(&stopped);
+        let address = serve(
+            "127.0.0.1:0",
+            "secret".into(),
+            Arc::clone(&tunnel),
+            Arc::new(move || flag.store(true, std::sync::atomic::Ordering::Relaxed)),
+        )
+        .unwrap()
+        .to_string();
+        let mut lobby = RemoteTunnels::new(address.clone(), "secret".into(), Ipv4Addr::LOCALHOST);
+        lobby.connect_now();
+        lobby.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        request_shutdown(&address, "secret").unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(tunnel.lock().unwrap().players().len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_token_gets_nothing() {
+        let (tunnel, address) = tunnels();
+        let mut remote = RemoteTunnels::new(address, "guess".into(), Ipv4Addr::LOCALHOST);
+        remote.connect_now();
+        remote.set_player(1000, "127.0.0.1:5000".parse().unwrap());
+        assert!(remote.port(1000, 1000).is_err());
+        assert!(tunnel.lock().unwrap().players().is_empty());
+    }
+}

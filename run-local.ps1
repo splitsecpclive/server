@@ -7,24 +7,49 @@
 # is what lets two games on this machine race: without it a guest accepts an
 # invitation and then drops straight out of the lobby.
 #
-# Stop it with:   .\run-local.ps1 -Stop
-# That asks the running server over its API to save its sessions and lobbies
-# and exit, so the games carry on when it starts again. -Restart does that and
-# then starts it. A force-kill (Get-Process ... | Stop-Process -Force) loses the
-# lobbies. While players are online it refuses; -Force overrides that, but a
-# restart in the middle of a race can freeze the games when they leave it.
+# Two processes: the lobby server, and the tunnels (`splitsecpclive tunnels`,
+# both tunnels, recording the matches), so that restarting the lobby server
+# leaves races and game-to-game traffic running. A gap there of a few seconds
+# froze a guest when it left its lobby (2026-12-08). The tunnels are started
+# when they are not running and otherwise left alone.
+#
+# Stop the lobby server with:   .\run-local.ps1 -Stop
+# That asks it over its API to save its sessions and lobbies and exit, so the
+# games carry on when it starts again. -Restart does that and then starts it.
+# A force-kill (Get-Process ... | Stop-Process -Force) loses the lobbies.
+# While players are online it refuses; -Force overrides that.
+# -StopTunnels / -RestartTunnels do the same for the tunnels, which wait for
+# the races under way to end first (SPLITSECPC_TUNNELS_DRAIN, 10 minutes).
 # -NoStandin leaves the fake third player out, for a baseline with real players.
+# -NoPollAnswer skips answering, after a restart, the poll each game is
+# assumed to have sent while the server was down.
 # -DebugLog logs every packet and call (addresses included: local use only).
 #
-# It builds first, into target-next (the running exe locks target-fixed), and
-# only then stops the old server, copies the new exe over and starts it: a
-# game whose friends-list poll goes unanswered for 0.6 s freezes, so the gap
-# must be short. The new server also answers the poll each game most likely
-# sent while it was down.
-param([switch]$Restart, [switch]$Stop, [switch]$Force, [switch]$NoStandin, [switch]$DebugLog)
+# It builds first, into target-next (the running exes lock theirs), and only
+# then stops the old process, copies the new exe over and starts it: a game
+# whose friends-list poll goes unanswered for 0.6 s freezes, so the gap must be
+# short. The new server also answers the poll each game most likely sent while
+# it was down.
+param(
+    [switch]$Restart, [switch]$Stop, [switch]$Force,
+    [switch]$RestartTunnels, [switch]$StopTunnels,
+    [switch]$NoStandin, [switch]$DebugLog, [switch]$NoPollAnswer
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$serverExe = Join-Path $root 'target-fixed\debug\splitsecpclive.exe'
+# Each tunnels build gets its own name: Windows keeps an exe locked for a
+# moment after its process exits, which made copying over it fail.
+$tunnelsDir = Join-Path $root 'target-fixed\tunnels'
+$logs = Join-Path $env:TEMP 'ssr-inspect'
+
+# Shared by both processes, and by `tunnels stop`.
+$env:SPLITSECPC_DATABASE = 'host=127.0.0.1 port=5433 user=splitsecpclive dbname=splitsecpclive'
+$env:SPLITSECPC_RACE_TUNNEL = '192.168.3.30'
+$env:SPLITSECPC_TUNNELS = '127.0.0.1:9466'
+$env:SPLITSECPC_TUNNELS_TOKEN = 'test'
+$env:SPLITSECPC_LOG = if ($DebugLog) { 'debug' } else { 'info' }
 
 function Get-Status {
     try {
@@ -36,25 +61,36 @@ function Get-Status {
     }
 }
 
-# The dev server only: the tray app's process is called splitsecpclive too.
-function Get-DevServer {
-    $exe = Join-Path $root 'target-fixed\debug\splitsecpclive.exe'
+# By path: the tray app's process is called splitsecpclive too.
+function Get-DevProcess([string]$exe) {
     Get-Process -Name splitsecpclive -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
 }
 
-function Stop-Server {
-    if (-not (Get-DevServer)) {
+function Get-DevTunnels {
+    Get-Process -Name splitsecpclive -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and (Split-Path $_.Path) -eq $tunnelsDir }
+}
+
+function Test-PlayersOnline {
+    if ($Force) {
+        return $false
+    }
+    $status = Get-Status
+    if ($status -and $status.players -gt 0) {
+        # Write-Host: anything written to the output would become part of
+        # the return value, which the caller tests, and never be shown.
+        Write-Host "Refusing to stop: $(@($status.players).Count) player(s) online, $($status.lobbies) lobby/lobbies. Add -Force."
         return $true
     }
-    if (-not $Force) {
-        $status = Get-Status
-        if ($status -and $status.players -gt 0) {
-            # Write-Host: anything written to the output would become part of
-            # the return value, which the caller tests, and never be shown.
-            Write-Host "Refusing to stop: $(@($status.players).Count) player(s) online, $($status.lobbies) lobby/lobbies."
-            Write-Host 'A restart now can freeze them when they leave the race. Restart between sessions, or add -Force.'
-            return $false
-        }
+    return $false
+}
+
+function Stop-Server {
+    if (-not (Get-DevProcess $serverExe)) {
+        return $true
+    }
+    if (Test-PlayersOnline) {
+        return $false
     }
     try {
         Invoke-RestMethod -Method Post `
@@ -66,17 +102,34 @@ function Stop-Server {
         Write-Host 'The API did not answer; its lobbies cannot be saved.'
     }
     try {
-        Get-DevServer | Wait-Process -Timeout 10 -ErrorAction Stop
+        Get-DevProcess $serverExe | Wait-Process -Timeout 10 -ErrorAction Stop
     } catch {
         Write-Host 'The server did not stop; forcing it.'
-        Get-DevServer | Stop-Process -Force
-        Get-DevServer | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        Get-DevProcess $serverExe | Stop-Process -Force
+        Get-DevProcess $serverExe | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
     }
     return $true
 }
 
-if ($Stop) {
-    if (-not (Stop-Server)) {
+function Stop-Tunnels {
+    $running = Get-DevTunnels
+    if (-not $running) {
+        return $true
+    }
+    if (Test-PlayersOnline) {
+        return $false
+    }
+    & $running.Path tunnels stop | Out-Host
+    Write-Host 'Asked the tunnels to stop once the races under way have ended.'
+    $running | Wait-Process
+    return $true
+}
+
+if ($Stop -or $StopTunnels) {
+    if ($Stop -and -not (Stop-Server)) {
+        exit 1
+    }
+    if ($StopTunnels -and -not (Stop-Tunnels)) {
         exit 1
     }
     exit
@@ -87,30 +140,15 @@ cargo build --quiet
 $built = $LASTEXITCODE
 Remove-Item Env:CARGO_TARGET_DIR
 if ($built -ne 0) {
-    throw 'The build failed; the running server was left alone.'
+    throw 'The build failed; the running processes were left alone.'
 }
+$built = Join-Path $root 'target-next\debug\splitsecpclive.exe'
+New-Item -ItemType Directory -Force -Path $logs, (Split-Path $serverExe), $tunnelsDir | Out-Null
 
+# Start the database if it is not up; it is a portable install, not a service.
 # Postgres runs natively on Windows (no WSL, so it cannot idle out): the
 # portable 17 install in D:\Prog\PostgreSQL-17, on port 5433 so that it never
 # fights a WSL instance on 5432.
-$env:SPLITSECPC_DATABASE = 'host=127.0.0.1 port=5433 user=splitsecpclive dbname=splitsecpclive'
-$env:SPLITSECPC_API = '127.0.0.1:9470'
-$env:SPLITSECPC_API_TOKEN = 'test'
-$env:SPLITSECPC_ADDRESS = '192.168.3.30'
-$env:SPLITSECPC_REPLAY_DIR = Join-Path $env:TEMP 'ssr-inspect\replays'
-$env:SPLITSECPC_RACE_TUNNEL = '192.168.3.30'
-$env:SPLITSECPC_NOTIFICATIONS = '1'
-$env:SPLITSECPC_LOG = if ($DebugLog) { 'debug' } else { 'info' }
-if ($NoStandin) {
-    Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
-} else {
-    $env:SPLITSECPC_STANDIN = 'Stand-in'
-}
-
-$logs = Join-Path $env:TEMP 'ssr-inspect'
-New-Item -ItemType Directory -Force -Path $logs, $env:SPLITSECPC_REPLAY_DIR | Out-Null
-
-# Start the database if it is not up; it is a portable install, not a service.
 function Test-Port([int]$port) {
     $client = New-Object Net.Sockets.TcpClient
     try { $client.Connect('127.0.0.1', $port); $true } catch { $false } finally { $client.Dispose() }
@@ -125,19 +163,56 @@ if (-not (Test-Port 5433)) {
     'Started the game database on port 5433.'
 }
 
+# The tunnels: replays, and the lobby API for patched-game pairs.
+if ($RestartTunnels -and -not (Stop-Tunnels)) {
+    exit 1
+}
+if (-not (Get-DevTunnels)) {
+    Get-ChildItem $tunnelsDir -Filter '*.exe' | Remove-Item -ErrorAction SilentlyContinue
+    $tunnelsExe = Join-Path $tunnelsDir ('splitsecpclive-{0}.exe' -f (Get-Date -Format 'yyyyMMddHHmmss'))
+    Copy-Item $built $tunnelsExe
+    # Keep the last run's log: it says what a stop waited for.
+    $log = Join-Path $logs 'tunnels.log'
+    if (Test-Path $log) { Copy-Item $log (Join-Path $logs 'tunnels.prev.log') -Force }
+    $env:SPLITSECPC_TUNNELS_CONTROL = '127.0.0.1:9466'
+    $env:SPLITSECPC_REPLAY_DIR = Join-Path $logs 'replays'
+    $env:SPLITSECPC_LOBBY_API = '127.0.0.1:9470'
+    $env:SPLITSECPC_API_TOKEN = 'test'
+    $env:SPLITSECPC_METRICS = '127.0.0.1:9467'
+    New-Item -ItemType Directory -Force -Path $env:SPLITSECPC_REPLAY_DIR | Out-Null
+    Start-Process -FilePath $tunnelsExe -ArgumentList 'tunnels' `
+        -WorkingDirectory $root -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs 'tunnels.log') `
+        -RedirectStandardError (Join-Path $logs 'tunnels.err.log')
+    # The lobby server, started from this session, must not inherit them.
+    'SPLITSECPC_TUNNELS_CONTROL', 'SPLITSECPC_REPLAY_DIR', 'SPLITSECPC_LOBBY_API', 'SPLITSECPC_METRICS' |
+        ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+    'Started the tunnels (metrics on 127.0.0.1:9467).'
+}
+
+# The lobby server.
+$env:SPLITSECPC_API = '127.0.0.1:9470'
+$env:SPLITSECPC_API_TOKEN = 'test'
+$env:SPLITSECPC_ADDRESS = '192.168.3.30'
+$env:SPLITSECPC_NOTIFICATIONS = '1'
+if ($NoStandin) {
+    Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
+} else {
+    $env:SPLITSECPC_STANDIN = 'Stand-in'
+}
+if ($NoPollAnswer) {
+    $env:SPLITSECPC_NO_POLL_ANSWER = '1'
+} else {
+    Remove-Item Env:SPLITSECPC_NO_POLL_ANSWER -ErrorAction SilentlyContinue
+}
 if ($Restart -and -not (Stop-Server)) {
     exit 1
 }
-$exe = Join-Path $root 'target-fixed\debug\splitsecpclive.exe'
-New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null
-Copy-Item (Join-Path $root 'target-next\debug\splitsecpclive.exe') $exe -Force
-Start-Process `
-    -FilePath (Join-Path $root 'target-fixed\debug\splitsecpclive.exe') `
-    -ArgumentList 'server', '0.0.0.0:31120' `
-    -WorkingDirectory $root `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput (Join-Path $logs 'server-fixed.log') `
-    -RedirectStandardError (Join-Path $logs 'server-fixed.err.log')
-
-Start-Sleep -Seconds 3
-Get-Content (Join-Path $logs 'server-fixed.log') -TotalCount 4
+if (-not (Get-DevProcess $serverExe)) {
+    Copy-Item $built $serverExe -Force
+    Start-Process -FilePath $serverExe -ArgumentList 'server', '0.0.0.0:31120' `
+        -WorkingDirectory $root -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs 'server-fixed.log') `
+        -RedirectStandardError (Join-Path $logs 'server-fixed.err.log')
+    'Started the lobby server.'
+}
