@@ -266,6 +266,49 @@ struct ReplayCarView {
     driver: Option<u32>,
     /// Known to be an AI car.
     ai: bool,
+    /// An AI car's driver, as the games picked them (`aidrivers`); absent when
+    /// the race's seed, difficulty or a player's car was not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'static str>,
+}
+
+/// The AI drivers' names by car number. The AI slots come after the players'
+/// and take the picks in order (verified against the game's memory,
+/// 2026-12-08), so car number `players + n` is pick `n`.
+fn ai_names(
+    row: &crate::accounts::ReplayRow,
+    cars: &[replay::Car],
+) -> std::collections::HashMap<u8, &'static str> {
+    let mut names = std::collections::HashMap::new();
+    let (Some(seed), Some(difficulty)) = (row.ai_seed, row.difficulty) else {
+        return names;
+    };
+    let Some(models) = row
+        .players
+        .iter()
+        .map(|player| player.car.as_deref())
+        .collect::<Option<Vec<&str>>>()
+    else {
+        return names;
+    };
+    let Some(picks) = crate::aidrivers::pick(&models, difficulty, seed) else {
+        return names;
+    };
+    let players = cars.iter().filter(|car| !car.ai).count();
+    // Only when the numbering came from the slots: the players' cars first.
+    if players != models.len()
+        || cars
+            .iter()
+            .any(|car| car.ai != (usize::from(car.number) >= players))
+    {
+        return names;
+    }
+    for car in cars.iter().filter(|car| car.ai) {
+        if let Some(driver) = picks.get(usize::from(car.number) - players) {
+            names.insert(car.number, driver.name);
+        }
+    }
+    names
 }
 
 #[derive(Serialize)]
@@ -620,75 +663,79 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 .unwrap_or(replay::DEFAULT_CELL)
                 .clamp(0.0, 100_000.0);
             match replay::read_with_cell(&path, cell) {
-                Ok(replay) => json(
-                    200,
-                    &ReplayView {
-                        id,
-                        cell,
-                        track: row.track,
-                        players: row
-                            .players
-                            .into_iter()
-                            .map(|player| MatchPlayerView {
-                                pid: player.pid,
-                                name: player.name,
-                                car: player.car,
-                            })
-                            .collect(),
-                        frames: replay
-                            .frames
-                            .into_iter()
-                            .map(|frame| ReplayFrameView {
-                                t: frame.time_ms,
-                                sender: frame.sender,
-                                car: frame.object,
-                                x: frame.position[0],
-                                y: frame.position[1],
-                                z: frame.position[2],
-                                steering: frame.steering,
-                                place: frame.place,
-                                extra: frame.extra,
-                            })
-                            .collect(),
-                        events: replay
-                            .events
-                            .into_iter()
-                            .map(|event| {
-                                let (kind, car, by) = match event.event {
-                                    crate::raceprotocol::RaceEvent::PowerPlay { car } => {
-                                        ("powerplay", car, None)
+                Ok(replay) => {
+                    let names = ai_names(&row, &replay.cars);
+                    json(
+                        200,
+                        &ReplayView {
+                            id,
+                            cell,
+                            track: row.track,
+                            players: row
+                                .players
+                                .into_iter()
+                                .map(|player| MatchPlayerView {
+                                    pid: player.pid,
+                                    name: player.name,
+                                    car: player.car,
+                                })
+                                .collect(),
+                            frames: replay
+                                .frames
+                                .into_iter()
+                                .map(|frame| ReplayFrameView {
+                                    t: frame.time_ms,
+                                    sender: frame.sender,
+                                    car: frame.object,
+                                    x: frame.position[0],
+                                    y: frame.position[1],
+                                    z: frame.position[2],
+                                    steering: frame.steering,
+                                    place: frame.place,
+                                    extra: frame.extra,
+                                })
+                                .collect(),
+                            events: replay
+                                .events
+                                .into_iter()
+                                .map(|event| {
+                                    let (kind, car, by) = match event.event {
+                                        crate::raceprotocol::RaceEvent::PowerPlay { car } => {
+                                            ("powerplay", car, None)
+                                        }
+                                        crate::raceprotocol::RaceEvent::Wreck { car } => {
+                                            ("wreck", car, None)
+                                        }
+                                        crate::raceprotocol::RaceEvent::Reset { car } => {
+                                            ("reset", car, None)
+                                        }
+                                        crate::raceprotocol::RaceEvent::Takedown { by, car } => {
+                                            ("takedown", car, Some(by))
+                                        }
+                                    };
+                                    ReplayEventView {
+                                        t: event.time_ms,
+                                        kind,
+                                        car,
+                                        by,
                                     }
-                                    crate::raceprotocol::RaceEvent::Wreck { car } => {
-                                        ("wreck", car, None)
-                                    }
-                                    crate::raceprotocol::RaceEvent::Reset { car } => {
-                                        ("reset", car, None)
-                                    }
-                                    crate::raceprotocol::RaceEvent::Takedown { by, car } => {
-                                        ("takedown", car, Some(by))
-                                    }
-                                };
-                                ReplayEventView {
-                                    t: event.time_ms,
-                                    kind,
-                                    car,
-                                    by,
-                                }
-                            })
-                            .collect(),
-                        cars: replay
-                            .cars
-                            .into_iter()
-                            .map(|car| ReplayCarView {
-                                number: car.number,
-                                object: car.object,
-                                sender: car.sender,
-                                driver: car.driver,
-                                ai: car.ai,
-                            })
-                            .collect(),
-                    },
-                ),
+                                })
+                                .collect(),
+                            cars: replay
+                                .cars
+                                .into_iter()
+                                .map(|car| ReplayCarView {
+                                    number: car.number,
+                                    object: car.object,
+                                    sender: car.sender,
+                                    driver: car.driver,
+                                    ai: car.ai,
+                                    name: names.get(&car.number).copied(),
+                                })
+                                .collect(),
+                        },
+                    )
+                }
                 Err(cause) => {
                     log_warn!("API: reading the replay for match {id} failed: {cause}");
                     error(500, "unavailable", "The replay could not be read.")

@@ -84,7 +84,44 @@ struct Table {
 #[derive(Default)]
 struct PendingMatch {
     setup: Option<(u8, u8)>,
+    difficulty: Option<u8>,
     car: Option<String>,
+}
+
+/// How close before a race's first car update a new room-state stamp is the
+/// race-start one: the host stamps the start 30 to 51 ms before its first car
+/// update (matches 7, 12 and 16), after the drivers were picked, so the seed
+/// is the stamp before it.
+const START_STAMP: Duration = Duration::from_secs(1);
+
+/// The host's room-state stamps, kept across the rematches of one lobby: the
+/// stamp a rematch's drivers come from is sent when the players return to the
+/// lobby, while the last race's row is still the current one.
+#[derive(Default, Clone, Copy)]
+struct Stamps {
+    latest: Option<(u32, Instant)>,
+    previous: Option<u32>,
+}
+
+impl Stamps {
+    fn note(&mut self, stamp: u32, now: Instant) -> bool {
+        if self.latest.map(|(latest, _)| latest) == Some(stamp) {
+            return false;
+        }
+        self.previous = self.latest.map(|(latest, _)| latest);
+        self.latest = Some((stamp, now));
+        true
+    }
+
+    /// The seed of a race whose first car update is `now`.
+    fn seed(&self, now: Instant) -> Option<u32> {
+        let (latest, at) = self.latest?;
+        if now.duration_since(at) < START_STAMP {
+            self.previous
+        } else {
+            Some(latest)
+        }
+    }
 }
 
 /// The modes and tracks the game uses; anything else from a modified client is
@@ -115,6 +152,10 @@ struct ActiveMatch {
     /// the next race's, never this one's (the host changes the event between
     /// rematches, while this row is still the current one).
     next_setup: Option<(u8, u8)>,
+    /// The AI difficulty, kept the same way as the setup.
+    difficulty: Option<u8>,
+    next_difficulty: Option<u8>,
+    stamps: Stamps,
     /// When this race's replay file started, for its timestamps.
     started: Instant,
     /// The last datagram of this race, to spot the next one.
@@ -230,6 +271,7 @@ impl ReplayFile {
 enum MatchUpdate {
     Track(i64, u8, u8),
     Car(i64, u32, String),
+    Ai(i64, u32, Option<u8>),
 }
 
 impl Table {
@@ -253,6 +295,7 @@ impl Table {
             // its mind in the lobby before the launch.
             if let Some(setup) = info.setup.filter(|&setup| valid_setup(setup)) {
                 pending.setup = Some(setup);
+                pending.difficulty = info.difficulty.or(pending.difficulty);
             }
             if pending.car.is_none() {
                 pending.car = info.car.clone();
@@ -291,17 +334,57 @@ impl Table {
         if let Some(&match_id) = self.active.get(&sender) {
             if let Some(active) = self.matches.get_mut(&match_id) {
                 active.last = now;
+                if let Some(stamp) = info.stamp {
+                    if active.stamps.note(stamp, now) {
+                        log_debug!("Race tunnel: match {match_id}: room-state stamp {stamp}");
+                    }
+                }
+                if let Some((mode, track)) = info.setup.filter(|&setup| valid_setup(setup)) {
+                    let difficulty = info.difficulty;
+                    if active.cars > 0 || has_cars {
+                        if active.next_setup != Some((mode, track))
+                            || active.next_difficulty != difficulty
+                        {
+                            log_debug!(
+                                "Race tunnel: match {match_id}: next race's event mode {mode}, track {track}, difficulty {difficulty:?}"
+                            );
+                        }
+                        active.next_setup = Some((mode, track));
+                        active.next_difficulty = difficulty.or(active.next_difficulty);
+                    } else {
+                        if active.setup != Some((mode, track)) || active.difficulty != difficulty {
+                            log_debug!(
+                                "Race tunnel: match {match_id}: event mode {mode}, track {track}, difficulty {difficulty:?}"
+                            );
+                        }
+                        if active.setup != Some((mode, track)) {
+                            active.setup = Some((mode, track));
+                            updates.push(MatchUpdate::Track(match_id, mode, track));
+                        }
+                        active.difficulty = difficulty.or(active.difficulty);
+                    }
+                }
+                if has_cars && active.cars == 0 {
+                    // The race starts: its drivers were picked from the stamp in
+                    // force before the start's own.
+                    match active.stamps.seed(now) {
+                        Some(seed) => {
+                            log_info!(
+                                "Match history: match {match_id} started racing, AI seed {seed}, difficulty {}",
+                                active
+                                    .difficulty
+                                    .map_or("unknown".to_string(), |d| d.to_string())
+                            );
+                            updates.push(MatchUpdate::Ai(match_id, seed, active.difficulty));
+                        }
+                        None => log_info!(
+                            "Match history: match {match_id} started racing, no room-state stamp seen"
+                        ),
+                    }
+                }
                 if has_cars {
                     active.cars += 1;
                     active.last_cars = now;
-                }
-                if let Some((mode, track)) = info.setup.filter(|&setup| valid_setup(setup)) {
-                    if active.cars > 0 {
-                        active.next_setup = Some((mode, track));
-                    } else if active.setup != Some((mode, track)) {
-                        active.setup = Some((mode, track));
-                        updates.push(MatchUpdate::Track(match_id, mode, track));
-                    }
                 }
                 if let Some(car) = info.car {
                     if active.players.get(&sender).is_some_and(|car| car.is_none()) {
@@ -328,6 +411,7 @@ impl Table {
             let result = match update {
                 MatchUpdate::Track(id, mode, track) => accounts.match_track(id, mode, track),
                 MatchUpdate::Car(id, pid, car) => accounts.match_car(id, pid, &car),
+                MatchUpdate::Ai(id, seed, difficulty) => accounts.match_ai(id, seed, difficulty),
             };
             if let Err(error) = result {
                 log_warn!("Match history: {error}");
@@ -434,10 +518,12 @@ impl Table {
         let Some(active) = self.matches.get(&old_id) else {
             return;
         };
-        let (info, players, setup, session) = (
+        let (info, players, setup, difficulty, stamps, session) = (
             active.info,
             active.players.clone(),
             active.next_setup.or(active.setup),
+            active.next_difficulty.or(active.difficulty),
+            active.stamps,
             active.session,
         );
         self.end_race(old_id);
@@ -486,6 +572,9 @@ impl Table {
                 players: players.clone(),
                 setup,
                 next_setup: None,
+                difficulty,
+                next_difficulty: None,
+                stamps,
                 started: now,
                 last: now,
                 last_cars: now,
@@ -570,11 +659,13 @@ impl RaceTunnel {
             }
         });
         let mut setup = None;
+        let mut difficulty = None;
         let mut players = HashMap::new();
         for &pid in participants {
             let pending = table.pending.remove(&pid).unwrap_or_default();
             if setup.is_none() {
                 setup = pending.setup.filter(|&setup| valid_setup(setup));
+                difficulty = pending.difficulty;
             }
             players.insert(pid, pending.car);
             table.active.insert(pid, id);
@@ -598,6 +689,9 @@ impl RaceTunnel {
                 players,
                 setup,
                 next_setup: None,
+                difficulty,
+                next_difficulty: None,
+                stamps: Stamps::default(),
                 started: now,
                 last: now,
                 last_cars: now,
@@ -612,6 +706,9 @@ impl RaceTunnel {
                 let result = match update {
                     MatchUpdate::Track(id, mode, track) => accounts.match_track(id, mode, track),
                     MatchUpdate::Car(id, pid, car) => accounts.match_car(id, pid, &car),
+                    MatchUpdate::Ai(id, seed, difficulty) => {
+                        accounts.match_ai(id, seed, difficulty)
+                    }
                 };
                 if let Err(error) = result {
                     log_warn!("Match history: {error}");
@@ -993,6 +1090,14 @@ mod tests {
             Ok(())
         }
 
+        fn match_ai(&self, id: i64, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("ai {id} {seed} {difficulty:?}"));
+            Ok(())
+        }
+
         fn match_ended(
             &self,
             id: i64,
@@ -1239,6 +1344,74 @@ mod tests {
         assert!(log.iter().any(|line| line.starts_with("start 1 1")));
         tunnel.end_match(7);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn each_race_keeps_the_stamp_its_drivers_were_picked_from() {
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41340);
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        // The host's room state in the lobby of match 12 (2026-12-08), with
+        // its stamp (331 there) replaced.
+        let room = |stamp: u32| {
+            let hex = "020700c006014b0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000efbeadde0000000000000000000000000288e8000000000000";
+            let mut message: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect();
+            message[6..10].copy_from_slice(&stamp.to_le_bytes());
+            packet(&bundle(&[&message]))
+        };
+        let setup = |b6: u8| packet(&bundle(&[&[0x02, 0x05, 0x00, 0x00, 0x06, 0x01, b6, 0, 4]]));
+        let mut update = vec![0u8; 29];
+        update[0] = 0x02;
+        update[1..5].copy_from_slice(&7u32.to_le_bytes());
+        update[5] = 0x01;
+        let car_update = packet(&bundle(&[&update]));
+        let now = Instant::now();
+        let watch = |tunnel: &RaceTunnel, datagram: &[u8], ms: u64| {
+            tunnel
+                .table
+                .lock()
+                .unwrap()
+                .watch(1, datagram, now + Duration::from_millis(ms));
+        };
+        tunnel.start_match(
+            7,
+            &[1, 2],
+            MatchInfo {
+                lobby: 1,
+                host: 1,
+                mode: Some(0),
+                visibility: Some(2),
+            },
+        );
+        watch(&tunnel, &setup(0x21), 100);
+        watch(&tunnel, &room(331), 300);
+        // The start's own stamp comes just before the first car update; the
+        // drivers were picked from the lobby's.
+        watch(&tunnel, &room(77_204), 50_000);
+        watch(&tunnel, &car_update, 50_031);
+        watch(&tunnel, &car_update, 60_000);
+        // Back in the lobby: a finish stamp, the return stamp, then the host
+        // picks easy, and the rematch starts with its own start stamp.
+        watch(&tunnel, &room(108_000), 59_000);
+        watch(&tunnel, &room(134_192), 74_000);
+        watch(&tunnel, &setup(0x01), 80_000);
+        watch(&tunnel, &room(150_000), 90_000);
+        watch(&tunnel, &car_update, 90_040);
+        let log = accounts.0.lock().unwrap().clone();
+        let ai: Vec<&String> = log.iter().filter(|line| line.starts_with("ai")).collect();
+        let rematch = log
+            .iter()
+            .position(|line| line.starts_with("start"))
+            .unwrap() as i64
+            + 201;
+        assert_eq!(
+            ai,
+            ["ai 7 331 Some(2)", &format!("ai {rematch} 134192 Some(0)")]
+        );
+        tunnel.end_match(7);
     }
 
     #[test]

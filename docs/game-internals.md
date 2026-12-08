@@ -253,8 +253,13 @@ upshift (`+0x650` goes 0 → 1) and takes the band's width (`[+0x74C] -
 racing a 4-gear set did that three times (heard as 5th, then 5th and 6th
 after a downshift), the speed input dropping 129.9 → 95.4 each time. The
 input is not plain road speed (it runs ahead of it under load): one loop came
-at 81 mph, another at 100. The overlay counts these loops to show the gear
-as heard.
+at 81 mph, another at 100. The overlay once counted these loops as gears,
+which reached 11 in a long slipstream; it now shows the gear word alone.
+Three cars checked on 2026-12-08 all had four gears (entries 1-4; entry 0
+is a 0-3 standing band, 5-7 hold the menu's placeholders), sharing the
+1st and 4th bands (0-40, 110-150) and differing in the middle bands, the
+RPM entry points and the top speed (120 or 130 mph); the gear word never
+went past 4 and its upper bytes stayed zero.
 
 **Car state.** The word at handling block `+0xF60` (the block that holds
 the speed at `+0xF4C`) is 7 while the car drives and 2 from a wreck until
@@ -444,16 +449,18 @@ The online setup (`0x517F2E` onwards, race type `[R+0]` = 7 for a Quick Race;
    `+4`, `0x1BC`-byte entries at `[+8]`, the model name first): `0x516D90`.
    Supercar_07 is 0.75 and Musclecar_01 0.2, for example.
 2. **Difficulty.** `[R+0x9A8]` through a table at `0x518BB4`: 1 gives 0.25, 2
-   gives 0.5, 0 and 3 give 0. Seen as 2.
+   gives 0.5, 0 and 3 give 0. It is the lobby's difficulty, 0 easy, 1 medium,
+   2 hard, sent in the event setup's seventh byte (`race-protocol.md`).
 3. **Seed.** `0x517280` takes 666 if `[R+0x9B2]` is set, the network session
    seed when its flag is set (race types 6 and 7), and a local value
    otherwise. The session seed is read from the host's room state
    (`cATVNetDORoomState`, handle `0x06C00007`, kept at `0x00D91E70`; the
    `u32` at offset 6 of its 103-byte message). The host stamps it with its
    own clock in milliseconds since the lobby opened: when the lobby opens
-   (331 and 333 seen), when a race starts, at the finish, and when the
+   (330, 331 and 333 seen), when a race starts, at the finish, and when the
    players return to the lobby. The stamp current while the players are in
-   the lobby is the one used, which is why the names show there already.
+   the lobby is the one used, which is why the names show there already;
+   the race-start stamp comes after the pick.
 4. **Pick** (`0x517280`). The pool is the 92 driver profiles at `[0xD64E24]`
    (`u32` count, then pointers; each profile has its number at `+0`, its name
    at `+4` and its car model at `[+0x30]`; every driver always drives the same
@@ -473,7 +480,15 @@ The online setup (`0x517F2E` onwards, race type `[R+0]` = 7 for a Quick Race;
    `a' * b'`, where `x'` is `x & 0x7FFF`).
 5. **Order.** The picks are sorted by driver number (`0x516E10`), and the AI
    slots take them in that order; the racers' names end up in a static array
-   of eight 0x28-byte strings at `0x00D723E8` (humans first).
+   of eight 0x28-byte strings at `0x00D723E8` (humans first). The slot order
+   is the car number: in match 17 the game's slots 2-7 held the sorted picks,
+   and the same numbers ran on the host (even) and guest (odd) as the car
+   updates showed.
+
+`src/aidrivers.rs` does the same pick from the tables in `data/` (read from
+the game's memory: the 92 drivers in pool order, the 84 car ratings), and
+the replay API names AI cars with it from the seed and difficulty the
+tunnel stored. It reproduces all six races above.
 
 The season's rivals (RIGG, BRAWN, THE HAMMER, ...) come from a second list of
 28 at `[0xD64E24] + 0x18C`, picked by `0x5170A0` with the fixed seed

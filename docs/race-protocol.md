@@ -159,6 +159,18 @@ odd ones. The host has the even cars: on 2026-12-08, with the other machine
 hosting, the same game sent cars 1, 3, 5 and 7 and its player was car 1. How
 cars are shared out among more players is unknown.
 
+A car's number is its slot's place in the room state's list (below): the
+players first (the host 0), then the AI in the order they were picked
+(verified 2026-12-08 against the game's memory in match 17: slots 0, 2, 4
+and 6 run on the host, 1, 3, 5 and 7 on the guest, AI slots 2-7 holding the
+picked drivers). The slot messages name each slot's car object. In every
+two-player race seen (7 to 17), the host created its six AI cars with
+consecutive handles in slot order and then its own car, so the host's own
+car has the highest of its handles, not the lowest: numbering each machine's
+cars in the order they first appeared, as `replay.rs` did before, gave the
+host's player's events to the last AI car and shifted the host's AI cars by
+one.
+
 No field has been found that separates level 1 from level 2.
 
 #### Which track sections a power play opens
@@ -219,7 +231,7 @@ by their vtables, `game-internals.md`) hold these handles:
 
 | Class (`handle >> 22`) | Handles | Object | Messages |
 |---|---|---|---|
-| 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: mode and track (`02 05 00 00 06 01 20/21 <mode> <track>`) |
+| 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: difficulty, mode and track (`02 05 00 00 06 01 <difficulty << 4 \| flag> <mode> <track>`; below) |
 | 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
 | 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |
 | 27 | `0x06C00007` | `cATVNetDORoomState`, one, the host's | `0x02`, 103 bytes: the AI seed, every slot's object handles, a `deadbeef` marker and a counter (below) |
@@ -285,10 +297,28 @@ launch. In a rematch the host sends no slots for its own cars.
 **Confirmed** 2026-12-08. The `u32` at offset 6 is the seed of the AI drivers'
 pick (`game-internals.md`, AI drivers): the host's clock in milliseconds since
 the lobby opened, stamped when the lobby opens, when a race starts, at the
-finish and when the players return to the lobby. Then the eight slot handles
-(class 26), the eight truck handles (class 31), and at the end a counter and
-an 8-byte value that change with every send. In the lobby the handles are
-zero.
+finish and when the players return to the lobby. The race-start stamp comes
+30 to 51 ms before the first car update, after the drivers were picked, so
+a race's seed is the stamp before it (`racetunnel.rs` records it as the
+match's `ai_seed`). Then a `u32` (zero), the eight slot handles at offset
+14 (class 26, in car-number order), the eight truck handles at offset 46
+(class 31), and at the end a counter and an 8-byte value that change with
+every send. In the lobby before the first race the handles are zero; after
+it they stay set. The 124-byte reliable message that creates the object
+(`10 <counter u32> 02 00 00 00 <handle> 01 00 c0 00 02 66 00 00 00 62 00 00
+00 01 <stamp u32> ...`) carries the stamp at offset 27, and is the only
+copy of the lobby's first stamp when the guest was in the lobby as it
+opened.
+
+### Event setup (type `0x02`, 9 bytes, class 24)
+
+**Confirmed** 2026-12-08 in match 16, the host stepping through every
+difficulty and three tracks with notes kept: `02 05 00 00 06 01 <b6> <mode>
+<track>`. The high nibble of `<b6>` is the AI difficulty, 0 easy, 1 medium,
+2 hard, the same index as the game's `[R+0x9A8]`. Its low bit was 1
+throughout that lobby and 0 in most older captures; what it means is not
+known. A track and difficulty changed together arrived as two messages, the
+track first.
 
 ### A host who leaves
 

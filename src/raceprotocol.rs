@@ -43,12 +43,17 @@ pub struct Findings {
     pub events: Vec<Event>,
 }
 
-/// What a race datagram says about the match itself: the host's mode and track
-/// choice, and a player's car. Only the first of each is taken.
+/// What a race datagram says about the match itself: the host's mode, track and
+/// difficulty choice, the room state's stamp, and a player's car. Only the
+/// first of each is taken.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MatchInfo {
     /// `(mode, track)`, from the host's nine-byte setup message.
     pub setup: Option<(u8, u8)>,
+    /// The AI difficulty from the same message: 0 easy, 1 medium, 2 hard.
+    pub difficulty: Option<u8>,
+    /// The room state's stamp, the seed of the AI drivers' pick.
+    pub stamp: Option<u32>,
     /// The first `(Musclecar|Supercar|Truck|Unique)_...` string in a player
     /// message.
     pub car: Option<String>,
@@ -85,19 +90,121 @@ pub fn car_samples(datagram: &[u8]) -> Vec<CarSample> {
     out
 }
 
-/// The car of every player-slot message (`cATVNetDOPlayerDOHandles`, class 26)
-/// in one datagram that names one: `(car object, local)`. `local` is the
-/// slot's player byte, set only by the machine whose own player drives that
-/// car; the other machine relays the same slot with it clear, and an AI car's
-/// slot has it clear everywhere. Verified 2026-12-08 in every local recording
-/// with the message (155 to 162): each set flag came from the machine sending
-/// that car's updates, beside the player's name.
+/// One player-slot message (`cATVNetDOPlayerDOHandles`, class 26) that names
+/// its car.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    /// The slot's own handle, as the room state lists it.
+    pub slot: u32,
+    /// The car updater's handle (class 29), the object of the car updates.
+    pub car: u32,
+    /// The slot's player byte: set only by the machine whose own player
+    /// drives that car; the other machine relays the same slot with it clear,
+    /// and an AI car's slot has it clear everywhere. Verified 2026-12-08 in
+    /// every local recording with the message (155 to 162): each set flag came
+    /// from the machine sending that car's updates, beside the player's name.
+    pub local: bool,
+    /// The last byte: 1 for a player's car and 0 for an AI car, in every copy,
+    /// relayed or not (verified 2026-12-08 in matches 7, 12, 13 and 16).
+    pub human: bool,
+}
+
+/// Every player-slot message in one datagram that names a car.
 ///
 /// Layout (41 bytes): `02 <slot handle u32> 01 <game mode handle u32>
-/// <player byte> <name, NUL-terminated> ... <car handle u32> <one byte>`, the car
-/// handle at offset 36. In the lobby the same message has no car handle (zero).
-pub fn player_slots(datagram: &[u8]) -> Vec<(u32, bool)> {
+/// <player byte> <name, NUL-terminated> ... <car handle u32> <human byte>`, the
+/// car handle at offset 36. In the lobby the same message has no car handle
+/// (zero).
+pub fn player_slots(datagram: &[u8]) -> Vec<Slot> {
     let mut out = Vec::new();
+    each_message(datagram, |message| {
+        if message.len() != 41 || message[0] != 0x02 || message[5] != 0x01 {
+            return;
+        }
+        // Class 26 is the slot, class 29 the car updater.
+        let (slot, car) = (u32_at(message, 1), u32_at(message, 36));
+        if slot >> 22 == 26 && car >> 22 == 29 && message[10] <= 1 && message[40] <= 1 {
+            out.push(Slot {
+                slot,
+                car,
+                local: message[10] == 1,
+                human: message[40] == 1,
+            });
+        }
+    });
+    out
+}
+
+/// The host's room state (`cATVNetDORoomState`, class 27, one per lobby).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomState {
+    /// The seed of the AI drivers' pick: the host's clock in milliseconds
+    /// since the lobby opened, restamped when the lobby opens, when a race
+    /// starts, at the finish and when the players return to the lobby
+    /// (`docs/game-internals.md`, AI drivers).
+    pub stamp: u32,
+    /// The eight player slots' handles, in the game's car-number order
+    /// (players first, then the AI); all zero in the lobby before the first
+    /// race.
+    pub slots: [u32; 8],
+}
+
+/// The room state in one datagram, if any: the 103-byte update
+/// `02 <handle u32> 01 <stamp u32> <u32> <8 slot handles> <8 truck handles>
+/// ...`, or the 124-byte message that creates it, which carries the stamp at
+/// offset 27 and no slots. Verified 2026-12-08 in matches 7 to 17.
+pub fn room_states(datagram: &[u8]) -> Vec<RoomState> {
+    let mut out = Vec::new();
+    each_message(datagram, |message| {
+        if let Some(state) = room_state(message) {
+            out.push(state);
+        }
+    });
+    out
+}
+
+fn room_state(message: &[u8]) -> Option<RoomState> {
+    if message.len() == 103 && message[0] == 0x02 && message[5] == 0x01 {
+        if u32_at(message, 1) >> 22 != 27 {
+            return None;
+        }
+        let mut slots = [0; 8];
+        for (n, slot) in slots.iter_mut().enumerate() {
+            *slot = u32_at(message, 14 + 4 * n);
+        }
+        return Some(RoomState {
+            stamp: u32_at(message, 6),
+            slots,
+        });
+    }
+    // `10 <counter u32> 02 00 00 00 <handle u32> 01 00 c0 00 02 66 00 00 00 62
+    // 00 00 00 01 <stamp u32> ...`
+    if message.len() == 124
+        && message[0] == 0x10
+        && message[5..9] == [0x02, 0x00, 0x00, 0x00]
+        && u32_at(message, 9) >> 22 == 27
+        && message[13..18] == [0x01, 0x00, 0xc0, 0x00, 0x02]
+        && message[26] == 0x01
+    {
+        return Some(RoomState {
+            stamp: u32_at(message, 27),
+            slots: [0; 8],
+        });
+    }
+    None
+}
+
+fn u32_at(message: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([
+        message[at],
+        message[at + 1],
+        message[at + 2],
+        message[at + 3],
+    ])
+}
+
+/// Calls `f` with every message of every well-formed bundle in a datagram.
+fn each_message(datagram: &[u8], mut f: impl FnMut(&[u8])) {
     let mut rest = datagram;
     while let Some((packet, after)) = split_packet(rest) {
         rest = after;
@@ -115,25 +222,9 @@ pub fn player_slots(datagram: &[u8]) -> Vec<(u32, bool)> {
             let Some(message) = take(&mut data, length as usize) else {
                 break;
             };
-            if message.len() != 41 || message[0] != 0x02 || message[5] != 0x01 {
-                continue;
-            }
-            let handle = |at: usize| {
-                u32::from_le_bytes([
-                    message[at],
-                    message[at + 1],
-                    message[at + 2],
-                    message[at + 3],
-                ])
-            };
-            // Class 26 is the slot, class 29 the car updater.
-            let car = handle(36);
-            if handle(1) >> 22 == 26 && car >> 22 == 29 && message[10] <= 1 {
-                out.push((car, message[10] == 1));
-            }
+            f(message);
         }
     }
-    out
 }
 
 fn bundle_cars(payload: &[u8], out: &mut Vec<CarSample>) {
@@ -222,7 +313,7 @@ pub fn match_info(datagram: &[u8]) -> MatchInfo {
         rest = after;
         if let Some(payload) = packet {
             bundle_info(payload, &mut info);
-            if info.setup.is_some() && info.car.is_some() {
+            if info.setup.is_some() && info.car.is_some() && info.stamp.is_some() {
                 break;
             }
         }
@@ -251,25 +342,26 @@ fn bundle_info(payload: &[u8], info: &mut MatchInfo) {
 }
 
 fn message_info(message: &[u8], info: &mut MatchInfo) {
-    // `02 05 00 00 06 01 <b6> <mode> <track>`. Only the last two bytes matter;
-    // the seventh varies with when the host sent it: `00` in most of the
-    // captures, `01` when it sends the event on a join or a change (match 82 and
-    // 86), and `20`/`21` in one earlier capture (match 30). All four are
-    // verified in our own recordings, and the mode and track are the same
-    // fields in each.
+    // `02 05 00 00 06 01 <b6> <mode> <track>`. The seventh byte's high nibble
+    // is the AI difficulty: 0 easy, 1 medium, 2 hard (verified 2026-12-08 in
+    // match 16, the host stepping through all three in the lobby). Its low bit
+    // was 1 in every message of that lobby and of matches 82 and 86, 0 in most
+    // older captures; its meaning is not known. `00`, `01`, `10`, `11`, `20`
+    // and `21` are all verified, with the mode and track in the same place.
     if info.setup.is_none()
         && message.len() == 9
         && message.starts_with(&[0x02, 0x05, 0x00, 0x00, 0x06, 0x01])
-        && matches!(message[6], 0x00 | 0x01 | 0x20 | 0x21)
+        && matches!(message[6], 0x00 | 0x01 | 0x10 | 0x11 | 0x20 | 0x21)
     {
         info.setup = Some((message[7], message[8]));
+        info.difficulty = Some(message[6] >> 4);
     }
     // The same object's state sent reliably, as the host does to a player who
     // joins (about a second after the join; verified in matches 155, 160, 162
     // and 169 to 171, and absent where both were in the lobby at the launch):
     // `10 <counter u32> 02 00 00 00 05 00 00 06 01 00 c0 00 02 08 00 00 00
     // 04 00 00 00 01 <b6> <mode> <track>`. The seventh byte of the short form
-    // is `<b6>` here too, seen as `11` and `21`; only the last two matter.
+    // is `<b6>` here too, seen as `11` and `21`.
     // Without it, a lobby whose guest joined after the host opened it (the
     // launch comes at once then) recorded no track: the host had no one to
     // send a change to before the join.
@@ -284,6 +376,10 @@ fn message_info(message: &[u8], info: &mut MatchInfo) {
         && message[26] == 0x01
     {
         info.setup = Some((message[28], message[29]));
+        info.difficulty = Some(message[27] >> 4).filter(|&difficulty| difficulty <= 2);
+    }
+    if let Some(state) = room_state(message) {
+        info.stamp = Some(state.stamp);
     }
     if info.car.is_none() {
         info.car = car_name(message);
@@ -549,6 +645,58 @@ fn split_packet(data: &[u8]) -> Option<(Option<&[u8]>, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The host's room state in match 12 (2026-12-08): created as the lobby
+    /// opened (stamp 331), and updated at the race's start (77204, with the
+    /// slots and trucks listed).
+    #[test]
+    fn reads_the_room_states_stamp_and_slots() {
+        let created = unhex("105c000000020000000700c0060100c000026600000062000000014b0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000efbeadde000000000000000000000000014b01000000000000");
+        let started = unhex("020700c00601942d01000000000001008006010180060200800603008006040080060500800606008006070080060101c0070201c0070301c0070401c0070501c0070601c0070701c0070801c00708000000010180070000000000000000070c1a010000000000");
+        assert_eq!(
+            room_states(&packet(&bundle(&[&created]))),
+            [RoomState {
+                stamp: 331,
+                slots: [0; 8]
+            }]
+        );
+        assert_eq!(
+            room_states(&packet(&bundle(&[&started]))),
+            [RoomState {
+                stamp: 77_204,
+                slots: [
+                    0x0680_0001,
+                    0x0680_0101,
+                    0x0680_0002,
+                    0x0680_0003,
+                    0x0680_0004,
+                    0x0680_0005,
+                    0x0680_0006,
+                    0x0680_0007
+                ]
+            }]
+        );
+        assert_eq!(match_info(&packet(&bundle(&[&created]))).stamp, Some(331));
+    }
+
+    /// The host stepping through the difficulties in match 16's lobby:
+    /// hard, easy, medium, all on Downtown.
+    #[test]
+    fn reads_the_difficulty_from_the_event() {
+        for (b6, difficulty) in [(0x21, 2), (0x01, 0), (0x11, 1), (0x20, 2), (0x00, 0)] {
+            let message = [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, b6, 0, 4];
+            let info = match_info(&packet(&bundle(&[&message])));
+            assert_eq!(info.setup, Some((0, 4)));
+            assert_eq!(info.difficulty, Some(difficulty), "{b6:#04x}");
+        }
+    }
 
     /// An unreliable data packet made up here, shaped like the games'.
     fn packet(payload: &[u8]) -> Vec<u8> {

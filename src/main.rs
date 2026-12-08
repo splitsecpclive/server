@@ -2,6 +2,7 @@
 extern crate splitsecpclive_protocol;
 
 mod accounts;
+mod aidrivers;
 mod api;
 mod health;
 mod limits;

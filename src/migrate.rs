@@ -29,6 +29,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0005_road_maps",
         include_str!("../migrations/0005_road_maps.sql"),
     ),
+    (
+        "0006_match_ai",
+        include_str!("../migrations/0006_match_ai.sql"),
+    ),
 ];
 
 /// The lock both a deploy hook and a manual run take, so that two of them

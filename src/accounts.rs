@@ -96,6 +96,9 @@ pub struct ReplayRow {
     pub file: String,
     /// The track byte from the tunnel, so the viewer can pick the right map.
     pub track: Option<i16>,
+    /// What the AI drivers were picked from (`aidrivers`), if recorded.
+    pub ai_seed: Option<u32>,
+    pub difficulty: Option<u8>,
     pub players: Vec<MatchPlayerRow>,
 }
 
@@ -202,6 +205,12 @@ pub trait Accounts: Send + Sync {
 
     /// A player's car, once the tunnel sees their player-data message.
     fn match_car(&self, _id: i64, _pid: u32, _car: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The room-state stamp and difficulty a race's AI drivers were picked
+    /// from, recorded at its first car update.
+    fn match_ai(&self, _id: i64, _seed: u32, _difficulty: Option<u8>) -> Result<(), String> {
         Ok(())
     }
 
@@ -1182,6 +1191,18 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
+    fn match_ai(&self, id: i64, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "UPDATE matches SET ai_seed = $2, difficulty = $3 WHERE id = $1",
+                &[&id, &i64::from(seed), &difficulty.map(i16::from)],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     fn match_car(&self, id: i64, pid: u32, car: &str) -> Result<(), String> {
         let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
@@ -1299,7 +1320,8 @@ impl Accounts for Database {
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
             .query(
-                "SELECT m.replay_file, m.track, p.pid, COALESCE(a.username, p.pid::text), p.car
+                "SELECT m.replay_file, m.track, m.ai_seed, m.difficulty,
+                        p.pid, COALESCE(a.username, p.pid::text), p.car
                  FROM matches m
                  JOIN match_players p ON p.match_id = m.id
                  LEFT JOIN accounts a ON a.pid = p.pid
@@ -1314,12 +1336,18 @@ impl Accounts for Database {
         Ok(Some(ReplayRow {
             file: first.get(0),
             track: first.get(1),
+            ai_seed: first
+                .get::<_, Option<i64>>(2)
+                .and_then(|seed| u32::try_from(seed).ok()),
+            difficulty: first
+                .get::<_, Option<i16>>(3)
+                .and_then(|difficulty| u8::try_from(difficulty).ok()),
             players: rows
                 .iter()
                 .map(|row| MatchPlayerRow {
-                    pid: row.get::<_, i32>(2).unsigned_abs(),
-                    name: row.get(3),
-                    car: row.get(4),
+                    pid: row.get::<_, i32>(4).unsigned_abs(),
+                    name: row.get(5),
+                    car: row.get(6),
                 })
                 .collect(),
         }))

@@ -181,6 +181,9 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
     let mut parity: HashMap<u32, [u32; 2]> = HashMap::new();
     // Per car object, the player whose game said its own player drives it.
     let mut local: HashMap<u32, u32> = HashMap::new();
+    // The room state's slots (car-number order) and each slot's car.
+    let mut room: Option<[u32; 8]> = None;
+    let mut slot_cars: HashMap<u32, (u32, bool)> = HashMap::new();
     while data.len() >= 10 {
         let time_ms = take_u32(&mut data)?;
         let sender = take_u32(&mut data)?;
@@ -204,9 +207,15 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
                 events.push(Event { time_ms, event });
             }
         }
-        for (car, is_local) in raceprotocol::player_slots(datagram) {
-            if is_local {
-                local.entry(car).or_insert(sender);
+        for slot in raceprotocol::player_slots(datagram) {
+            if slot.local {
+                local.entry(slot.car).or_insert(sender);
+            }
+            slot_cars.insert(slot.slot, (slot.car, slot.human));
+        }
+        for state in raceprotocol::room_states(datagram) {
+            if state.slots.iter().any(|&slot| slot != 0) {
+                room = Some(state.slots);
             }
         }
         if !senders.contains(&sender) {
@@ -241,7 +250,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
             });
             if frames.len() >= MAX_FRAMES {
                 unwrap(&mut frames, cell);
-                let cars = with_drivers(cars_of(&even_first(&senders, &parity), &order), &local);
+                let cars = cars_in_race(&senders, &parity, &order, &local, room, &slot_cars);
                 return Ok(Replay {
                     match_id,
                     players,
@@ -254,7 +263,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         }
     }
     unwrap(&mut frames, cell);
-    let cars = with_drivers(cars_of(&even_first(&senders, &parity), &order), &local);
+    let cars = cars_in_race(&senders, &parity, &order, &local, room, &slot_cars);
     Ok(Replay {
         match_id,
         players,
@@ -263,6 +272,120 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         events,
         cars,
     })
+}
+
+/// The cars of a race, numbered from the room state's slots where it allows
+/// and from the senders' order otherwise.
+fn cars_in_race(
+    senders: &[u32],
+    parity: &HashMap<u32, [u32; 2]>,
+    order: &HashMap<u32, Vec<u32>>,
+    local: &HashMap<u32, u32>,
+    room: Option<[u32; 8]>,
+    slot_cars: &HashMap<u32, (u32, bool)>,
+) -> Vec<Car> {
+    let mut cars = with_drivers(cars_of(&even_first(senders, parity), order), local);
+    let numbers = room
+        .and_then(|room| slot_numbers(&room, slot_cars, &cars))
+        .or_else(|| handle_numbers(&cars));
+    if let Some(numbers) = numbers {
+        for car in &mut cars {
+            if let Some(&(number, human)) = numbers.get(&car.object) {
+                car.number = number;
+                car.ai = !human;
+            }
+        }
+    }
+    cars
+}
+
+/// Each car's number and whether a player drives it, from the room state: the
+/// game's car number is the slot's place in its list (players first, then the
+/// AI in the order they were picked), verified 2026-12-08 against the game's
+/// memory in match 17. The slot messages name each slot's car; a rematch lacks
+/// the host's, which are filled in from how the host numbers its cars (seen in
+/// every two-player race, 7 to 17): its AI cars in slot order, one handle
+/// apart, then its own player's car. Only for two players and eight cars, the
+/// one case seen; None when any car is left unnumbered, so the caller keeps
+/// its own numbering.
+fn slot_numbers(
+    room: &[u32; 8],
+    slot_cars: &HashMap<u32, (u32, bool)>,
+    cars: &[Car],
+) -> Option<HashMap<u32, (u8, bool)>> {
+    let mut by_number: [Option<(u32, bool)>; 8] = [None; 8];
+    for (number, slot) in room.iter().enumerate() {
+        by_number[number] = slot_cars.get(slot).copied();
+    }
+    if by_number.iter().any(Option::is_none) {
+        // Fill in only the two-player case: players 0 (host) and 1, AI 2-7.
+        let known_ai = (2..8).find_map(|number| {
+            by_number[number]
+                .filter(|&(_, human)| !human)
+                .map(|(car, _)| (number as u32, car))
+        });
+        let (number, car) = known_ai?;
+        if cars.len() != 8 || by_number[..2].iter().flatten().any(|&(_, human)| !human) {
+            return None;
+        }
+        let first_ai = car.wrapping_sub(number - 2);
+        for (number, entry) in by_number.iter_mut().enumerate().skip(2) {
+            entry.get_or_insert((first_ai.wrapping_add(number as u32 - 2), false));
+        }
+        by_number[0].get_or_insert((first_ai.wrapping_add(6), true));
+        if by_number[1].is_none() {
+            let taken: HashSet<u32> = by_number.iter().flatten().map(|&(car, _)| car).collect();
+            let mut rest = cars
+                .iter()
+                .map(|car| car.object)
+                .filter(|car| !taken.contains(car));
+            by_number[1] = Some((rest.next()?, true));
+        }
+    }
+    let numbers: HashMap<u32, (u8, bool)> = by_number
+        .iter()
+        .enumerate()
+        .filter_map(|(number, entry)| entry.map(|(car, human)| (car, (number as u8, human))))
+        .collect();
+    // Every car the race sent must be one of the slots', each exactly once.
+    let all = numbers.len() == 8 && cars.iter().all(|car| numbers.contains_key(&car.object));
+    all.then_some(numbers)
+}
+
+/// Each car's number from its handle alone, for a race whose file holds no
+/// room state with slots (a rematch recorded from its first car update): in
+/// every two-player race seen (7 to 17), seven cars came from the host's
+/// station with consecutive handles, its six AI cars in number order and then
+/// its own car, and the eighth is the guest's. None for anything else.
+fn handle_numbers(cars: &[Car]) -> Option<HashMap<u32, (u8, bool)>> {
+    if cars.len() != 8 {
+        return None;
+    }
+    let station = |car: u32| car >> 8;
+    let mut by_station: HashMap<u32, Vec<u32>> = HashMap::new();
+    for car in cars {
+        by_station
+            .entry(station(car.object))
+            .or_default()
+            .push(car.object);
+    }
+    let mut host = by_station.values().find(|cars| cars.len() == 7)?.clone();
+    host.sort_unstable();
+    if host
+        .windows(2)
+        .any(|pair| pair[1] != pair[0].wrapping_add(1))
+    {
+        return None;
+    }
+    let guest = cars
+        .iter()
+        .map(|car| car.object)
+        .find(|car| !host.contains(car))?;
+    let mut numbers = HashMap::from([(host[6], (0, true)), (guest, (1, true))]);
+    for (index, &car) in host[..6].iter().enumerate() {
+        numbers.insert(car, (index as u8 + 2, false));
+    }
+    Some(numbers)
 }
 
 /// The first two senders, the one whose events name even cars first. The
@@ -361,6 +484,72 @@ fn unwrap(frames: &mut [Frame], cell: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn car(number: u8, object: u32, sender: u32) -> Car {
+        Car {
+            number,
+            object,
+            sender,
+            driver: None,
+            ai: false,
+        }
+    }
+
+    /// Match 13 (2026-12-08), a rematch: the room state lists the slots, but
+    /// only the slots relayed by the guest name their cars. The rest follow
+    /// from how the host numbers its cars, as matches 7, 12 and 16 show in
+    /// full; car 2 (0x7400108) was FOOT in the game's memory in match 17.
+    #[test]
+    fn numbers_cars_from_the_room_states_slots() {
+        let room = [
+            0x0680_0008,
+            0x0680_0101,
+            0x0680_0009,
+            0x0680_000a,
+            0x0680_000b,
+            0x0680_000c,
+            0x0680_000d,
+            0x0680_000e,
+        ];
+        let slot_cars = HashMap::from([
+            (0x0680_0008, (0x0740_010e, true)),
+            (0x0680_0009, (0x0740_0108, false)),
+            (0x0680_000b, (0x0740_010a, false)),
+            (0x0680_000d, (0x0740_010c, false)),
+        ]);
+        // As the senders' order numbered them before: host's first car 0.
+        let cars: Vec<Car> = [
+            (0, 0x0740_0108, 1002),
+            (2, 0x0740_010a, 1002),
+            (4, 0x0740_010c, 1002),
+            (6, 0x0740_010e, 1002),
+            (1, 0x0740_0002, 1003),
+            (3, 0x0740_0109, 1003),
+            (5, 0x0740_010b, 1003),
+            (7, 0x0740_010d, 1003),
+        ]
+        .into_iter()
+        .map(|(number, object, sender)| car(number, object, sender))
+        .collect();
+        let expected = HashMap::from([
+            (0x0740_010e, (0, true)),
+            (0x0740_0002, (1, true)),
+            (0x0740_0108, (2, false)),
+            (0x0740_0109, (3, false)),
+            (0x0740_010a, (4, false)),
+            (0x0740_010b, (5, false)),
+            (0x0740_010c, (6, false)),
+            (0x0740_010d, (7, false)),
+        ]);
+        assert_eq!(
+            slot_numbers(&room, &slot_cars, &cars),
+            Some(expected.clone())
+        );
+        // With no room state in the file, the handles alone say the same.
+        assert_eq!(handle_numbers(&cars), Some(expected));
+        // Three players' cars are not a case seen: left to the old numbering.
+        assert_eq!(handle_numbers(&cars[..7]), None);
+    }
 
     fn packet(payload: &[u8]) -> Vec<u8> {
         let mut out = vec![
