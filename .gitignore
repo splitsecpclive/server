@@ -11,3 +11,4 @@ __pycache__/
 mods/*/build/
 mods/local-state/scanner/target/
 mods/local-state/sentinel*/
+/target-*

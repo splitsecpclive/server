@@ -12,6 +12,7 @@ mod raceprotocol;
 mod racetunnel;
 mod replay;
 mod roads;
+mod sealed;
 mod server;
 mod stats;
 mod tunnel;

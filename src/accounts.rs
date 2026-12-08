@@ -352,8 +352,16 @@ impl Database {
         self.save_state_as(LOBBY_STATE, data)
     }
 
-    /// One row per process that carries state over a restart.
+    /// One row per process that carries state over a restart. It holds the addresses of
+    /// signed-in games, so it is sealed with `SPLITSECPC_STATE_KEY` when that is set.
     pub fn save_state_as(&self, id: i32, data: &[u8]) -> Result<(), postgres::Error> {
+        let key = crate::sealed::key();
+        if key.is_none() {
+            splitsecpclive_protocol::log_warn!(
+                "Saving state unencrypted: SPLITSECPC_STATE_KEY is not set"
+            );
+        }
+        let data = crate::sealed::seal(key, data);
         let mut client = self.client.lock().expect("database lock");
         client.execute(
             "INSERT INTO server_state (id, data, saved_at) VALUES ($1, $2, LOCALTIMESTAMP)
@@ -376,7 +384,19 @@ impl Database {
              RETURNING data, saved_at > LOCALTIMESTAMP - interval '5 minutes'",
             &[&id],
         )?;
-        Ok(row.filter(|row| row.get(1)).map(|row| row.get(0)))
+        let Some(data) = row
+            .filter(|row| row.get(1))
+            .map(|row| row.get::<_, Vec<u8>>(0))
+        else {
+            return Ok(None);
+        };
+        let opened = crate::sealed::open(crate::sealed::key(), &data);
+        if opened.is_none() {
+            splitsecpclive_protocol::log_warn!(
+                "Saved state could not be decrypted: starting without it"
+            );
+        }
+        Ok(opened)
     }
 
     /// The game accounts one website user owns.
@@ -648,6 +668,148 @@ impl Database {
             return Err(AccountError::NotFound);
         }
         Ok(())
+    }
+
+    /// Everything the game database holds about one website user's game accounts, for their
+    /// data export: the accounts, the blocks they made, the matches they played and the days
+    /// they were counted as players. Other players' blocks of them are not theirs to see.
+    pub fn data_of(&self, user_id: i64) -> Result<serde_json::Value, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client()?;
+        let error = |e: postgres::Error| e.to_string();
+        const TIME: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
+        let accounts = client
+            .query(
+                &format!(
+                    "SELECT pid, username, to_char(created_at AT TIME ZONE 'UTC', {TIME})
+                     FROM accounts WHERE user_id = $1 ORDER BY pid"
+                ),
+                &[&user_id],
+            )
+            .map_err(error)?;
+        let blocks = client
+            .query(
+                &format!(
+                    "SELECT mine.username, other.username,
+                            to_char(blocks.created_at AT TIME ZONE 'UTC', {TIME})
+                     FROM blocks
+                     JOIN accounts AS mine ON mine.pid = blocks.pid
+                     JOIN accounts AS other ON other.pid = blocks.blocked_pid
+                     WHERE mine.user_id = $1
+                     ORDER BY blocks.created_at"
+                ),
+                &[&user_id],
+            )
+            .map_err(error)?;
+        let matches = client
+            .query(
+                &format!(
+                    "SELECT m.id, mine.username, p.car, m.mode, m.visibility, m.track,
+                            to_char(m.started_at AT TIME ZONE 'UTC', {TIME}),
+                            to_char(m.ended_at AT TIME ZONE 'UTC', {TIME}),
+                            m.replay_file IS NOT NULL
+                     FROM match_players p
+                     JOIN accounts AS mine ON mine.pid = p.pid
+                     JOIN matches m ON m.id = p.match_id
+                     WHERE mine.user_id = $1
+                     ORDER BY m.started_at, m.id"
+                ),
+                &[&user_id],
+            )
+            .map_err(error)?;
+        let days = client
+            .query(
+                "SELECT mine.username, d.day::text
+                 FROM daily_players d JOIN accounts AS mine ON mine.pid = d.pid
+                 WHERE mine.user_id = $1
+                 ORDER BY d.day, mine.username",
+                &[&user_id],
+            )
+            .map_err(error)?;
+        Ok(serde_json::json!({
+            "accounts": accounts.iter().map(|row| serde_json::json!({
+                "pid": row.get::<_, i32>(0),
+                "username": row.get::<_, String>(1),
+                "createdAt": row.get::<_, String>(2),
+            })).collect::<Vec<_>>(),
+            "blocks": blocks.iter().map(|row| serde_json::json!({
+                "account": row.get::<_, String>(0),
+                "blocked": row.get::<_, String>(1),
+                "createdAt": row.get::<_, String>(2),
+            })).collect::<Vec<_>>(),
+            "matches": matches.iter().map(|row| serde_json::json!({
+                "id": row.get::<_, i64>(0),
+                "account": row.get::<_, String>(1),
+                "car": row.get::<_, Option<String>>(2),
+                "mode": row.get::<_, Option<i16>>(3),
+                "visibility": row.get::<_, Option<i16>>(4),
+                "track": row.get::<_, Option<i16>>(5),
+                "startedAt": row.get::<_, String>(6),
+                "endedAt": row.get::<_, Option<String>>(7),
+                "hasReplay": row.get::<_, bool>(8),
+            })).collect::<Vec<_>>(),
+            "daysPlayed": days.iter().map(|row| serde_json::json!({
+                "account": row.get::<_, String>(0),
+                "day": row.get::<_, String>(1),
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Anonymizes a website user's game accounts, or the one `pid` of them, when the user deletes
+    /// it or their whole account. Each is renamed `Deleted #<pid>`, a
+    /// name the game and the website cannot create, and given a random key that no password
+    /// matches, so nobody can sign in with it or claim it. The link to the user and every block
+    /// made by or of the accounts go. Matches keep the accounts under their new name, so the
+    /// public history stays whole. Returns the PIDs, to sign out whoever uses them now.
+    pub fn anonymize(&self, user_id: i64, pid: Option<i32>) -> Result<Vec<i32>, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let error = |e: postgres::Error| e.to_string();
+        let mut client = self.client()?;
+        let mut transaction = client.transaction().map_err(error)?;
+        let pids: Vec<i32> = transaction
+            .query(
+                "SELECT pid FROM accounts WHERE user_id = $1 AND ($2::integer IS NULL OR pid = $2)
+                 ORDER BY pid FOR UPDATE",
+                &[&user_id, &pid],
+            )
+            .map_err(error)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        transaction
+            .execute(
+                "DELETE FROM blocks WHERE pid = ANY($1) OR blocked_pid = ANY($1)",
+                &[&pids],
+            )
+            .map_err(error)?;
+        for pid in &pids {
+            let mut key = [0u8; 16];
+            getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+            transaction
+                .execute(
+                    "UPDATE accounts SET username = 'Deleted #' || pid, kerberos_key = $2,
+                     user_id = NULL WHERE pid = $1",
+                    &[pid, &&key[..]],
+                )
+                .map_err(error)?;
+            // Whoever is signed in with it is signed out, as after a password change.
+            transaction
+                .execute(
+                    "SELECT pg_notify('passwords', $1::text)",
+                    &[&pid.to_string()],
+                )
+                .map_err(error)?;
+        }
+        if pid.is_none() {
+            transaction
+                .execute(
+                    "DELETE FROM stats_ignored_users WHERE user_id = $1",
+                    &[&user_id],
+                )
+                .map_err(error)?;
+        }
+        transaction.commit().map_err(error)?;
+        Ok(pids)
     }
 
     /// What the public statistics page shows.
@@ -1235,6 +1397,73 @@ mod tests {
         let key = database.by_pid(account.pid).unwrap().unwrap().key;
         assert_eq!(key, principal_key(account.pid, [3; 16]));
         clean();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_deleted_user_is_exported_then_anonymized() {
+        let database = Database::connect(&test_database()).unwrap();
+        let user = 990_000_001;
+        let other = 2_000_000_009;
+        let (account, _) = database
+            .create_for_user(user, "zz export-Q7Z", Some("secret"))
+            .unwrap();
+        let pid = account.pid as i32;
+        database.set_block(account.pid, other as u32, true).unwrap();
+        let id = database
+            .match_started(9_000_002, account.pid, Some(0), Some(1), &[account.pid])
+            .unwrap();
+        database.match_ended(id, None).unwrap();
+
+        let data = database.data_of(user).unwrap();
+        assert_eq!(data["accounts"][0]["username"], "zz export-Q7Z");
+        assert!(data["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == id));
+
+        // One account of the user, then all of them.
+        let (spare, _) = database
+            .create_for_user(user, "zz spare-Q7Z", Some("secret"))
+            .unwrap();
+        let spare = spare.pid as i32;
+        assert_eq!(database.anonymize(user, Some(spare)).unwrap(), vec![spare]);
+        assert_eq!(
+            database.anonymize(user, Some(spare)).unwrap(),
+            Vec::<i32>::new()
+        );
+        assert_eq!(database.anonymize(user, None).unwrap(), vec![pid]);
+        let renamed = format!("Deleted #{pid}");
+        assert!(!valid_name(&renamed));
+        assert_eq!(
+            database.by_name(&renamed).unwrap().unwrap().pid,
+            account.pid
+        );
+        assert!(database.by_name("zz export-Q7Z").unwrap().is_none());
+        assert_ne!(
+            database.by_pid(account.pid).unwrap().unwrap().key,
+            account.key
+        );
+        assert!(database.accounts_of(user).unwrap().is_empty());
+        assert!(!database
+            .blocks()
+            .unwrap()
+            .contains(&(account.pid, other as u32)));
+        let history = database.matches(1000).unwrap();
+        let row = history.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.host, renamed);
+
+        let mut client = database.client.lock().unwrap();
+        client
+            .execute("DELETE FROM matches WHERE id = $1", &[&id])
+            .unwrap();
+        client
+            .execute(
+                "DELETE FROM accounts WHERE pid = ANY($1)",
+                &[&vec![pid, spare]],
+            )
+            .unwrap();
     }
 
     #[test]

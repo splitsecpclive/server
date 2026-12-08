@@ -95,6 +95,9 @@ Endpoints (implemented in `src/api.rs`):
 | `POST /api/v1/accounts/claim` `{user_id, username, password}` | link an account made in the game, proven by its password |
 | `POST /api/v1/accounts/claim-key` `{user_id, tag, password}` | link the Back on Air account with that tag |
 | `POST /api/v1/accounts/{pid}/password` `{user_id, password?}` | new game password; signs the account out |
+| `POST /api/v1/accounts/{pid}/anonymize` `{user_id}` | the user deleted that game account: renamed `Deleted #<pid>` (a name nobody can create), given a random key, unlinked, its blocks (both ways) removed, signed out; its matches keep it under the new name. 404 if the user does not own it |
+| `POST /api/v1/accounts/anonymize` `{user_id}` | the same for every game account of a website user being deleted, and its `stats_ignored_users` row |
+| `GET /api/v1/data?user_id=ID` | the user's data export: their accounts, the blocks they made, the matches they played (with car, mode, track, times) and the days they were counted |
 | `GET /api/v1/blocks?user_id=ID` | blocks made by the user's accounts |
 | `POST /api/v1/blocks/unblock` `{user_id, pid, blocked_pid}` | lift a block; takes effect at once |
 | `GET /api/v1/statistics` | `server_now` and the last 30 days, for the public page |

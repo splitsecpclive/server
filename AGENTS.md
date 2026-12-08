@@ -88,6 +88,7 @@ Agreed order:
  * `src/raceprotocol.rs`: reads what the race tunnel carries, to count events and note anomalies; it must never hold traffic back. Format in `docs/race-protocol.md`
  * Tray app: github.com/splitsecpclive/desktop, its own repository and releases; uses the protocol crate from here by git tag
  * `mods/`: local debugging tools loaded into the game, never for public online play: `overlay` (in-game map, standings and projection), `telemetry-log` (datagram logger and the DLL injector), `local-state` (reads car state and the track graph from memory). Windows, 32-bit; each has a README with its build
+ * `src/sealed.rs`: encryption of the saved restart state (`SPLITSECPC_STATE_KEY`), which holds players' addresses
  * `src/metrics.rs`: Prometheus metrics (`SPLITSECPC_METRICS`); label values must stay fixed strings, never anything about a player
  * Website: github.com/splitsecpclive/web, its own repository, crate, image and Argo Application; its own database, and the game server's API for game accounts, blocks and statistics
 

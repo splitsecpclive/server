@@ -74,6 +74,11 @@ struct PasswordRequest {
 }
 
 #[derive(Deserialize)]
+struct UserRequest {
+    user_id: i64,
+}
+
+#[derive(Deserialize)]
 struct UnblockRequest {
     user_id: i64,
     pid: i32,
@@ -480,6 +485,57 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                     json(200, &serde_json::json!({ "ok": true }))
                 }
                 Err(error) => account_error(error),
+            }
+        }
+        // A website user deleted one of their game accounts: as below, for that one only.
+        ("POST", ["api", "v1", "accounts", pid, "anonymize"]) => {
+            let Ok(pid) = pid.parse::<i32>() else {
+                return error(400, "invalid", "invalid PID");
+            };
+            let Some(body) = parse::<UserRequest>(&request.body) else {
+                return error(400, "invalid", "invalid JSON");
+            };
+            match state.database.anonymize(body.user_id, Some(pid)) {
+                Ok(pids) if pids.is_empty() => account_error(AccountError::NotFound),
+                Ok(pids) => {
+                    state
+                        .config
+                        .signed_out
+                        .lock()
+                        .expect("sign-out lock")
+                        .extend(pids.iter().map(|&pid| pid as u32));
+                    json(200, &serde_json::json!({ "anonymized": pids.len() }))
+                }
+                Err(message) => account_error(AccountError::Database(message)),
+            }
+        }
+        // A website user's data export: everything about their game accounts.
+        ("GET", ["api", "v1", "data"]) => {
+            let Some(user_id) = user_id(&request.query) else {
+                return error(400, "invalid", "user_id is required");
+            };
+            match state.database.data_of(user_id) {
+                Ok(data) => json(200, &data),
+                Err(message) => account_error(AccountError::Database(message)),
+            }
+        }
+        // A website user deleted their account: their game accounts stay in the match history
+        // under an anonymous name, and nobody can sign in with them again.
+        ("POST", ["api", "v1", "accounts", "anonymize"]) => {
+            let Some(body) = parse::<UserRequest>(&request.body) else {
+                return error(400, "invalid", "invalid JSON");
+            };
+            match state.database.anonymize(body.user_id, None) {
+                Ok(pids) => {
+                    state
+                        .config
+                        .signed_out
+                        .lock()
+                        .expect("sign-out lock")
+                        .extend(pids.iter().map(|&pid| pid as u32));
+                    json(200, &serde_json::json!({ "anonymized": pids.len() }))
+                }
+                Err(message) => account_error(AccountError::Database(message)),
             }
         }
         ("GET", ["api", "v1", "tracks", track, "roads"]) => {
