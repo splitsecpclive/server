@@ -11,7 +11,7 @@ The website's public `/statistics` page shows players and lobbies at the moment 
 
 Website accounts can turn on two-factor sign-in with an authenticator app (`/security`), with recovery codes; it does not apply to signing in to the game. The authenticator secret is encrypted with `APP_KEY`, so changing that key breaks it.
 
-Passkeys, added on the same page, sign in to the website without a password (and without the authenticator code). They are bound to the host in `APP_URL`, so moving the site breaks them, and they need `SESSION_DRIVER=database`.
+Passkeys, added on the same page, sign in to the website without a password (and without the authenticator code). They are bound to the host in `APP_URL`, so moving the site breaks them, and they need a database session store (`SESSION_DRIVER=encrypted-database`, which the website uses to keep sessions' IP addresses and browsers encrypted, or `database`).
 
 The website (a separate repository, [splitsecpclive/web](https://github.com/splitsecpclive/web)) links OpenSSL, so build it on Linux (on Windows, in WSL) with the OpenSSL development package installed.
 
@@ -68,7 +68,7 @@ The website's repository builds its own image: it serves on port 8000 (health ch
 
 With `BACK_ON_AIR_SERVER=host:port` set on the website, linking by key file also takes a name: if no account here matches, that server is asked whether the name goes with the key file, and the name is then reserved for the player here. It is sent only the name. Tried against this project's server only; ask whoever runs the other server before pointing the website at it.
 
-On the website (`/register`), players can make a website account, create game accounts and get new game passwords, and link an account made from inside the game by entering its game password, or one made by [Back on Air](https://github.com/xenophobentx/back-on-air) with its key file and the Steam account linked by signing in with Steam (the file is read in the browser only; linking Steam through its OpenID sign-in fills the ID in, and needs `APP_URL` to be the public address), and unblock players their game accounts blocked. Password reset emails need `MAIL_MAILER=smtp` with `MAIL_HOST`, `MAIL_PORT` and `MAIL_ENCRYPTION` (`starttls`, `tls` or `none`; no authentication), and a queue worker (`queue:work`). 2FA and passkeys are planned.
+On the website (`/register`), players can make a website account, create game accounts and get new game passwords, and link an account made from inside the game by entering its game password, or one made by [Back on Air](https://github.com/xenophobentx/back-on-air) with its key file and the Steam account linked by signing in with Steam (the file is read in the browser only; linking Steam through its OpenID sign-in fills the ID in, and needs `APP_URL` to be the public address), and unblock players their game accounts blocked. Password reset emails need `MAIL_MAILER=smtp` with `MAIL_HOST`, `MAIL_PORT` and `MAIL_ENCRYPTION` (`starttls`, `tls` or `none`; no authentication), and a queue worker (`queue:work`). Players can also sign in with Discord (`DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET`, callback `/auth/discord/callback`) or link it to an existing account from the dashboard, download everything the site and this server hold about them (`/security`), and delete their account: its game accounts are anonymized at once, and the website account 14 days later unless they sign in again or follow the emailed link.
 
 ```sh
 splitsecpclive account YourName
@@ -111,7 +111,7 @@ Set `SPLITSECPC_RACE_PORTS` to how many of those ports the deployment exposes, s
 
 **Saved state is encrypted:** on a restart the lobby server and the tunnels process save the signed-in games, with their IP addresses, to the `server_state` table, and take them back on the next start (within 5 minutes; the row is deleted either way). Set `SPLITSECPC_STATE_KEY` to 64 hex digits (`openssl rand -hex 32`), the same for both processes, and the saved state is sealed with ChaCha20-Poly1305 (`src/sealed.rs`). Without it the state is stored in the clear and a warning is logged; a sealed state that cannot be opened (another key, or none) is dropped and the games sign in again.
 
-Set `SPLITSECPC_REPLAY_DIR` to a private directory to record each tunneled race there. The server writes each datagram to one private file per match as it arrives, so an interrupted match still leaves a readable recording; the database stores the match's mode, map, players, cars and the file's size and SHA-256, and the website's `/matches` page shows them. A match with a replay also gets a `/matches/{id}` viewer: the server decodes the car updates into positions and the page draws them on a timeline. The files never contain an IP address and are never served; the API returns only the metadata and decoded frames. Without this variable, matches are still recorded, but without a replay file. Keep the directory private: it holds the players' own race traffic.
+Set `SPLITSECPC_REPLAY_DIR` to a private directory to record each tunneled race there. The server writes each datagram to one private file per match as it arrives, so an interrupted match still leaves a readable recording; the database stores the match's mode, map, players, cars and the file's size and SHA-256, and the website's `/matches` page shows them. A match with a replay also gets a `/matches/{id}` viewer: the server decodes the car updates into positions and the page draws them on a timeline. The files hold the games' own join messages, station addresses included, so they are never served; the API returns only the metadata and decoded frames. Without this variable, matches are still recorded, but without a replay file. Keep the directory private: it holds the players' own race traffic.
 
 Set `SPLITSECPC_NOTIFICATIONS=1` to tell players when others join or leave their lobby. It is off by default because the message layout is unverified, but `SPLITSECPC_STANDIN` turns it on: the stand-in exists for the game only as a join notice.
 
@@ -215,8 +215,9 @@ RECV <<< 3f31310c04eb55f6010004eb55f6f5
  * Two-player public races. A public lobby calls the launch method as soon as it exists, before anyone joins; answering it keeps the lobby open (the race itself starts between the games). `SPLITSECPC_STANDIN` adds a fake third participant to a public lobby with exactly two real players and keeps it through the launch, so the game's count reaches three. Tried with the game: the stand-in is listed and probed, but a whole two-player public race is still unverified
  * Verify notifications (the game answers them; whether they are required is untested), and a stored friends list (Add and Remove currently block and unblock)
  * Test the race tunnel with more than two players
+ * Start a public race with three players, on this server (also untested on the other two)
  * The game's leaderboards (protocols 101 and 102, currently refused)
- * "Sign in through Steam" on the website (OpenID 2.0); it cannot authenticate the game itself
+ * Operator tools to disable or delete an account (the terms allow it; today it means the private API's anonymize call or the database)
 
 ## Thanks
 
