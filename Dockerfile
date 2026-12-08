@@ -9,6 +9,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY protocol protocol
 COPY migrations migrations
+COPY data data
 # Shown in the build_info metric.
 ARG SPLITSECPC_COMMIT=unknown
 RUN SPLITSECPC_COMMIT="$SPLITSECPC_COMMIT" cargo build --release --locked
