@@ -3,6 +3,7 @@ extern crate splitsecpclive_protocol;
 
 mod accounts;
 mod api;
+mod health;
 mod limits;
 mod matchmaking;
 mod metrics;
@@ -31,6 +32,9 @@ const USAGE: &str = "Usage:
                                           races outlive a server restart (see
                                           src/tunnels.rs for its environment)
   splitsecpclive tunnels stop             ask it to stop after its races
+  splitsecpclive health [address]         exit 0 if both server ports answer
+                                          the game's opening packet; default
+                                          127.0.0.1:31120
   splitsecpclive relay <remote> [listen]  default: 127.0.0.1:31120
   splitsecpclive account <username> [-]   create or reset a game password;
                                           with -, read it from standard input
@@ -102,6 +106,18 @@ fn server(listen: &str) -> io::Result<()> {
         &database_url(),
         &env("SPLITSECPC_ADDRESS", "127.0.0.1"),
     )
+}
+
+/// Checks that both server ports answer the game's opening packet.
+fn health(address: &str) -> io::Result<()> {
+    use std::net::ToSocketAddrs;
+    let address = address
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other("no such address"))?;
+    health::check(address).map_err(io::Error::other)?;
+    println!("Healthy: both ports of {address} answer.");
+    Ok(())
 }
 
 /// Asks the tunnels process at `SPLITSECPC_TUNNELS` to stop after its races.
@@ -197,6 +213,8 @@ fn main() -> ExitCode {
         ["server", listen] => server(listen),
         ["tunnels"] => tunnels::run(&database_url()),
         ["tunnels", "stop"] => tunnels_stop(),
+        ["health"] => health(&format!("127.0.0.1:{DEFAULT_PORT}")),
+        ["health", address] => health(address),
         ["relay", remote] => relay::run(&format!("127.0.0.1:{DEFAULT_PORT}"), remote),
         ["relay", remote, listen] => relay::run(listen, remote),
         ["replay", file] => replay_csv(file, None),

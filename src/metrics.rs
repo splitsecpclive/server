@@ -272,6 +272,11 @@ fn answer(stream: TcpStream) -> io::Result<()> {
     }
     let (status, body) = if request.starts_with("GET /metrics ") {
         ("200 OK", render())
+    } else if request.starts_with("GET /health ") {
+        match crate::health::status() {
+            None => ("200 OK", "ok\n".to_string()),
+            Some(problem) => ("503 Service Unavailable", problem + "\n"),
+        }
     } else {
         ("404 Not Found", String::new())
     };
@@ -282,8 +287,8 @@ fn answer(stream: TcpStream) -> io::Result<()> {
     )
 }
 
-/// Serves `/metrics`, one request at a time. There is no authentication: the
-/// port must not be reachable from outside.
+/// Serves `/metrics` and `/health`, one request at a time. There is no
+/// authentication: expose `/health` alone, never the port itself.
 pub fn serve(listen: impl ToSocketAddrs) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(listen)?;
     let address = listener.local_addr()?;

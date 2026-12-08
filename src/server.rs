@@ -1568,6 +1568,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let accounts = Arc::new(Database::connect(database).map_err(io::Error::other)?);
     let authentication = UdpSocket::bind(listen)?;
     let mut address = authentication.local_addr()?;
+    crate::health::set_target(address);
     address.set_port(
         address
             .port()

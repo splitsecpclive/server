@@ -83,7 +83,7 @@ This creates the account, or resets its password, and prints a new game password
 
 Release builds log warnings and errors only, which includes anything unrecognised; debug builds (`cargo run`) log everything. `SPLITSECPC_LOG=error|warn|info|debug` overrides either. `info` follows players by name and PID and says what each known call asked for. Up to `info`, no password keys or player IP addresses are logged (an address shows as a label like `client #1a2b3c`); unrecognised calls are printed raw, whatever they hold. `debug` adds every packet as bytes, from which both can be recovered.
 
-Set `SPLITSECPC_METRICS` to a `host:port`, such as `127.0.0.1:9464`, to serve Prometheus metrics at `/metrics`. There is no authentication, so keep that port private. The series are described in their `HELP` lines and say nothing about individual players. No latency is measured between two games: through the tunnel it is roughly the sum of each game's round trip to the server (`splitsecpc_client_rtt_seconds`, which only covers the secure connection and login traffic, not the tunnel itself).
+Set `SPLITSECPC_METRICS` to a `host:port`, such as `127.0.0.1:9464`, to serve Prometheus metrics at `/metrics`. There is no authentication, so keep that port private. The series are described in their `HELP` lines and say nothing about individual players. No latency is measured between two games: through the tunnel it is roughly the sum of each game's round trip to the server (`splitsecpc_client_rtt_seconds`, which only covers the secure connection and login traffic, not the tunnel itself). The same listener answers `GET /health`: `200 ok` when both server ports answer the game's opening packet, `503` with what failed otherwise (in the tunnels process, `200` while it runs). Expose that path alone if an uptime monitor needs it. `splitsecpclive health [address]` makes the same check once and exits 0 or 1, for container probes.
 
 Set `SPLITSECPC_API` to a `host:port` and `SPLITSECPC_API_TOKEN` to a secret to serve the game server's private API, which the website uses for game accounts, blocks and statistics (`docs/game-web-split.md`). Every call carries `Authorization: Bearer` with that token; `GET /health` needs none. Keep it off the public internet: it can change game passwords. `GET /api/v1/status` gives the lobby and player counts, and `POST /api/v1/shutdown` asks the server to save its sessions and lobbies and exit, like `SIGTERM`.
 
@@ -122,6 +122,7 @@ splitsecpclive account <username> [-]   with -, reads the password from standard
 splitsecpclive migrate                  create or update the game database
 splitsecpclive tunnels                  run the tunnels apart from the server
 splitsecpclive tunnels stop             ask them to stop once races have ended
+splitsecpclive health [address]         exit 0 if both server ports answer
 ```
 
 The server uses two UDP ports: the one given (authentication) and the next one up (secure server), so `31120` and `31121` by default. The relay forwards both.
