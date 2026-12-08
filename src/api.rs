@@ -194,6 +194,22 @@ struct MatchView {
     players: Vec<MatchPlayerView>,
 }
 
+/// Where a match's replay file is, if this server has a replay folder and the file is still in it
+/// (files can be lost or removed while the row stays). None for a name that could leave the folder.
+fn stored_replay(file: &str) -> Option<std::path::PathBuf> {
+    let directory = std::env::var("SPLITSECPC_REPLAY_DIR")
+        .ok()
+        .filter(|directory| !directory.is_empty())?;
+    replay_in(Path::new(&directory), file)
+}
+
+fn replay_in(directory: &Path, file: &str) -> Option<std::path::PathBuf> {
+    if file.is_empty() || file.contains(['/', '\\']) || file.contains("..") {
+        return None;
+    }
+    Some(directory.join(file)).filter(|path| path.is_file())
+}
+
 fn match_view(row: MatchRow) -> MatchView {
     MatchView {
         id: row.id,
@@ -203,7 +219,7 @@ fn match_view(row: MatchRow) -> MatchView {
         visibility: row.visibility,
         track: row.track,
         started_at: row.started_at,
-        has_replay: row.has_replay,
+        has_replay: row.replay_file.as_deref().and_then(stored_replay).is_some(),
         players: row
             .players
             .into_iter()
@@ -585,15 +601,9 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
             let Some(row) = row else {
                 return error(404, "not_found", "No replay for that match.");
             };
-            let Some(directory) = std::env::var("SPLITSECPC_REPLAY_DIR")
-                .ok()
-                .filter(|directory| !directory.is_empty())
-            else {
+            let Some(path) = stored_replay(&row.file) else {
                 return error(404, "not_found", "No replay is stored.");
             };
-            if row.file.contains(['/', '\\']) || row.file.contains("..") {
-                return error(500, "unavailable", "The replay file name is invalid.");
-            }
             let cell = request
                 .query
                 .split('&')
@@ -603,7 +613,6 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 })
                 .unwrap_or(replay::DEFAULT_CELL)
                 .clamp(0.0, 100_000.0);
-            let path = Path::new(&directory).join(&row.file);
             match replay::read_with_cell(&path, cell) {
                 Ok(replay) => json(
                     200,
@@ -838,4 +847,30 @@ pub fn serve(listen: impl ToSocketAddrs, token: String, state: State) -> io::Res
         }
     });
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replay_counts_only_while_its_file_is_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("ssr-api-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("match-1.race"), b"x").unwrap();
+
+        assert_eq!(
+            replay_in(&dir, "match-1.race"),
+            Some(dir.join("match-1.race"))
+        );
+        // The row outlives a lost or removed file.
+        assert_eq!(replay_in(&dir, "match-2.race"), None);
+        // Names that would leave the folder.
+        assert_eq!(replay_in(&dir, "../match-1.race"), None);
+        assert_eq!(replay_in(&dir, "sub/match-1.race"), None);
+        assert_eq!(replay_in(&dir, r"sub\match-1.race"), None);
+        assert_eq!(replay_in(&dir, ""), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

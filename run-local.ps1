@@ -193,6 +193,8 @@ if (-not (Get-DevTunnels)) {
 # The lobby server.
 $env:SPLITSECPC_API = '127.0.0.1:9470'
 $env:SPLITSECPC_API_TOKEN = 'test'
+# Read-only here (the tunnels write it): the API serves replays and folds them into road maps.
+$env:SPLITSECPC_REPLAY_DIR = Join-Path $logs 'replays'
 $env:SPLITSECPC_ADDRESS = '192.168.3.30'
 $env:SPLITSECPC_NOTIFICATIONS = '1'
 if ($NoStandin) {

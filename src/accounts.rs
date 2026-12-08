@@ -74,8 +74,8 @@ pub struct MatchRow {
     /// ISO 8601 in UTC, as PostgreSQL formats it.
     pub started_at: String,
     pub players: Vec<MatchPlayerRow>,
-    /// Whether a private replay file was stored.
-    pub has_replay: bool,
+    /// The private replay file's name, if one was stored (it may since have been removed).
+    pub replay_file: Option<String>,
 }
 
 /// A match's private replay file and the players it belongs to.
@@ -1198,7 +1198,7 @@ impl Accounts for Database {
                         to_char(m.started_at AT TIME ZONE 'UTC',
                                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                         p.pid, COALESCE(a.username, p.pid::text), p.car,
-                        m.replay_file IS NOT NULL
+                        m.replay_file
                  FROM (SELECT * FROM matches WHERE ended_at IS NOT NULL
                        ORDER BY started_at DESC, id DESC LIMIT $1 OFFSET $2) m
                  JOIN match_players p ON p.match_id = m.id
@@ -1221,7 +1221,7 @@ impl Accounts for Database {
                     track: row.get(5),
                     started_at: row.get(6),
                     players: Vec::new(),
-                    has_replay: row.get(10),
+                    replay_file: row.get(10),
                 });
             }
             out.last_mut()
