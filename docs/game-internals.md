@@ -426,6 +426,62 @@ cars' positions read during `Present` are about two frames (33 ms at 60 fps)
 behind the picture: moving each car along its velocity by 33 ms lined the
 boxes up, 66 ms put them a car's length ahead.
 
+## AI drivers
+
+**Checked** on 2026-12-08: each game picks the AI drivers itself, from inputs
+both games share, so no AI name or driver number is ever sent. Predicted from
+the recorded seed and matched against the game's own entrant list in three
+races in a row (a new lobby and two rematches), all six names each time, plus
+one race reproduced afterwards.
+
+The online setup (`0x517F2E` onwards, race type `[R+0]` = 7 for a Quick Race;
+`R` is the race object, static at `0x00D6EE78`, whose player records at
+`R+0x348 + 0xC8*n` are the `P` above):
+
+1. **Race rating.** For race types 6 and 7: the mean of the human players' car
+   ratings, then the larger of that and `[R+0x9AC]` (0 online). A car's rating
+   is `+0x19C` (float) of its entry in the car table (`[0xD64E4C]`: count at
+   `+4`, `0x1BC`-byte entries at `[+8]`, the model name first): `0x516D90`.
+   Supercar_07 is 0.75 and Musclecar_01 0.2, for example.
+2. **Difficulty.** `[R+0x9A8]` through a table at `0x518BB4`: 1 gives 0.25, 2
+   gives 0.5, 0 and 3 give 0. Seen as 2.
+3. **Seed.** `0x517280` takes 666 if `[R+0x9B2]` is set, the network session
+   seed when its flag is set (race types 6 and 7), and a local value
+   otherwise. The session seed is read from the host's room state
+   (`cATVNetDORoomState`, handle `0x06C00007`, kept at `0x00D91E70`; the
+   `u32` at offset 6 of its 103-byte message). The host stamps it with its
+   own clock in milliseconds since the lobby opened: when the lobby opens
+   (331 and 333 seen), when a race starts, at the finish, and when the
+   players return to the lobby. The stamp current while the players are in
+   the lobby is the one used, which is why the names show there already.
+4. **Pick** (`0x517280`). The pool is the 92 driver profiles at `[0xD64E24]`
+   (`u32` count, then pointers; each profile has its number at `+0`, its name
+   at `+4` and its car model at `[+0x30]`; every driver always drives the same
+   car, ATKINSON a Truck_02, PATEL a Supercar_06). Candidates are the drivers
+   whose car rating is within 0.15 of the race rating; preferred are those
+   between `target - 0.15` and `target`, where
+   `target = rating + 0.25 * difficulty + 0.01`. Eight picks, from the
+   preferred ones while any are left, then from the rest:
+
+   ```
+   seed = (lcg(seed) + 1) & 0x3FFFFFFF
+   index = ((seed >> 15) * count) >> 15        # remove the pick from its list
+   ```
+
+   where `lcg(a)` is `a * 0x1DF5E0D` truncated to 30 bits, computed in 15-bit
+   halves (`0x576500`: `((a>>15)*b' + (b>>15)*a') << 15 & 0xFFFF8000` plus
+   `a' * b'`, where `x'` is `x & 0x7FFF`).
+5. **Order.** The picks are sorted by driver number (`0x516E10`), and the AI
+   slots take them in that order; the racers' names end up in a static array
+   of eight 0x28-byte strings at `0x00D723E8` (humans first).
+
+The season's rivals (RIGG, BRAWN, THE HAMMER, ...) come from a second list of
+28 at `[0xD64E24] + 0x18C`, picked by `0x5170A0` with the fixed seed
+123456789; that path (`0x517790`) is the one taken when the setup's
+parameter file matches, not online.
+
+The names are the developers' surnames, from the credits.
+
 ## Other names worth knowing
 
 **Read**, from strings only:

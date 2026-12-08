@@ -222,7 +222,7 @@ by their vtables, `game-internals.md`) hold these handles:
 | 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: mode and track (`02 05 00 00 06 01 20/21 <mode> <track>`) |
 | 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
 | 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |
-| 27 | `0x06C00007` | `cATVNetDORoomState`, one, the host's | `0x02`, 103 bytes: every slot's object handles, a `deadbeef` marker and a counter |
+| 27 | `0x06C00007` | `cATVNetDORoomState`, one, the host's | `0x02`, 103 bytes: the AI seed, every slot's object handles, a `deadbeef` marker and a counter (below) |
 | 28 | `0x0700xxxx` | `cATVNetDOPeerGameState`, one per game | `0x02`, 7 bytes: one byte that counts up (3, 4, 6, 7 seen) |
 | 29 | `0x0740xxxx` | `cATVNetDOPlayerUpdater`, one per car | `0x02`, 29 bytes: the car update above |
 | 30 | `0x0780xxxx` | `cATVNetDOPhysicsObjectUpdater`, one in a race | none seen |
@@ -252,6 +252,44 @@ not the power meter. Its 16 bytes (offset 6 on):
 Joining a race also sends player names, car model names, lobby settings as
 `KEY=value` text and station addresses.
 
+### Player data (type `0x02`, 41 bytes, class 25, dataset 1)
+
+**Confirmed** 2026-12-08 against the lobby screen of two games. Offsets in
+the message:
+
+| Offset | Field |
+|---|---|
+| 6 | 8 bytes, unknown (`ff ff ff ff ff ff 00 00` from one game, `00 1c 00 00 00 42 00 00` from the other) |
+| 14 | `57 4d ba 68` |
+| 18 | the player's name, 16 bytes with its NUL |
+| 34 | unknown (`00` and `08` seen) |
+| 35 | the racing number shown in the lobby (98, 99; 90 seen too, so it changes) |
+| 36 | `00` or `02`, changing with the number |
+| 37 | the credits shown in the lobby (8 and 2) |
+
+### Player slot (type `0x02`, 41 bytes, class 26)
+
+**Confirmed** 2026-12-08 in every recording with it. `02 <slot handle> 01
+<game mode handle> <local> <name, NUL-terminated> ... <car handle> <human>`:
+the car handle (class 29, the car update's object) at offset 36, the last
+byte at 40. `local` is 1 only from the game whose own player drives that car;
+the other game relays the slot with it clear, so it names the driver
+(`replay.rs`). `human` is 1 for a player's car and 0 for an AI car in every
+copy, relayed or not. An AI slot's name is empty, followed by leftover memory
+(`de ad be ef` fill, scraps of other messages). In the lobby only the
+players' slots exist, with no car handle; the AI slots are created at the
+launch. In a rematch the host sends no slots for its own cars.
+
+### Room state (type `0x02`, 103 bytes, class 27)
+
+**Confirmed** 2026-12-08. The `u32` at offset 6 is the seed of the AI drivers'
+pick (`game-internals.md`, AI drivers): the host's clock in milliseconds since
+the lobby opened, stamped when the lobby opens, when a race starts, at the
+finish and when the players return to the lobby. Then the eight slot handles
+(class 26), the eight truck handles (class 31), and at the end a counter and
+an 8-byte value that change with every send. In the lobby the handles are
+zero.
+
 ### A host who leaves
 
 **Seen** on 2026-12-08: when the host left a private lobby, the other game
@@ -274,8 +312,9 @@ Probably not sent at all (2026-12-07, every datagram in eight in-game captures,
 74,701 sent by one machine, searched; not yet checked from the game's code):
 
 - **AI driver names**: none appears as text, ASCII or UTF-16, while player
-  names do (in the 41-byte type `0x02` message). If they are shared, it is as
-  a number, in a message not decoded yet.
+  names do (in the 41-byte type `0x02` message). They are not shared at all:
+  each game picks the same drivers from the room state's seed (Room state,
+  above).
 - **The power play meter**: every byte of the car update is accounted for, and
   the power play event's fields depend on the power play, not on who fired it
   or how full their meter was. The only frequent message is the car update, so
