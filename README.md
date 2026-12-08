@@ -218,6 +218,9 @@ RECV <<< 3f31310c04eb55f6010004eb55f6f5
  * Start a public race with three players, on this server (also untested on the other two)
  * The game's leaderboards (protocols 101 and 102, currently refused)
  * Operator tools to disable or delete an account (the terms allow it; today it means the private API's anonymize call or the database)
+ * Lap and finish times in match history and replays (the clock in each car's game mode data, not yet decoded)
+ * A live view of a race under way on the website
+ * Discord presence, invites and joins through the tray app (Discord Social SDK)
 
 ## Thanks
 

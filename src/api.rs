@@ -550,22 +550,25 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
             }
         }
         ("GET", ["api", "v1", "matches"]) => {
-            let limit = request
-                .query
-                .split('&')
-                .find_map(|pair| {
+            let number = |name: &str| {
+                request.query.split('&').find_map(|pair| {
                     let (key, value) = pair.split_once('=')?;
-                    (key == "limit")
-                        .then(|| value.parse::<i64>().ok())
-                        .flatten()
+                    (key == name).then(|| value.parse::<i64>().ok()).flatten()
                 })
-                .unwrap_or(20)
-                .clamp(1, 100);
-            match state.database.matches(limit) {
-                Ok(matches) => json(
+            };
+            let limit = number("limit").unwrap_or(20).clamp(1, 100);
+            // Past the end gives an empty page; the website stops at `total`.
+            let offset = number("offset").unwrap_or(0).clamp(0, 1_000_000);
+            let listed = state
+                .database
+                .matches(limit, offset)
+                .and_then(|matches| Ok((matches, state.database.match_count()?)));
+            match listed {
+                Ok((matches, total)) => json(
                     200,
                     &serde_json::json!({
-                        "matches": matches.into_iter().map(match_view).collect::<Vec<_>>()
+                        "matches": matches.into_iter().map(match_view).collect::<Vec<_>>(),
+                        "total": total,
                     }),
                 ),
                 Err(message) => account_error(AccountError::Database(message)),

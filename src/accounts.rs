@@ -204,8 +204,14 @@ pub trait Accounts: Send + Sync {
     }
 
     /// Recent matches, newest first.
-    fn matches(&self, _limit: i64) -> Result<Vec<MatchRow>, String> {
+    /// Ended matches, newest first, skipping the first `offset`.
+    fn matches(&self, _limit: i64, _offset: i64) -> Result<Vec<MatchRow>, String> {
         Ok(Vec::new())
+    }
+
+    /// How many ended matches there are, for paging through them.
+    fn match_count(&self) -> Result<i64, String> {
+        Ok(0)
     }
 
     /// A player who joined the lobby after the launch.
@@ -1182,7 +1188,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn matches(&self, limit: i64) -> Result<Vec<MatchRow>, String> {
+    fn matches(&self, limit: i64, offset: i64) -> Result<Vec<MatchRow>, String> {
         let _timer = Timer::start("splitsecpc_database_query_seconds", "");
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
@@ -1194,12 +1200,12 @@ impl Accounts for Database {
                         p.pid, COALESCE(a.username, p.pid::text), p.car,
                         m.replay_file IS NOT NULL
                  FROM (SELECT * FROM matches WHERE ended_at IS NOT NULL
-                       ORDER BY started_at DESC, id DESC LIMIT $1) m
+                       ORDER BY started_at DESC, id DESC LIMIT $1 OFFSET $2) m
                  JOIN match_players p ON p.match_id = m.id
                  LEFT JOIN accounts host ON host.pid = m.host_pid
                  LEFT JOIN accounts a ON a.pid = p.pid
                  ORDER BY m.started_at DESC, m.id DESC, p.pid",
-                &[&limit],
+                &[&limit, &offset],
             )
             .map_err(|e| e.to_string())?;
         let mut out: Vec<MatchRow> = Vec::new();
@@ -1228,6 +1234,18 @@ impl Accounts for Database {
                 });
         }
         Ok(out)
+    }
+
+    fn match_count(&self) -> Result<i64, String> {
+        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let row = client
+            .query_one(
+                "SELECT count(*) FROM matches WHERE ended_at IS NOT NULL",
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(row.get(0))
     }
 
     fn match_player(&self, id: i64, pid: u32) -> Result<(), String> {
@@ -1450,7 +1468,7 @@ mod tests {
             .blocks()
             .unwrap()
             .contains(&(account.pid, other as u32)));
-        let history = database.matches(1000).unwrap();
+        let history = database.matches(1000, 0).unwrap();
         let row = history.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.host, renamed);
 
@@ -1494,7 +1512,7 @@ mod tests {
         database
             .match_ended(id, Some(("match-test.race", 123, [7; 32])))
             .unwrap();
-        let found = database.matches(100).unwrap();
+        let found = database.matches(100, 0).unwrap();
         let row = found.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.mode, Some(3));
         assert_eq!(row.track, Some(4));
@@ -1505,12 +1523,25 @@ mod tests {
             .iter()
             .any(|player| player.pid == host && player.car.as_deref() == Some("Musclecar_01")));
 
+        // Paged: the next page starts where the first ended, and the count
+        // covers every ended match.
+        let total = database.match_count().unwrap();
+        assert!(total >= 1);
+        let first = database.matches(1, 0).unwrap();
+        let second = database.matches(1, 1).unwrap();
+        assert_eq!(first.len(), 1);
+        if total >= 2 {
+            assert_eq!(second.len(), 1);
+            assert_ne!(first[0].id, second[0].id);
+        }
+        assert!(database.matches(1, total).unwrap().is_empty());
+
         // A lobby that never played a race stays out of the history.
         let pending = database
             .match_started(9_000_001, host, Some(0), Some(1), &[host])
             .unwrap();
         assert!(!database
-            .matches(100)
+            .matches(100, 0)
             .unwrap()
             .iter()
             .any(|row| row.id == pending));

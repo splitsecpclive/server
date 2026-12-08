@@ -102,7 +102,7 @@ Endpoints (implemented in `src/api.rs`):
 | `POST /api/v1/blocks/unblock` `{user_id, pid, blocked_pid}` | lift a block; takes effect at once |
 | `GET /api/v1/statistics` | `server_now` and the last 30 days, for the public page |
 | `GET /api/v1/statistics/now` | only the current numbers, for the page's live updates |
-| `GET /api/v1/matches?limit=N` | the most recent started matches, with host, mode, map, players and cars |
+| `GET /api/v1/matches?limit=N&offset=M` | ended matches, newest first, skipping `M` (at most 100 a page), with host, mode, map, players and cars; `total` counts them all, for paging |
 | `GET /api/v1/matches/{id}/replay` | decoded car frames for the viewer: time, sender, car, position, steering and place; no packets, addresses or station URLs |
 
 `now` holds `players`, `lobbies`, `lobby_players`, `modes` (`race`,
