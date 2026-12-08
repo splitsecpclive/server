@@ -136,6 +136,22 @@ struct ActiveMatch {
 /// The header holds the match and its PIDs; the DB has the names and cars.
 /// Records are `u32 time_ms, u32 sender, u16 length, bytes`. There is no IP
 /// address in it, and it is never served as it is.
+const REPLAY_BYTES: &str = "splitsecpc_replay_bytes";
+
+/// The size of the replay files already in `dir`, read once at start; after
+/// that the gauge follows what is written and deleted.
+fn replay_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "race"))
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 struct ReplayFile {
     writer: BufWriter<File>,
     hasher: Sha256,
@@ -147,6 +163,10 @@ impl ReplayFile {
     fn create(dir: &Path, match_id: i64, players: &[u32]) -> io::Result<Self> {
         create_dir_all(dir)?;
         let name = format!("match-{match_id}.race");
+        // A file of the same name is overwritten: it no longer counts.
+        if let Ok(old) = std::fs::metadata(dir.join(&name)) {
+            metrics::subtract(REPLAY_BYTES, "", old.len());
+        }
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -173,6 +193,7 @@ impl ReplayFile {
         self.writer.write_all(data)?;
         self.hasher.update(data);
         self.bytes += data.len() as i64;
+        metrics::add(REPLAY_BYTES, "", data.len() as u64);
         Ok(())
     }
 
@@ -385,8 +406,12 @@ impl Table {
             }
         }
         if !raced {
-            if let (Some((name, _, _)), Some(dir)) = (replay.as_ref(), self.replay_dir.as_deref()) {
-                let _ = std::fs::remove_file(dir.join(name));
+            if let (Some((name, bytes, _)), Some(dir)) =
+                (replay.as_ref(), self.replay_dir.as_deref())
+            {
+                if std::fs::remove_file(dir.join(name)).is_ok() {
+                    metrics::subtract(REPLAY_BYTES, "", *bytes as u64);
+                }
             }
             log_info!("Match history: dropped match {id}: no race was played");
             return;
@@ -510,6 +535,9 @@ impl RaceTunnel {
             .ok()
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
+        if let Some(dir) = &replay_dir {
+            metrics::set(REPLAY_BYTES, "", replay_bytes(dir) as usize);
+        }
         RaceTunnel {
             ip,
             first: first_port,
@@ -1237,6 +1265,18 @@ mod tests {
         b.send_to(b"back", from).unwrap();
         let (length, from) = a.recv_from(&mut buffer).unwrap();
         assert_eq!((&buffer[..length], from.port()), (&b"back"[..], to_b));
+    }
+
+    #[test]
+    fn the_replay_folder_is_counted_by_its_race_files() {
+        let dir = std::env::temp_dir().join(format!("ssr-replay-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("match-1.race"), [0; 100]).unwrap();
+        std::fs::write(dir.join("match-2.race"), [0; 23]).unwrap();
+        std::fs::write(dir.join("notes.txt"), [0; 1000]).unwrap();
+        assert_eq!(replay_bytes(&dir), 123);
+        assert_eq!(replay_bytes(&dir.join("missing")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

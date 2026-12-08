@@ -53,6 +53,7 @@ const METRICS: &[Metric] = &[
     metric("splitsecpc_lobby_players", "gauge", &[""], "Players in lobbies."),
     metric("splitsecpc_patched_tunnel_registrations", "gauge", &[""], "Games registered with the patched-game tunnel."),
     metric("splitsecpc_race_tunnel_ports", "gauge", &[""], "Race tunnel ports in use."),
+    metric("splitsecpc_replay_bytes", "gauge", &[""], "Bytes of replay files in SPLITSECPC_REPLAY_DIR (counted at start, then as written)."),
     metric("splitsecpc_packets_received_total", "counter", PATHS, "Datagrams received."),
     metric("splitsecpc_packets_sent_total", "counter", PATHS, "Datagrams sent."),
     metric("splitsecpc_received_bytes_total", "counter", PATHS, "UDP payload bytes received."),
@@ -151,6 +152,13 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 pub fn add(name: &'static str, labels: &'static str, amount: u64) {
     *registry().values.entry((name, labels)).or_default() += amount;
+}
+
+/// Lowers a gauge, never below zero.
+pub fn subtract(name: &'static str, labels: &'static str, amount: u64) {
+    let mut registry = registry();
+    let value = registry.values.entry((name, labels)).or_default();
+    *value = value.saturating_sub(amount);
 }
 
 pub fn count(name: &'static str, labels: &'static str) {
