@@ -15,6 +15,7 @@ mod roads;
 mod sealed;
 mod server;
 mod stats;
+mod trace;
 mod tunnel;
 mod tunnelcontrol;
 mod tunnels;
@@ -102,6 +103,7 @@ fn account(name: &str, from_stdin: bool) -> io::Result<()> {
 }
 
 fn server(listen: &str) -> io::Result<()> {
+    trace::init();
     server::run(
         listen,
         &database_url(),

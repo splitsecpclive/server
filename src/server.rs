@@ -23,6 +23,7 @@ use crate::prudp::*;
 use crate::racetunnel::RaceTunnel;
 use crate::rmc::{Reader, Request, Writer};
 use crate::stats;
+use crate::trace;
 use crate::tunnel::Tunnel;
 use crate::tunnelcontrol::RemoteTunnels;
 use crate::{hex, is_transient};
@@ -86,6 +87,14 @@ pub enum Service {
 }
 
 impl Service {
+    /// For traces: a plain word.
+    fn name(self) -> &'static str {
+        match self {
+            Service::Authentication => "auth",
+            Service::Secure => "secure",
+        }
+    }
+
     fn path(self) -> &'static str {
         match self {
             Service::Authentication => metrics::AUTH,
@@ -968,6 +977,14 @@ impl Server {
         if request.is_some() && !self.limits.calls.allow(&key, Instant::now()) {
             return vec![ack];
         }
+        // One trace per call, with the database queries made while answering it.
+        let mut span = request
+            .as_ref()
+            .filter(|r| !describe::is_poll(r.protocol, r.method) || trace::polls_traced())
+            .map(|r| {
+                let name = describe::call(r.protocol, r.method).unwrap_or("unknown call");
+                trace::Span::root(name, trace::Kind::Server)
+            });
         let response = match &request {
             Some(request)
                 if self.service == Service::Secure
@@ -984,6 +1001,25 @@ impl Server {
         let answered = response.is_some();
         let response =
             response.or_else(|| request.as_ref().map(|r| r.error(ERROR_NOT_IMPLEMENTED)));
+        if let (Some(span), Some(r)) = (span.as_mut(), &request) {
+            use trace::Value::{Bool, Int, Str};
+            span.set("rpc.system", Str("quazal-rmc"));
+            span.set("rpc.service", Str(self.service.name()));
+            span.set("rpc.protocol_id", Int(i64::from(r.protocol)));
+            span.set("rpc.method_id", Int(i64::from(r.method)));
+            span.set("splitsecpc.answered", Bool(answered));
+            span.set(
+                "splitsecpc.signed_in",
+                Bool(pid.is_some_and(|pid| pid != GUEST_PID)),
+            );
+            if let Some(code) = response.as_deref().and_then(error_code) {
+                span.set("rpc.error_code", Int(i64::from(code)));
+                span.set_error();
+            } else if !answered {
+                span.set_error();
+            }
+        }
+        drop(span);
         match &request {
             Some(r) => {
                 let from = match pid {

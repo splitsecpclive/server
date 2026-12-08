@@ -65,7 +65,7 @@ Open questions:
 Agreed order:
 
 1. The tunnels in production: try a race through the separate `tunnels` Deployment, and bump its pinned image (at a quiet moment: it drains races first). Until then its saved state is not sealed with `SPLITSECPC_STATE_KEY`, as its image predates `src/sealed.rs`.
-2. OpenTelemetry traces (OTLP/HTTP, off unless an endpoint is set): one per game request with its database queries; no names, messages, addresses or keys.
+2. OpenTelemetry traces: built (`src/trace.rs`, OTLP/HTTP with JSON, no SDK; off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set): one trace per game call, named by `describe::call`, with a child span per database query made while answering it (its place in `src/accounts.rs`, never the query's values); polls only with `SPLITSECPC_TRACE_POLLS=1`. No names, parameters, addresses or keys. Rathalos sends them to `otel-collector.monitoring:4318` (Tempo). Tested against a stand-in listener; not yet seen in Tempo.
 3. Remove a blocked player from the host's private lobby by cutting their traffic in the race tunnel: stop forwarding between them and everyone else in it, take them out of the lobby and keep them out. Public lobbies stay unaffected, and so does a block by anyone but the host. First test, on a local server with two games in a lobby, what both do when one pair goes silent (assumed: they time out; they might hang or lose the whole lobby). A "lobby closed" notification alone did not make a game leave (tried on Back on Air's server with direct connections).
 4. Operator tools to disable or delete an account. The terms allow it, and the website's comparison says so; today it means the API's anonymize call or the database.
 5. Public races: try a two-player one with the stand-in, then three players (untested on all three servers, as the website's comparison says).
@@ -99,6 +99,7 @@ Done on 2026-12-08, outside this order: health checks (`splitsecpclive health` a
  * `mods/`: local debugging tools loaded into the game, never for public online play: `overlay` (in-game map, standings and projection), `telemetry-log` (datagram logger and the DLL injector), `local-state` (reads car state and the track graph from memory). Windows, 32-bit; each has a README with its build
  * `src/sealed.rs`: encryption of the saved restart state (`SPLITSECPC_STATE_KEY`), which holds players' addresses
  * `src/metrics.rs`: Prometheus metrics (`SPLITSECPC_METRICS`); label values must stay fixed strings, never anything about a player
+ * `src/trace.rs`: OpenTelemetry traces (`OTEL_EXPORTER_OTLP_ENDPOINT`); like the metrics, span names and attributes are fixed strings and numbers only
  * Website: github.com/splitsecpclive/web, its own repository, crate, image and Argo Application; its own database, and the game server's API for game accounts, blocks and statistics
 
 ## Conventions

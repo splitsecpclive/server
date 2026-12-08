@@ -4,6 +4,19 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::metrics::Timer;
+use crate::trace::{self, Span, Value};
+
+/// Times a database query for the metrics, and traces it inside the game call it serves (if any).
+/// The span says where in this file the query is, never what it was asked with.
+#[track_caller]
+fn query_timer() -> (Timer, Span) {
+    let at = std::panic::Location::caller();
+    let mut span = Span::child("database query", trace::Kind::Client);
+    span.set("db.system", Value::Str("postgresql"));
+    span.set("code.filepath", Value::Str(at.file()));
+    span.set("code.lineno", Value::Int(i64::from(at.line())));
+    (Timer::start("splitsecpc_database_query_seconds", ""), span)
+}
 use crate::roads;
 use postgres::error::SqlState;
 use postgres::fallible_iterator::FallibleIterator;
@@ -407,7 +420,7 @@ impl Database {
 
     /// The game accounts one website user owns.
     pub fn accounts_of(&self, user_id: i64) -> Result<Vec<(i32, String)>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client()?;
         let rows = client
             .query(
@@ -426,7 +439,7 @@ impl Database {
         name: &str,
         password: Option<&str>,
     ) -> Result<(Account, String), AccountError> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         if !valid_name(name) {
             return Err(AccountError::Invalid(
                 "Use 1 to 16 letters, digits, spaces, dashes or underscores.".to_string(),
@@ -490,7 +503,7 @@ impl Database {
         name: &str,
         password: &str,
     ) -> Result<(i32, String), AccountError> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let database = |e: postgres::Error| AccountError::Database(e.to_string());
         let mut client = self.client().map_err(AccountError::Database)?;
         let mut transaction = client.transaction().map_err(database)?;
@@ -537,7 +550,7 @@ impl Database {
         tag: &str,
         password: &str,
     ) -> Result<(i32, String), AccountError> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         if tag.len() != 4
             || !tag.starts_with('-')
             || !tag[1..]
@@ -593,7 +606,7 @@ impl Database {
         pid: i32,
         password: Option<&str>,
     ) -> Result<(String, String), AccountError> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let database = |e: postgres::Error| AccountError::Database(e.to_string());
         let mut client = self.client().map_err(AccountError::Database)?;
         let Some(row) = client
@@ -629,7 +642,7 @@ impl Database {
 
     /// The blocks made by a website user's accounts.
     pub fn blocks_of(&self, user_id: i64) -> Result<Vec<BlockRow>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client()?;
         let rows = client
             .query(
@@ -660,7 +673,7 @@ impl Database {
         pid: i32,
         blocked_pid: i32,
     ) -> Result<(), AccountError> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let database = |e: postgres::Error| AccountError::Database(e.to_string());
         let mut client = self.client().map_err(AccountError::Database)?;
         let lifted = client
@@ -680,7 +693,7 @@ impl Database {
     /// data export: the accounts, the blocks they made, the matches they played and the days
     /// they were counted as players. Other players' blocks of them are not theirs to see.
     pub fn data_of(&self, user_id: i64) -> Result<serde_json::Value, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client()?;
         let error = |e: postgres::Error| e.to_string();
         const TIME: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -768,7 +781,7 @@ impl Database {
     /// made by or of the accounts go. Matches keep the accounts under their new name, so the
     /// public history stays whole. Returns the PIDs, to sign out whoever uses them now.
     pub fn anonymize(&self, user_id: i64, pid: Option<i32>) -> Result<Vec<i32>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let error = |e: postgres::Error| e.to_string();
         let mut client = self.client()?;
         let mut transaction = client.transaction().map_err(error)?;
@@ -820,7 +833,7 @@ impl Database {
 
     /// What the public statistics page shows.
     pub fn statistics(&self) -> Result<(Option<NowRow>, Vec<DayRow>), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client()?;
         let now = now_row(&mut client)?;
         let rows = client
@@ -866,7 +879,7 @@ impl Database {
 
     /// Only the current numbers, for the website's live updates.
     pub fn statistics_now(&self) -> Result<Option<NowRow>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client()?;
         now_row(&mut client)
     }
@@ -916,7 +929,7 @@ const NAME_TAKEN: &str = "SELECT 1 FROM accounts WHERE lower(username) = lower($
 
 impl Accounts for Database {
     fn road_fold(&self, match_id: i64, track: i16, totals: &roads::Totals) -> Result<bool, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
         let new = tx
@@ -977,7 +990,7 @@ impl Accounts for Database {
     }
 
     fn road_totals(&self, track: i16) -> Result<roads::Totals, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut totals = roads::Totals::default();
         for row in client
@@ -1029,7 +1042,7 @@ impl Accounts for Database {
     }
 
     fn road_map_save(&self, track: i16, map: &str) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
             .execute(
@@ -1042,7 +1055,7 @@ impl Accounts for Database {
     }
 
     fn road_map(&self, track: i16) -> Result<Option<String>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
             .query_opt("SELECT map FROM road_maps WHERE track = $1", &[&track])
@@ -1051,7 +1064,7 @@ impl Accounts for Database {
     }
 
     fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
             .query(
@@ -1066,7 +1079,7 @@ impl Accounts for Database {
     }
 
     fn blocks(&self) -> Result<Vec<(u32, u32)>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
             .query("SELECT pid, blocked_pid FROM blocks", &[])
@@ -1081,7 +1094,7 @@ impl Accounts for Database {
     }
 
     fn set_block(&self, pid: u32, other: u32, blocked: bool) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let other = i32::try_from(other).map_err(|e| e.to_string())?;
         let query = if blocked {
@@ -1108,7 +1121,7 @@ impl Accounts for Database {
         visibility: Option<u8>,
         participants: &[u32],
     ) -> Result<i64, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let error = |e: postgres::Error| e.to_string();
         let lobby = i32::try_from(lobby).map_err(|e| e.to_string())?;
         let host = i32::try_from(host).map_err(|e| e.to_string())?;
@@ -1139,7 +1152,7 @@ impl Accounts for Database {
     }
 
     fn match_track(&self, id: i64, mode: u8, track: u8) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
             .execute(
@@ -1151,7 +1164,7 @@ impl Accounts for Database {
     }
 
     fn match_car(&self, id: i64, pid: u32, car: &str) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1164,7 +1177,7 @@ impl Accounts for Database {
     }
 
     fn match_ended(&self, id: i64, replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         match replay {
             Some((file, bytes, hash)) => client.execute(
@@ -1180,7 +1193,7 @@ impl Accounts for Database {
     }
 
     fn match_discarded(&self, id: i64) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
             .execute("DELETE FROM matches WHERE id = $1", &[&id])
@@ -1189,7 +1202,7 @@ impl Accounts for Database {
     }
 
     fn matches(&self, limit: i64, offset: i64) -> Result<Vec<MatchRow>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
             .query(
@@ -1237,7 +1250,7 @@ impl Accounts for Database {
     }
 
     fn match_count(&self) -> Result<i64, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let row = client
             .query_one(
@@ -1249,7 +1262,7 @@ impl Accounts for Database {
     }
 
     fn match_player(&self, id: i64, pid: u32) -> Result<(), String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1263,7 +1276,7 @@ impl Accounts for Database {
     }
 
     fn match_replay(&self, id: i64) -> Result<Option<ReplayRow>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
             .query(
@@ -1294,7 +1307,7 @@ impl Accounts for Database {
     }
 
     fn create(&self, name: &str, hash: [u8; 16]) -> Result<bool, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let error = |e: postgres::Error| e.to_string();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut transaction = client.transaction().map_err(error)?;
@@ -1349,7 +1362,7 @@ impl Accounts for Database {
     }
 
     fn set_hash(&self, pid: u32, hash: [u8; 16]) -> Result<bool, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let key = principal_key(pid, hash);
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
@@ -1363,7 +1376,7 @@ impl Accounts for Database {
     }
 
     fn by_name(&self, name: &str) -> Result<Option<Account>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         self.find(
             "SELECT pid, kerberos_key FROM accounts WHERE username = $1",
             &name,
@@ -1371,7 +1384,7 @@ impl Accounts for Database {
     }
 
     fn by_pid(&self, pid: u32) -> Result<Option<Account>, String> {
-        let _timer = Timer::start("splitsecpc_database_query_seconds", "");
+        let _timer = query_timer();
         let Ok(pid) = i32::try_from(pid) else {
             return Ok(None);
         };
