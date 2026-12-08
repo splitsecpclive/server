@@ -925,6 +925,8 @@ mod tests {
             number: 0,
             object: 1,
             sender: 1,
+            driver: None,
+            ai: false,
         });
         replay.events.push(crate::replay::Event {
             time_ms: 0,

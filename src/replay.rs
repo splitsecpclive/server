@@ -48,7 +48,16 @@ pub struct Car {
     pub number: u8,
     /// The object ID used in the car updates.
     pub object: u32,
+    /// The player whose game runs the car: its own player's car or one of its
+    /// AI cars. Not who drives it.
     pub sender: u32,
+    /// The player who drives it, when that game's slot message says so
+    /// (`raceprotocol::player_slots`); None for an AI car or when unknown.
+    pub driver: Option<u32>,
+    /// True when every game that runs cars named its own player's car, so the
+    /// rest are AI. False when that is not known: in a rematch the host sends
+    /// no slot for its cars (verified in matches 156 to 158).
+    pub ai: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +179,8 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
     let mut senders = players.clone();
     // Per sender, how many of its events named an even and an odd car.
     let mut parity: HashMap<u32, [u32; 2]> = HashMap::new();
+    // Per car object, the player whose game said its own player drives it.
+    let mut local: HashMap<u32, u32> = HashMap::new();
     while data.len() >= 10 {
         let time_ms = take_u32(&mut data)?;
         let sender = take_u32(&mut data)?;
@@ -191,6 +202,11 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
             }
             if event_keys.insert(key) {
                 events.push(Event { time_ms, event });
+            }
+        }
+        for (car, is_local) in raceprotocol::player_slots(datagram) {
+            if is_local {
+                local.entry(car).or_insert(sender);
             }
         }
         if !senders.contains(&sender) {
@@ -225,7 +241,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
             });
             if frames.len() >= MAX_FRAMES {
                 unwrap(&mut frames, cell);
-                let cars = cars_of(&even_first(&senders, &parity), &order);
+                let cars = with_drivers(cars_of(&even_first(&senders, &parity), &order), &local);
                 return Ok(Replay {
                     match_id,
                     players,
@@ -238,7 +254,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         }
     }
     unwrap(&mut frames, cell);
-    let cars = cars_of(&even_first(&senders, &parity), &order);
+    let cars = with_drivers(cars_of(&even_first(&senders, &parity), &order), &local);
     Ok(Replay {
         match_id,
         players,
@@ -288,8 +304,35 @@ fn cars_of(players: &[u32], order: &HashMap<u32, Vec<u32>>) -> Vec<Car> {
                     number: numbers[slot],
                     object,
                     sender: pid,
+                    driver: None,
+                    ai: false,
                 });
             }
+        }
+    }
+    cars
+}
+
+/// Gives each car its driver, from the slots the games flagged as their own
+/// player's. A flag counts only from the game that runs the car. When every
+/// game running cars named exactly one, the others are AI.
+fn with_drivers(mut cars: Vec<Car>, local: &HashMap<u32, u32>) -> Vec<Car> {
+    for car in &mut cars {
+        car.driver = local
+            .get(&car.object)
+            .copied()
+            .filter(|&pid| pid == car.sender);
+    }
+    let runners: HashSet<u32> = cars.iter().map(|car| car.sender).collect();
+    let all_named = runners.iter().all(|&pid| {
+        cars.iter()
+            .filter(|car| car.sender == pid && car.driver.is_some())
+            .count()
+            == 1
+    });
+    if all_named {
+        for car in &mut cars {
+            car.ai = car.driver.is_none();
         }
     }
     cars
@@ -363,6 +406,143 @@ mod tests {
         payload.extend(list);
         payload.push(0);
         packet(&payload)
+    }
+
+    /// One message in a datagram, framed as `car_datagram_of` frames a car.
+    fn datagram_of(message: &[u8]) -> Vec<u8> {
+        let mut list = Vec::new();
+        list.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        list.extend_from_slice(message);
+        list.extend_from_slice(&0u32.to_le_bytes());
+        let mut payload = (list.len() as u32 + 1).to_le_bytes().to_vec();
+        payload.push(0x0f);
+        payload.extend(list);
+        payload.push(0);
+        packet(&payload)
+    }
+
+    fn replay_of(name: &str, records: &[(u32, Vec<u8>)]) -> Replay {
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&7u32.to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&1000u32.to_le_bytes());
+        file.extend_from_slice(&1005u32.to_le_bytes());
+        for (time, (sender, datagram)) in records.iter().enumerate() {
+            file.extend_from_slice(&(time as u32 * 10).to_le_bytes());
+            file.extend_from_slice(&sender.to_le_bytes());
+            file.extend_from_slice(&(datagram.len() as u16).to_le_bytes());
+            file.extend_from_slice(datagram);
+        }
+        let path = std::env::temp_dir().join(format!("ssr-replay-{name}-{}", std::process::id()));
+        fs::write(&path, &file).unwrap();
+        let replay = read(&path).unwrap();
+        fs::remove_file(&path).ok();
+        replay
+    }
+
+    // Match 160's slot messages as the games sent them, the player names
+    // replaced by placeholders of the same length. The host (1000) names its
+    // player's car 0x07400107; the guest (1005) names 0x07400001; the host
+    // relays the slot of the guest's AI car 0x07400102 with the byte clear.
+    const HOST_PLAYER: [u8; 41] = [
+        0x02, 0x01, 0x00, 0x80, 0x06, 0x01, 0x07, 0x01, 0x40, 0x08, 0x01, b'P', b'l', b'a', b'y',
+        b'e', b'r', b'O', b'n', b'e', b'!', 0x00, 0xb4, 0x4c, 0x37, 0x10, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x07, 0x01, 0x00, 0x40, 0x06, 0x07, 0x01, 0x40, 0x07, 0x01,
+    ];
+    const GUEST_PLAYER: [u8; 41] = [
+        0x02, 0x01, 0x01, 0x80, 0x06, 0x01, 0x01, 0x00, 0x40, 0x08, 0x01, b'P', b'l', b'a', b'y',
+        b'e', b'r', b'T', b'w', b'o', b'!', b'!', 0x00, 0x00, 0x00, 0x00, 0xd8, 0xd8, 0x01, 0x01,
+        0x00, 0x07, 0x01, 0x01, 0x40, 0x06, 0x01, 0x00, 0x40, 0x07, 0x01,
+    ];
+    const GUEST_AI_RELAYED: [u8; 41] = [
+        0x02, 0x03, 0x00, 0x80, 0x06, 0x01, 0x02, 0x01, 0x40, 0x08, 0x00, 0x00, 0x38, 0x10, 0x09,
+        0x04, 0x00, 0x00, 0xf0, 0xd4, 0x36, 0x10, 0x22, 0xb5, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x40, 0x07, 0x00,
+    ];
+
+    fn drivers(replay: &Replay) -> Vec<(u32, Option<u32>, bool)> {
+        let mut out: Vec<_> = replay
+            .cars
+            .iter()
+            .map(|car| (car.object, car.driver, car.ai))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_car_is_driven_by_whoever_named_it_their_own() {
+        let replay = replay_of(
+            "drivers",
+            &[
+                (1000, car_datagram_of(0x0740_0101)),
+                (1000, car_datagram_of(0x0740_0107)),
+                (1005, car_datagram_of(0x0740_0001)),
+                (1005, car_datagram_of(0x0740_0102)),
+                (1000, datagram_of(&HOST_PLAYER)),
+                (1005, datagram_of(&GUEST_PLAYER)),
+                (1000, datagram_of(&GUEST_AI_RELAYED)),
+            ],
+        );
+        assert_eq!(
+            drivers(&replay),
+            [
+                (0x0740_0001, Some(1005), false),
+                (0x0740_0101, None, true),
+                (0x0740_0102, None, true),
+                (0x0740_0107, Some(1000), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_every_players_slot_no_car_is_called_ai() {
+        // A rematch: the host sends no slot for its own cars, so which of them
+        // its player drives is not known, and neither is the rest being AI.
+        let replay = replay_of(
+            "rematch",
+            &[
+                (1000, car_datagram_of(0x0740_0101)),
+                (1000, car_datagram_of(0x0740_0107)),
+                (1005, car_datagram_of(0x0740_0001)),
+                (1005, car_datagram_of(0x0740_0102)),
+                (1005, datagram_of(&GUEST_PLAYER)),
+                // The guest's slot relayed by the host names no driver.
+                (
+                    1000,
+                    datagram_of(&{
+                        let mut relayed = GUEST_PLAYER;
+                        relayed[10] = 0;
+                        relayed
+                    }),
+                ),
+            ],
+        );
+        assert_eq!(
+            drivers(&replay),
+            [
+                (0x0740_0001, Some(1005), false),
+                (0x0740_0101, None, false),
+                (0x0740_0102, None, false),
+                (0x0740_0107, None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flag_from_a_game_that_does_not_run_the_car_is_ignored() {
+        let mut claimed = GUEST_PLAYER;
+        claimed[36..40].copy_from_slice(&0x0740_0107u32.to_le_bytes());
+        let replay = replay_of(
+            "claim",
+            &[
+                (1000, car_datagram_of(0x0740_0107)),
+                (1005, car_datagram_of(0x0740_0001)),
+                (1005, datagram_of(&claimed)),
+            ],
+        );
+        assert!(replay.cars.iter().all(|car| car.driver.is_none()));
     }
 
     #[test]
@@ -446,11 +626,15 @@ mod tests {
                     number: 0,
                     object: 7,
                     sender: 1000,
+                    driver: None,
+                    ai: false,
                 },
                 Car {
                     number: 1,
                     object: 9,
                     sender: 1005,
+                    driver: None,
+                    ai: false,
                 },
             ]
         );
@@ -512,11 +696,15 @@ mod tests {
                     number: 0,
                     object: 7,
                     sender: 1000,
+                    driver: None,
+                    ai: false,
                 },
                 Car {
                     number: 1,
                     object: 9,
                     sender: 1005,
+                    driver: None,
+                    ai: false,
                 },
             ]
         );
@@ -556,11 +744,15 @@ mod tests {
                     number: 0,
                     object: 7,
                     sender: 1000,
+                    driver: None,
+                    ai: false,
                 },
                 Car {
                     number: 2,
                     object: 9,
                     sender: 1000,
+                    driver: None,
+                    ai: false,
                 },
             ]
         );

@@ -259,7 +259,13 @@ struct ReplayEventView {
 struct ReplayCarView {
     number: u8,
     object: u32,
+    /// The game that runs the car (its player's or one of its AI cars).
     sender: u32,
+    /// Who drives it, only when the games said so; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<u32>,
+    /// Known to be an AI car.
+    ai: bool,
 }
 
 #[derive(Serialize)]
@@ -677,6 +683,8 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                                 number: car.number,
                                 object: car.object,
                                 sender: car.sender,
+                                driver: car.driver,
+                                ai: car.ai,
                             })
                             .collect(),
                     },

@@ -85,6 +85,57 @@ pub fn car_samples(datagram: &[u8]) -> Vec<CarSample> {
     out
 }
 
+/// The car of every player-slot message (`cATVNetDOPlayerDOHandles`, class 26)
+/// in one datagram that names one: `(car object, local)`. `local` is the
+/// slot's player byte, set only by the machine whose own player drives that
+/// car; the other machine relays the same slot with it clear, and an AI car's
+/// slot has it clear everywhere. Verified 2026-12-08 in every local recording
+/// with the message (155 to 162): each set flag came from the machine sending
+/// that car's updates, beside the player's name.
+///
+/// Layout (41 bytes): `02 <slot handle u32> 01 <game mode handle u32>
+/// <player byte> <name, NUL-terminated> ... <car handle u32> <one byte>`, the car
+/// handle at offset 36. In the lobby the same message has no car handle (zero).
+pub fn player_slots(datagram: &[u8]) -> Vec<(u32, bool)> {
+    let mut out = Vec::new();
+    let mut rest = datagram;
+    while let Some((packet, after)) = split_packet(rest) {
+        rest = after;
+        let Some(payload) = packet else {
+            continue;
+        };
+        let mut data = payload;
+        let Some(size) = number(&mut data) else {
+            continue;
+        };
+        if size as usize + 5 != payload.len() || take(&mut data, 1) != Some(&[0x0f]) {
+            continue;
+        }
+        while let Some(length) = number(&mut data).filter(|&length| length != 0) {
+            let Some(message) = take(&mut data, length as usize) else {
+                break;
+            };
+            if message.len() != 41 || message[0] != 0x02 || message[5] != 0x01 {
+                continue;
+            }
+            let handle = |at: usize| {
+                u32::from_le_bytes([
+                    message[at],
+                    message[at + 1],
+                    message[at + 2],
+                    message[at + 3],
+                ])
+            };
+            // Class 26 is the slot, class 29 the car updater.
+            let car = handle(36);
+            if handle(1) >> 22 == 26 && car >> 22 == 29 && message[10] <= 1 {
+                out.push((car, message[10] == 1));
+            }
+        }
+    }
+    out
+}
+
 fn bundle_cars(payload: &[u8], out: &mut Vec<CarSample>) {
     let mut data = payload;
     let Some(size) = number(&mut data) else {
