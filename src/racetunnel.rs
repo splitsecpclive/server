@@ -249,8 +249,10 @@ impl Table {
                 self.pending.clear();
             }
             let pending = self.pending.entry(sender).or_default();
-            if pending.setup.is_none() {
-                pending.setup = info.setup;
+            // The latest event the host picked, not the first: it may change
+            // its mind in the lobby before the launch.
+            if let Some(setup) = info.setup.filter(|&setup| valid_setup(setup)) {
+                pending.setup = Some(setup);
             }
             if pending.car.is_none() {
                 pending.car = info.car.clone();
@@ -1113,6 +1115,64 @@ mod tests {
             .unwrap()
             .contains(&"end 7 match-7.race".to_string()));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_guest_who_joins_after_the_launch_still_gives_the_match_its_track() {
+        // The game launches as soon as the host opens the lobby, so the match
+        // starts with the host alone, before anyone could be told the event.
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41310);
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        let info = MatchInfo {
+            lobby: 1,
+            host: 1,
+            mode: Some(0),
+            visibility: Some(2),
+        };
+        tunnel.start_match(8, &[1], info);
+        assert!(accounts.0.lock().unwrap().is_empty());
+
+        // The guest joins; the host sends it the event reliably (match 155's
+        // message, Downtown Central).
+        let joined = [
+            0x10, 0x41, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x06, 0x01,
+            0x00, 0xc0, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x21,
+            0x00, 0x04,
+        ];
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(1, &packet(&bundle(&[&joined])), Instant::now());
+        assert_eq!(*accounts.0.lock().unwrap(), ["track 8 0 4".to_string()]);
+    }
+
+    #[test]
+    fn the_latest_event_before_the_launch_is_the_one_raced() {
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41320);
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        let setup = |track: u8| {
+            packet(&bundle(&[&[
+                0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x00, 0, track,
+            ]]))
+        };
+        // Not a match yet: the host picks track 4, then track 0.
+        let now = Instant::now();
+        tunnel.table.lock().unwrap().watch(1, &setup(4), now);
+        tunnel.table.lock().unwrap().watch(1, &setup(0), now);
+        tunnel.start_match(
+            9,
+            &[1, 2],
+            MatchInfo {
+                lobby: 1,
+                host: 1,
+                mode: Some(0),
+                visibility: Some(2),
+            },
+        );
+        assert_eq!(*accounts.0.lock().unwrap(), ["track 9 0 0".to_string()]);
     }
 
     #[test]

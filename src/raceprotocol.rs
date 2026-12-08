@@ -213,6 +213,27 @@ fn message_info(message: &[u8], info: &mut MatchInfo) {
     {
         info.setup = Some((message[7], message[8]));
     }
+    // The same object's state sent reliably, as the host does to a player who
+    // joins (about a second after the join; verified in matches 155, 160, 162
+    // and 169 to 171, and absent where both were in the lobby at the launch):
+    // `10 <counter u32> 02 00 00 00 05 00 00 06 01 00 c0 00 02 08 00 00 00
+    // 04 00 00 00 01 <b6> <mode> <track>`. The seventh byte of the short form
+    // is `<b6>` here too, seen as `11` and `21`; only the last two matter.
+    // Without it, a lobby whose guest joined after the host opened it (the
+    // launch comes at once then) recorded no track: the host had no one to
+    // send a change to before the join.
+    const RELIABLE: [u8; 21] = [
+        0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x06, 0x01, 0x00, 0xc0, 0x00, 0x02, 0x08, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+    ];
+    if info.setup.is_none()
+        && message.len() == 30
+        && message[0] == 0x10
+        && message[5..26] == RELIABLE
+        && message[26] == 0x01
+    {
+        info.setup = Some((message[28], message[29]));
+    }
     if info.car.is_none() {
         info.car = car_name(message);
     }
@@ -574,6 +595,45 @@ mod tests {
             Some("Supercar_04")
         );
         assert_eq!(match_info(b"not a packet"), MatchInfo::default());
+    }
+
+    #[test]
+    fn reads_the_setup_the_host_sends_a_player_who_joins() {
+        // Real messages: match 155 (the host's first to the guest, Downtown
+        // Central), 160 (Airport Terminal) and 162 (another host, `11` form).
+        let joins: [([u8; 30], (u8, u8)); 3] = [
+            (
+                [
+                    0x10, 0x41, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x06,
+                    0x01, 0x00, 0xc0, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+                    0x01, 0x21, 0x00, 0x04,
+                ],
+                (0, 4),
+            ),
+            (
+                [
+                    0x10, 0x73, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x06,
+                    0x01, 0x00, 0xc0, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+                    0x01, 0x21, 0x00, 0x00,
+                ],
+                (0, 0),
+            ),
+            (
+                [
+                    0x10, 0x59, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x06,
+                    0x01, 0x00, 0xc0, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+                    0x01, 0x11, 0x00, 0x04,
+                ],
+                (0, 4),
+            ),
+        ];
+        for (message, setup) in joins {
+            assert_eq!(match_info(&packet(&bundle(&[&message]))).setup, Some(setup));
+        }
+        // Another reliable message of the same length is not a setup.
+        let mut other = joins[0].0;
+        other[9] = 0x09;
+        assert_eq!(match_info(&packet(&bundle(&[&other]))).setup, None);
     }
 
     #[test]
