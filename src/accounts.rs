@@ -267,6 +267,11 @@ pub trait Accounts: Send + Sync {
     fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
         Ok(Vec::new())
     }
+
+    /// Ended matches with a replay but no track, oldest first: (match, file).
+    fn untracked_replays(&self) -> Result<Vec<(i64, String)>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// The names the game may create accounts under: 1 to 16 of a safe subset.
@@ -1060,6 +1065,20 @@ impl Accounts for Database {
         client
             .query_opt("SELECT map FROM road_maps WHERE track = $1", &[&track])
             .map(|row| row.map(|row| row.get(0)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn untracked_replays(&self) -> Result<Vec<(i64, String)>, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query(
+                "SELECT id, replay_file FROM matches
+                 WHERE ended_at IS NOT NULL AND replay_file IS NOT NULL AND track IS NULL
+                 ORDER BY id",
+                &[],
+            )
+            .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
             .map_err(|e| e.to_string())
     }
 

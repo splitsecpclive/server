@@ -48,6 +48,9 @@ const USAGE: &str = "Usage:
                                           tracks' maps (needs the database and
                                           SPLITSECPC_REPLAY_DIR)
   splitsecpclive roads rebuild <track>    rebuild one track's map from its totals
+  splitsecpclive matches tracks           give ended matches without a track
+                                          the one their replay holds, then fold
+                                          them as roads update does
   splitsecpclive roads build <track> <file.race|file.csv>...
                                           a map from files alone, as JSON
 
@@ -172,6 +175,44 @@ fn roads_update() -> io::Result<()> {
     Ok(())
 }
 
+/// Gives ended matches without a track the one their replay says, then folds
+/// them into the road maps. For races recorded before the tunnel read the
+/// event a guest who joins late is sent.
+fn matches_tracks() -> io::Result<()> {
+    use crate::accounts::Accounts;
+    let dir = std::env::var("SPLITSECPC_REPLAY_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| io::Error::other("SPLITSECPC_REPLAY_DIR is not set"))?;
+    let dir = std::path::Path::new(&dir);
+    let database = accounts::Database::connect(&database_url()).map_err(io::Error::other)?;
+    let (mut found, mut none, mut missing) = (0, 0, 0);
+    for (id, file) in database.untracked_replays().map_err(io::Error::other)? {
+        if file.contains(['/', '\\']) || file.contains("..") {
+            continue;
+        }
+        match replay::setup(&dir.join(&file)) {
+            Ok(Some((mode, track))) => {
+                database
+                    .match_track(id, mode, track)
+                    .map_err(io::Error::other)?;
+                println!("Match {id}: mode {mode}, track {track}");
+                found += 1;
+            }
+            Ok(None) => none += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing += 1,
+            Err(error) => {
+                eprintln!("Match {id}: {error}");
+                none += 1;
+            }
+        }
+    }
+    println!("{found} given a track, {none} with none in the replay, {missing} replay files gone.");
+    let tracks = roads::update(&database, dir).map_err(io::Error::other)?;
+    println!("Rebuilt the road maps of tracks {tracks:?}.");
+    Ok(())
+}
+
 fn roads_rebuild(track: &str) -> io::Result<()> {
     let track: i16 = track
         .parse()
@@ -222,6 +263,7 @@ fn main() -> ExitCode {
         ["relay", remote, listen] => relay::run(listen, remote),
         ["replay", file] => replay_csv(file, None),
         ["roads", "update"] => roads_update(),
+        ["matches", "tracks"] => matches_tracks(),
         ["roads", "rebuild", track] => roads_rebuild(track),
         ["roads", "build", track, ref files @ ..] if !files.is_empty() => roads_build(track, files),
         ["replay", file, cell] => {

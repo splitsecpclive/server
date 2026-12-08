@@ -92,6 +92,50 @@ pub fn read(path: &Path) -> io::Result<Replay> {
     read_with_cell(path, DEFAULT_CELL)
 }
 
+/// The mode and track the race in a replay file was run on, read from the
+/// host's own messages: the last valid event before the first car update (a
+/// change after that is for the next race). For matches recorded before the
+/// tunnel read the event a late guest is sent. None if the file has none.
+pub fn setup(path: &Path) -> io::Result<Option<(u8, u8)>> {
+    if fs::metadata(path)?.len() > MAX_BYTES {
+        return Err(invalid("replay file is too large"));
+    }
+    let contents = fs::read(path)?;
+    let mut data = contents.as_slice();
+    if data.len() < MAGIC.len() || &data[..MAGIC.len()] != MAGIC {
+        return Err(invalid("not a replay file"));
+    }
+    data = &data[MAGIC.len()..];
+    if take_u32(&mut data)? != VERSION {
+        return Err(invalid("unsupported replay version"));
+    }
+    take_u32(&mut data)?;
+    let players = take_u32(&mut data)?.min(64);
+    for _ in 0..players {
+        take_u32(&mut data)?;
+    }
+    let mut found = None;
+    while data.len() >= 10 {
+        take_u32(&mut data)?;
+        take_u32(&mut data)?;
+        let length = usize::from(take_u16(&mut data)?);
+        let (datagram, rest) = data
+            .split_at_checked(length)
+            .ok_or_else(|| invalid("truncated replay"))?;
+        data = rest;
+        if !crate::raceprotocol::car_samples(datagram).is_empty() {
+            break;
+        }
+        if let Some(setup) = crate::raceprotocol::match_info(datagram)
+            .setup
+            .filter(|&setup| crate::racetunnel::valid_setup(setup))
+        {
+            found = Some(setup);
+        }
+    }
+    Ok(found)
+}
+
 /// As `read`, but with a chosen cell size; 0 leaves the half-float positions
 /// exactly as the game sent them.
 pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {

@@ -89,7 +89,7 @@ struct PendingMatch {
 
 /// The modes and tracks the game uses; anything else from a modified client is
 /// ignored rather than stored.
-fn valid_setup((mode, track): (u8, u8)) -> bool {
+pub fn valid_setup((mode, track): (u8, u8)) -> bool {
     matches!(mode, 0 | 3 | 7) && track <= 14
 }
 
