@@ -1,0 +1,5 @@
+# Prose is hand-written, with tables aligned by hand.
+**/*.md
+target/
+target-next/
+node_modules/

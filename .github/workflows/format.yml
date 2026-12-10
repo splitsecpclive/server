@@ -1,0 +1,25 @@
+# Fails when Rust or the other formatted files (YAML, JSON, JS) are not formatted. Markdown is
+# written by hand and left out (.prettierignore). Run `cargo fmt` and `npx prettier@3.10.2 --write .`
+# to fix.
+name: Format
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: 'rustfmt and Prettier'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update --no-self-update stable && rustup component add --toolchain stable rustfmt
+      - run: cargo +stable fmt --all --check
+      - run: npx --yes prettier@3.10.2 --check .
