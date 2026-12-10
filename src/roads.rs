@@ -41,17 +41,20 @@ pub const CROSSING_BYTES: usize = 24;
 const MAX_CLOCK_GAP: f32 = 1.0; // seconds between two updates of one car
 const MAX_HEIGHT: f32 = 20.0; // metres from the tile; beyond is a glitch
 const WRECK_HOLD_MS: u32 = 10_000; // a wreck with no reset seen ends after this
-const MIN_PAIR: u64 = 3;
+const MIN_PAIR: u64 = 1; // crossings a node pair needs to be used at all
+const STRONG_PAIR: u64 = 3; // crossings from which a pair joins the least-squares solve
+const MAX_STEP: f32 = 150.0; // metres between two node origins; beyond is a respawn or glitch
 const MAX_SPREAD: f32 = 1.0; // metres, median distance of a pair's measurements from their median
 const MAX_RESIDUAL: f32 = 2.0; // metres a kept pair may miss the solved origins by
 const MAX_MISMATCH: f32 = 6.0; // metres a crossing may miss the solved origins by and count as clean
-const MIN_CROSSINGS: u32 = 3; // clean crossings for a link
+const MIN_CROSSINGS: u32 = 1; // clean crossings for a link
 const MIN_SAMPLES: u32 = 40; // positions a node needs for measured edges
 const EDGE_HITS: u32 = 3; // positions from the outside in that make an edge
 const STRAY_GAP: f32 = 2.5; // metres of empty road that set a few positions apart
 const HALF_CAR: f32 = 1.0; // metres from a car's centre to its side
 const DEFAULT_HALF: f32 = 7.0; // metres each side when a node has too few positions
 const SMOOTH_PASSES: usize = 2;
+const PROVISIONAL: f32 = 0.5; // placement factor of a node placed from a single chain of weak pairs
 
 /// One crossing from node a to node b: `T[b] - T[a] = offset + k * motion`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -287,6 +290,15 @@ pub struct RoadNode {
     /// The two edges, world positions (`origin` + the node's local offset).
     pub a: [f32; 3],
     pub b: [f32; 3],
+    /// 0..1: how much the drawing of this node can be trusted. Grows with
+    /// positions on the node, crossings into and out of it, and a placement
+    /// backed by repeated crossings rather than a single chain of them.
+    pub confidence: f32,
+    /// Placed from weak pairs alone (fewer than STRONG_PAIR crossings), not by
+    /// the least-squares solve, so its origin may still move.
+    pub provisional: bool,
+    /// The edges are measured from cars; otherwise a default width is drawn.
+    pub measured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -298,6 +310,8 @@ pub struct RoadMap {
     pub nodes: Vec<RoadNode>,
     /// [from, to, clean crossings].
     pub links: Vec<(u16, u16, u32)>,
+    /// Mean node confidence, 0 for an empty map.
+    pub confidence: f32,
     pub report: Report,
 }
 
@@ -309,6 +323,8 @@ pub struct Report {
     pub residual_max: f32,
     /// Nodes cars were on that could not be placed yet.
     pub unplaced: usize,
+    /// Nodes placed from weak pairs only.
+    pub provisional: usize,
 }
 
 /// Each pair's median measurement and count, both directions pooled as a < b.
@@ -335,7 +351,10 @@ fn pairs(totals: &Totals, k: f32) -> Vec<(u16, u16, [f32; 3], u64)> {
                 .map(|g| distance(*g, centre))
                 .collect::<Vec<_>>(),
         );
-        if spread <= MAX_SPREAD {
+        // A pair seen once or twice has no spread to judge; it only has to be
+        // a plausible step (a respawn jumps further than a node is long).
+        let consistent = gaps.len() < STRONG_PAIR as usize || spread <= MAX_SPREAD;
+        if consistent && norm(centre) <= MAX_STEP {
             out.push((a, b, centre, total));
         }
     }
@@ -459,6 +478,35 @@ fn solve(
     }
 }
 
+/// Places the nodes the solve could not reach (a single match drives few
+/// pairs three times) by walking out from the placed ones over the remaining
+/// pairs, the most crossed first. Each node is placed once, from one pair, so
+/// these origins are provisional: once the pair is crossed often enough the
+/// solve takes the node over.
+fn extend(origin: &mut HashMap<u16, [f32; 3]>, pairs: &[(u16, u16, [f32; 3], u64)]) {
+    let mut order: Vec<&(u16, u16, [f32; 3], u64)> = pairs.iter().collect();
+    order.sort_by_key(|p| (std::cmp::Reverse(p.3), p.0, p.1));
+    loop {
+        let mut changed = false;
+        for &&(a, b, gap, _) in &order {
+            match (origin.get(&a).copied(), origin.get(&b).copied()) {
+                (Some(ta), None) => {
+                    origin.insert(b, [0, 1, 2].map(|i| ta[i] + gap[i]));
+                    changed = true;
+                }
+                (None, Some(tb)) => {
+                    origin.insert(a, [0, 1, 2].map(|i| tb[i] - gap[i]));
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
 /// The map from a track's totals.
 pub fn build(track: i16, totals: &Totals) -> RoadMap {
     let (top, bottom) = totals.calibration;
@@ -484,10 +532,20 @@ pub fn build(track: i16, totals: &Totals) -> RoadMap {
                 .max_by_key(|&(node, n)| (n, std::cmp::Reverse(node)))
                 .map(|(node, _)| (node, [0.0; 3]))
         });
-    let origin = match anchor {
-        Some(anchor) => solve(pairs, anchor, &mut report),
+    let mut origin = match anchor {
+        Some(anchor) => {
+            let strong: Vec<_> = pairs
+                .iter()
+                .filter(|p| p.3 >= STRONG_PAIR)
+                .copied()
+                .collect();
+            solve(strong, anchor, &mut report)
+        }
         None => HashMap::new(),
     };
+    let solved: HashSet<u16> = origin.keys().copied().collect();
+    extend(&mut origin, &pairs);
+    report.provisional = origin.len() - solved.len();
 
     // Links: crossings that agree with the solved origins.
     let mut links: Vec<(u16, u16, u32)> = Vec::new();
@@ -536,6 +594,7 @@ pub fn build(track: i16, totals: &Totals) -> RoadMap {
 
     // Per node: [samples, side x, side z, lo, hi, y]
     let mut measured: HashMap<u16, (u32, [f32; 2], f32, f32, f32)> = HashMap::new();
+    let mut has_edges: HashSet<u16> = HashSet::new();
     for (&node, h) in &heading {
         let l = (h[0] * h[0] + h[1] * h[1]).sqrt();
         if l < 1e-3 {
@@ -545,37 +604,66 @@ pub fn build(track: i16, totals: &Totals) -> RoadMap {
         let o = origin[&node];
         let cells = by_node.get(&node).map(Vec::as_slice).unwrap_or_default();
         let samples: u32 = cells.iter().map(|c| c.2).sum();
-        let (lo, hi, y) = if samples >= MIN_SAMPLES {
-            edges(cells, side).unwrap_or((-DEFAULT_HALF, DEFAULT_HALF, 0.0))
-        } else {
-            (-DEFAULT_HALF, DEFAULT_HALF, 0.0)
+        // Few positions: the measured reach is trusted in proportion, from
+        // the default width, and never drawn narrower than the cars were.
+        let (lo, hi, y) = match edges(cells, side) {
+            Some((lo, hi, y)) if samples >= EDGE_HITS => {
+                has_edges.insert(node);
+                let w = (samples as f32 / MIN_SAMPLES as f32).min(1.0);
+                (
+                    (w * lo - (1.0 - w) * DEFAULT_HALF).min(lo),
+                    (w * hi + (1.0 - w) * DEFAULT_HALF).max(hi),
+                    y,
+                )
+            }
+            _ => (-DEFAULT_HALF, DEFAULT_HALF, 0.0),
         };
         measured.insert(node, (samples, side, lo, hi, o[1] + y));
     }
     links.retain(|(a, b, _)| measured.contains_key(a) && measured.contains_key(b));
     smooth(&mut measured, &links);
 
+    let mut support: HashMap<u16, u32> = HashMap::new();
+    for &(a, b, n) in &links {
+        *support.entry(a).or_default() += n;
+        *support.entry(b).or_default() += n;
+    }
     let mut nodes: Vec<RoadNode> = measured
         .iter()
         .map(|(&node, &(samples, side, lo, hi, y))| {
             let o = origin[&node];
             let at = |t: f32| [o[0] + side[0] * t, y, o[2] + side[1] * t];
+            let provisional = !solved.contains(&node);
+            let seen = (samples as f32 / MIN_SAMPLES as f32).min(1.0);
+            let linked = (support.get(&node).copied().unwrap_or(0) as f32
+                / (2 * STRONG_PAIR) as f32)
+                .min(1.0);
+            let placement = if provisional { PROVISIONAL } else { 1.0 };
             RoadNode {
                 node,
                 samples,
                 origin: o,
                 a: at(lo),
                 b: at(hi),
+                confidence: placement * (0.5 * seen + 0.5 * linked),
+                provisional,
+                measured: has_edges.contains(&node),
             }
         })
         .collect();
     nodes.sort_by_key(|n| n.node);
+    let confidence = if nodes.is_empty() {
+        0.0
+    } else {
+        nodes.iter().map(|n| n.confidence).sum::<f32>() / nodes.len() as f32
+    };
     RoadMap {
         track,
         matches: totals.matches,
         k,
         nodes,
         links,
+        confidence,
         report,
     }
 }
@@ -887,6 +975,39 @@ mod tests {
         let width = distance(second.a, second.b);
         assert!((width - 10.0).abs() < 1.0, "width {width}");
         assert_eq!(map.links.iter().filter(|l| l.0 + 1 == l.1).count(), 4);
+    }
+
+    #[test]
+    fn one_car_one_pass_draws_a_provisional_road() {
+        let totals = fold(&straight(&[0.0], 5));
+        let map = build(4, &totals);
+        assert_eq!(map.nodes.len(), 5);
+        assert_eq!(map.links.len(), 4);
+        let third = map.nodes.iter().find(|n| n.node == 55).unwrap();
+        assert!(
+            (third.origin[0] - (-8.76 + 200.0)).abs() < 0.5,
+            "{:?}",
+            third.origin
+        );
+        assert!(third.provisional && map.report.provisional >= 3);
+        assert!(
+            map.confidence > 0.0 && map.confidence < 0.6,
+            "{}",
+            map.confidence
+        );
+    }
+
+    #[test]
+    fn confidence_grows_with_more_races() {
+        let mut totals = fold(&straight(&[0.0], 5));
+        let first = build(4, &totals);
+        for lane in [-3.0, 3.0, -1.0, 1.0] {
+            totals.add(&fold(&straight(&[lane], 5)));
+        }
+        let later = build(4, &totals);
+        assert!(later.confidence > first.confidence + 0.3);
+        assert_eq!(later.report.provisional, 0);
+        assert!(later.nodes.iter().all(|n| n.measured && !n.provisional));
     }
 
     #[test]
