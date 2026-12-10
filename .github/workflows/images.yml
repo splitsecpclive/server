@@ -4,7 +4,7 @@ name: Publish container image
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
       - 'src/**'
       - 'Cargo.toml'
@@ -57,7 +57,7 @@ jobs:
 
   build:
     name: 'Build ${{ matrix.arch }}'
-    needs: [ changes ]
+    needs: [changes]
     if: needs.changes.outputs.server == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -95,7 +95,7 @@ jobs:
 
   publish:
     name: 'Publish multi-arch tags'
-    needs: [ changes, build ]
+    needs: [changes, build]
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
     steps:
