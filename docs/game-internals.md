@@ -537,3 +537,350 @@ fonts present in a lobby: PositecBold-Italic, Positec-Italic, Arial, the
 HelveticaNeueLT W1G family and the `$`-prefixed symbolic names (`$HudFontB`,
 `$MessageFont`, ...), several of these more than once.
 
+## The rendered frame
+
+**Checked** 2026-12-11 by hooking the game's `IDirect3DDevice9` vtable and
+matching each draw's return address (`_ReturnAddress()`) to the executable.
+
+One `BeginScene`/`EndScene` pair per frame; the world, the post-processing
+chain and the whole 2D UI are all drawn inside that single scene. The game
+never calls `SetTransform(D3DTS_PROJECTION)`. The finished frame lives in a
+full-size render target (2560x1440 here) which is copied onto the backbuffer
+with `StretchRect`; drawing at Present therefore always lands on top of the
+UI, which is why the overlay has to draw earlier.
+
+Draw call sites (image-relative, base `0x400000`):
+
+| Address | What it draws |
+|---|---|
+| `0x508A42` | the 3D world (the bulk of the frame, ~1400 draws) |
+| `0x52F011` | the post-processing chain (fullscreen 4-vertex quads, ~150) |
+| `0x5367DB` | the UI renderer's `DrawIndexedPrimitive` |
+| `0x53601B` | the UI renderer's `DrawPrimitiveUP` |
+| `0x5089B9`, `0x508C6C` | a few UI-related draws; `0x508C6C` samples the UI's movie textures |
+| `0x50E496` | the `StretchRect` of the finished frame onto the backbuffer |
+
+The UI renderer at `0x5367DB`/`0x53601B` draws the letterbox bars, the pause
+menu and the in-race HUD. The pause menu draws directly into the full-size
+frame target. During a race the only UI draws are the bars and the HUD movie.
+
+### The in-race HUD movie
+
+**Checked.** The car-side HUD (position, lap, the power meter) is a Scaleform
+movie rendered into its own render target of **512x288**, exactly a fifth of
+2560x1440, then stretched over the screen. Its text is therefore ~7 px tall
+in the source and looks blocky at any modern resolution.
+
+The target is created from the function around `0x5109C0`; the call site that
+reaches `CreateTexture` is `0x510A9C`. The movie renderer object keeps the
+target size as `u32` at `+0x64` (width) and `+0x68` (height), and the
+`ppTexture` argument of that call is `&object[0x60]`, so a hook on
+`CreateTexture` can find the object (`ppTexture - 0x60`).
+
+Making the texture 2560x1440 while patching only those two fields does **not**
+give a crisper movie: the content stays at the 512x288 scale in the target's
+top-left corner. The missing piece is the *pass* block (below): its size at
+`+0x4C/+0x50` drives the movie's viewport, and with it the view scale. Patch
+both — the texture descriptor's size **and** the pass's — and the movie is
+rendered at the new size with its layout unchanged (the view scales with the
+viewport because the movie's stage is 16:9 like the target).
+
+That is the fix the overlay uses for the car-side HUD, at the movie's own
+authored size:
+
+- the HUD pass is authored at **1280x720** (the dial movies it composes are
+  smaller: `DialsInfoD` is 1024x512 and `DialsPowerD` 768x384), and the game
+  renders it at 512x288, i.e. a 0.4x raster;
+- the overlay's `CreateTexture` hook creates that render target at 1280x720,
+  writes the same size over the descriptor's `+0x64/+0x68`, and writes it to
+  the pass block's `+0x4C/+0x50`; the glyph atlas is then rasterised at 2.5x
+  the density and the on-screen composition is identical, because the
+  composite still maps UV 0..1 onto the car panel;
+- 2x native (2560x1440) also works and looks sharper still on a 1080p screen
+  for some content, but the owner judged it overblown, so native is used.
+
+The pause menu, drawn at full size, is unaffected.
+
+What the movie's canvas really holds was read back from the live texture
+(2026-12-11): a mostly empty 512x288 frame with the position (`7TH/8`), the
+lap (`LAP 1/3`) and the status text (`DRAFT`) around its centre, opaque black
+elsewhere (the composite is additive, so black is transparent on screen). The
+text is ~14-19 px tall there and lands ~2x that on screen, which is the
+blockiness.
+
+The render target is one of the game engine's own texture wrappers: the object
+at `ppTexture-0x60` is referenced from a heap block named `HUD_pass`, whose
+layout is
+
+| Offset | Contents |
+|---|---|
+| `+0x04` | pointer to its name (`HUD_pass`) |
+| `+0x08` | `0x80000204`, the engine's block tag |
+| `+0x4C`, `+0x50` | the movie's stage size (512, 288) |
+| `+0x64` | the render-target descriptor (`ppTexture-0x60`) |
+| `+0x74`, `+0x78`, `+0x88` | the engine's dynamic textures used by the pass |
+| `+0x9C`, `+0xA0` | two floats, 1.0 and 1.0 |
+
+Those three dynamic textures are `Crayon2::cTextureDynamic` (vtable
+`0x00BC04B0`, named through its RTTI complete object locator). Writing 5.0 to
+the two floats makes the HUD vanish, so they are not a content scale.
+
+The engine's `HUD_pass` block is found by scanning for the render-target
+descriptor pointer and checking the stage size beside it. Walk the committed
+regions of the heap (VirtualQuery) rather than a fixed window: the arena is
+not contiguous, and a +-2 MB sweep stops at the first unreadable page and
+misses the block on some loads, which leaves the movie rendered at 512x288
+into a 1280x720 target (its content shrunk into a corner). C++ vtables in the
+running process lead to RTTI (`vtable[-1]` is a complete object locator with
+a `.?AV...@@` type descriptor), which is how `cTextureDynamic` was named.
+
+### The car-side HUD's fade
+
+**Checked** (2026-12-11) by extracting the movies: the fade in at a race
+start is not a quad alpha or a shader constant, it is a timeline alpha tween
+on the root container of the dial movies the HUD pass composes.
+
+| | `DialsInfoD` (`1230.dat`) | `DialsPowerD` (`3898.dat`) |
+|---|---|---|
+| stage | 1024x512 | 768x384 |
+| frames at 30 fps | 90 | 88 |
+| `transin` label | frame 2 | frame 1 |
+| fade in | frames 31-58: alpha 9 .. 247, then 256 | frames 30-57 |
+| `transout` label | frame 60: alpha down to 0 by frame 89 | frame 58, down by 87 |
+
+So the movies start with the race and run a 30-frame empty lead-in (1.0 s),
+then a 28-frame linear alpha ramp (0.93 s). That is the delay seen on screen:
+the car HUD starts dimming in one second after the green light.
+
+The game does not fade the HUD *out*: when a cinematic starts it simply stops
+drawing the composite quad (the page had already shown the quad's vertex
+colour staying 1,1,1,1 and the shader constants unchanged), so the hide is
+instantaneous. Because the alpha lives in the movie's display list and is not
+a scalar the game exposes, an overlay cannot read it; the overlay mirrors the
+authored hold and ramp, triggered by the same event (the HUD appearing).
+
+### Drawing the overlay under the UI
+
+The overlay draws its HUD into the game's full-size frame target at the first
+UI-renderer draw of the frame whose target has the screen's dimensions, then
+restores every piece of device state; the UI drawn after it (bars, menus)
+covers the HUD, so nothing has to be clipped. A frame with no
+such UI draw falls back to drawing at Present (above everything).
+
+Two traps:
+
+- The UI movie's own target must be excluded from that rule. Once enlarged
+  to screen size it looks like the frame target, and the overlay gets drawn
+  into the movie texture and then stretched with it (which reads as "the UI
+  is scrambled").
+- The returned finished-frame image is above the UI, so any drawing at
+  Present is above the bars and menus, whatever the overlay's own state says.
+
+### Letterbox
+
+**Checked.** The bars are animated inside the UI movie (the `Letterbox.gfx`
+movie, AS3 property `LetterboxFullyOn`), so there is no C++ value to read;
+the overlay infers the cinematic state from the race (intro, pause, wreck,
+replay, results, no car) and only uses it to decide whether to draw. Measured
+from the screen: bars in over ~0.4 s, out over ~1.0 s, 184 px of 1440 =
+12.8 % per side (2.39:1). Because the bars are UI drawn after the overlay,
+they cover the HUD as they move; nothing is clipped to them. (The HUD's own
+fade follows the game's car-side HUD, above.)
+
+### Practical notes for hooking the device
+
+Vtable indices in `d3d9.h` order (an index off by one silently replaces an
+unrelated method and crashes the call that follows):
+`23 CreateTexture`, `34 StretchRect`, `43 Clear`, `47 SetViewport`,
+`57 SetRenderState`, `65 SetTexture`, `81 DrawPrimitive`,
+`82 DrawIndexedPrimitive`, `83 DrawPrimitiveUP`, `84 DrawIndexedPrimitiveUP`,
+`92 SetVertexShader`, `107 SetPixelShader`.
+
+`_ReturnAddress()` inside a vtable hook gives the game's call site directly.
+`RtlCaptureStackBackTrace` returns 0 frames for these draws (the render path
+cannot be unwound), so call-site matching is the only usable signal.
+
+The executable on disk is packed (the section table has `Stext`,
+`Sitext`, `Sdata`, `.securom` and the visible `.text` is not the real code):
+static disassembly of `SplitSecond.exe` from disk is useless for code.
+Addresses are still fixed from run to run, and the code can be dumped from
+the live process and disassembled there (that is how the `0x510A9C` call
+site was read).
+
+
+## Save files and their serialiser
+
+**Checked** 2026-12-11 by hooking the live process with Frida and logging every
+call into the game's own `Oats::cSerialiseBIN` write vtable. The field names
+below are the strings the game passes to its serialiser, so they are
+authoritative rather than inferred from byte patterns.
+
+A save writes two files in `Documents\Disney Interactive Studios\Split Second\`:
+
+| File | Size | Contents |
+|---|---|---|
+| `_<hex(profile)>.sav` | ~57.5 KB | the profile: settings, quick race, progression, season, unlocks, garage, online, track records, decals, controls |
+| `config_ss.cfg` | 65 B | global display settings only: `FileVersion`, `ScreenWidth`, `ScreenHeight`, `VSync` |
+
+Both use the same container. `config_ss.cfg` is a complete container (header,
+`Root`, `Settings`, two `END` markers), so the save converter can parse it with
+the same reader.
+
+### Container
+
+An `Oats::cSerialiseBIN` stream:
+
+```
+node  := u32 0xCDAB0DF0, u32 key, item*, u32 0xBADCADDE
+item  := node | u32 key, value
+value := bool (u8) | int/float (u32) | double (u64) | string (u16 len + bytes)
+```
+
+`key` is `crc32(name) ^ 0xFFFFFFFF` (reflected CRC-32, init `0xFFFFFFFF`, no
+final xor). The file stores no type tags; the serialiser knows each type at the
+call site, which is why the hook below is the reliable way to recover the
+schema.
+
+### Hook points
+
+`cSeasonDirector::SerialiseToSavefile` is at **`0x774470`**. It is called on
+every save and receives the serialiser object as its only stack argument
+(`__thiscall`, `ret 4`). Read the vtable from that object, then hook:
+
+| Vtable slot | Method |
+|---|---|
+| `+0x0C` | `BeginObject(name, bool)` |
+| `+0x10` | `EndObject(name)` |
+| `+0x9C` | bool: `(name, bool*)` |
+| `+0xA4` | float: `(name, float*)` |
+| `+0xB0`, `+0xB4` | int: `(name, int*)` (both slots resolve to the same function) |
+| `+0x28`, `+0x30`, `+0xD4` | string methods |
+
+On the live process the write vtable was `0xC50454`; the method addresses were
+`0xA39FC0` (begin), `0xA38E80` (end), `0xA39B10` (bool), `0xA395E0` (float),
+`0xA394E0` (int), `0xA39770` / `0xA396E0` / `0xA3B8B0` (strings). The vtable
+address is allocated at run time, so resolve it from the object rather than
+hardcoding it.
+
+The section routines call the serialiser from these return addresses (the
+containing function starts earlier; the address is the instruction after the
+`call`, which is what a hook sees):
+
+| Section | Call site(s) |
+|---|---|
+| SeasonMode | `0x774470` (entry), tracks `0x773028`, modes `0x7732FB`, played modes `0x773B4B`, episodes `0x7759B6`, championship `0x77629A` |
+| Settings (profile) | `0x78A628` (AudioVolume `0x78A65A`, Music `0x78A685`, Brightness `0x78A6B0`, Control Variation `0x78A6CB`, Vibration `0x78A6E0`, SplitScreen `0x78A6F5`, OptionVersion `0x78A717`, Difficulty `0x78A762`, GfxQuality `0x78A793`) |
+| QuickRace | `0x41C330` (Version `0x41C36F`, reminders `0x41C435`) |
+| GameProgression | `0x41B819` (Version `0x41B858`, stats `0x41B8ED`+, tutorial flags `0x41BFB9`+, takedowns `0x41C06E`, HUD flags `0x41C0B4`) |
+| Unlockables | `0x41AD60` (Version `0x41ADAD`, `Unlock00` `0x41AE80`) |
+| Garage | `0x41A874` (Version `0x41A8B8`, `PaletteIndex` `0x41A985`, favourites `0x41A9F5`) |
+| Online | `0x41A30B` (Version `0x41A34A`, `RaceForm` `0x41A3D3`, `RaceFormGuide` `0x41A3F2`, `RaceStartedMarker` `0x41A407`, `NumDisconnects` `0x41A420`) |
+| TrackRecords | `0x41A0D9` (Version `0x41A118`, `LH0` `0x419E43`) |
+| Decals | `0x419D28` (Version `0x419C5B` for Controls, `HasPureSave` `0x419D53`) |
+| Controls | `0x419C19` (Version `0x419C5B`); map header/blob `0x78A9D3`, `0x78AA12`, `0x78AAB7`, `0x78AAD0`, `0x78AAE9` |
+| Global settings (`config_ss.cfg`) | `0xA12A18` (Version `0xA12A56`, `ScreenWidth` `0xA12A98`, `ScreenHeight` `0xA12AB4`, `VSync` `0xA12ACC`) |
+
+The executable's normal `.text` is readable on the current Steam install and
+these addresses match the live process; the packing note above applies to the
+`Stext`/`.securom` sections, not to this code.
+
+### Field schema
+
+`Root` (profile) is `FileVersion` (float) then, in this order: `Settings`,
+`QuickRace`, `GameProgression`, `SeasonMode`, `Unlockables`, `Garage`, `Online`,
+`TrackRecords`, `Decals`, `Controls`.
+
+**Settings** — `Version` float; nested `Settings`: `AudioVolume`,
+`MusicVolume`, `Brightness` (float), `Control Variation` (string, written twice
+by the string API), `VibrationEnabled`, `SplitScreenVertically` (bool),
+`OptionVersionNumber`, `Difficulty`, `GfxQuality` (int). The global
+`config_ss.cfg` root has `FileVersion` and `Settings` with `Version`,
+`ScreenWidth`, `ScreenHeight`, `VSync`.
+
+**QuickRace** — `Version` float, then `reminder0`..`reminder14` (int). The
+reminder values include `-1`, small negative numbers and `10000000`; their
+meaning is not known yet.
+
+**GameProgression** — `Version` float; `Total` and `Best` are 25 ints each:
+`PowerplaysTriggered`, `Crashes`, `RouteChangersTriggered`, `DistanceDriven`,
+`NearMisses`, `AirTime`, `RivalsWrecked`, `TotalDrift`, `BestDrift`,
+`TrucksPassed`, `SuddenDeathTime`, `TruckCombo`, `ChopperWavesPassed`,
+`ChopperPerfectWaves`, `AirStrikeCombo`, `MissilesReturned`,
+`EliminationSurvived`, `PlayTimeRace`, `PlayTimeElimination`,
+`PlayTimeSurvival`, `PlayTimeAirStrike`, `PlayTimeAirRevenge`,
+`PlayTimeTimeTrial`, `PlayTimeTotal`,
+`TimeSpentWatchingYourselfGetWrecked`. Then seven bools
+(`ShownSeasonModeTutorialVideo`, `ShownHelicopterRevengeTutorialVideo`,
+`ShownHelicopterSurvivalTutorialVideo`, `ShownDemolitionTutorialVideo`,
+`ShownEliminationTutorialVideo`, `ShownNemesisTutorialVide`,
+`ShownTimeTrialTutorialVideo`), `HasPlayedTutorial` (bool),
+`NumTakedownsTrigged` and `HudSlowMoFlags` (int).
+
+Stat encoding: stored as `value + 1000000000`; `999999999` means "not set".
+`DistanceDriven` additionally has bit 31 set in the file (`0x80000000 | value`);
+mask it with `0x7FFFFFFF`. `PlayTime*` is in seconds.
+
+**SeasonMode** — `Version` float, `CurrentEpisode` int, `RaceDCB`,
+`ChopperDCB`, `NemesisDCB`, `TimeTrialDCB` floats,
+`mLastEventsFinishingPositions[0..4]` ints. Then:
+
+| Node | Fields |
+|---|---|
+| `progFlags` | `ESPF_UNLOCKED_QUICK_PLAY_TRACK`, `ESPF_UNLOCKED_QUICK_PLAY_GAME_MODE` (bool) |
+| `newQuickPlayTracks` | one bool per track, named as below |
+| `newQuickPlayGameModes` | one bool per mode |
+| `playedGameModesStr` | `0PLAYER`, `1PLAYER`, ... each with the lowercase mode bools |
+| `Episode0`..`Episode11` | `Event0`..`Event5`, `Episode` stats, `PlayOrder` int, `PlayedComingUpMovie` bool |
+| `championship` | `championshipTable` (eight `player0`..`player7` nodes), `leaderboard` and `oldLeaderboard` (eight `indexN` nodes with `playerIndex`, `championshipPoints` ints) |
+
+An event is `Position` (int), `Score` (int), `Time` (float),
+`ShownUnlockedAnim` (bool). Unplayed events are `-1`/`-1`/`-1`; newer saves use
+`0`/`0`/`0.1` instead. `PlayOrder` is `-1` for an unplayed episode. The
+per-episode `Episode` node holds `PowerplaysTriggered`, `Crashes`,
+`RouteChangersTriggered`, `DistanceDriven`, `NearMisses`, `AirTime`,
+`RivalsWrecked` as ints. `RivalsWrecked` has been seen as `0x00010031` while the
+profile total was 49, so the low 16 bits look like the count; the serialiser
+itself writes an `int`.
+
+Track names (19): `airport_test_03A`, `docksA`, `docksB`, `docksC`, `docksD`,
+`DowntownA`, `DowntownB`, `DowntownC`, `end_sequenceA`, `GraveyardA`,
+`GraveyardB`, `nem_downtownA`, `nem_graveyardA`, `nem_graveyardB`,
+`nem_stormA`, `nem_trainingA`, `nem_warehouseA`, `PowerplantA`,
+`PowerplantB`.
+
+Mode names (25): `AISkillTests`, `CarCapture1`..`CarCapture4`, `ChampRace`,
+`Demolition`, `Development`, `Elimination`, `EndSequence`, `FinalChampRace`,
+`HelicopterRevenge`, `HelicopterSurvival`, `LearningAll`, `LearningDrift`,
+`LearningHazzards`, `LearningJustRecord`, `Nemesis`, `NemesisMulti`,
+`NemesisSplitScreen`, `QuickRace`, `TimeTrial`, `TimeTrialNoPowerplays`,
+`Tutorial`, `UnlockVid`. The per-player `playedGameModesStr` children use the
+same names lowercased.
+
+**Unlockables** — `Version` float; `DLC` with `Unlock00`..`Unlock15` bools.
+
+**Garage** — `Version` float; one node per car, each with `PaletteIndex` (int);
+then `FavouriteVehicle0`..`FavouriteVehicle2` ints (car-name hashes). The 84
+car names are: `Musclecar_01`..`Musclecar_16`, `Musclecar_Drone`,
+`Musclecar_Ghost`, `Supercar_01`..`Supercar_16`, `Truck_01`..`Truck_08`,
+`Truck_Demolition`, `Unique_01`..`Unique_20`, `Placeholder_01`..`Placeholder_20`,
+`NemesisTruck01`.
+
+**Online** — `Version` float, `RaceForm` int, `RaceFormGuide` int,
+`RaceStartedMarker` bool, `NumDisconnects` int, `RVData` with `RVLogin` and
+`RVPassword` strings. The credentials must never be logged or rendered.
+
+**TrackRecords** — `Version` float, `LH0` int, then an opaque block (the
+serialiser does not name the rest). **Decals** — `HasPureSave` bool plus an
+opaque bitmap.
+
+**Controls** — `Version` float; `DecalAnchoviesPC` (opaque); nested `Controls`
+with `ControlsVersionNumber` float, `MaxElements` int (32), `Elements` int (32),
+`Size` int (`0xB080` = 32 × `0x584`), `ControllersMap` int, then the raw map.
+A written map block is 69 records of five u32s: `input`, `device`, `type`,
+`value`, `action`; `input` is a Windows virtual-key code for keyboard bindings.
+Two blocks are written, the rest is untouched memory. Action names are not in
+the save.
+
+The live log was captured with `research/frida_save.py` in the save-converter
+repository; it installs the hooks on the first save and records the whole file
+on the second.
