@@ -1645,7 +1645,6 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // and the race tunnel answers its ports itself. Without it the stand-in
     // is the older lobby-only listing pointed at the host.
     let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
-    let mut fake_stations: Vec<(u32, String)> = Vec::new();
     // The stand-in's display name: SPLITSECPC_STANDIN_NAME, else the value
     // of SPLITSECPC_STANDIN (a bare "1" there means the default name). An
     // explicitly empty SPLITSECPC_STANDIN_NAME is kept: the stand-in then
@@ -1660,79 +1659,31 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             name
         };
         if standin_peer {
-            // SPLITSECPC_STANDIN_COUNT stand-ins (default 1): a public
-            // lobby is filled with them up to its capacity, which also
-            // stress-tests the peer logic with a full lobby. Names after
-            // the first get a number suffix.
-            let count: usize = std::env::var("SPLITSECPC_STANDIN_COUNT")
+            // The stand-in pool: SPLITSECPC_MAX_STANDIN_COUNT caps how
+            // many stand-in stations may exist on the server in total;
+            // unset is unlimited. They are allocated lazily, at most two
+            // per public lobby. The account name (the database key) and
+            // the display name sent to the games are the same unless the
+            // display name is empty, in which case the account keeps the
+            // default name.
+            let limit = std::env::var("SPLITSECPC_MAX_STANDIN_COUNT")
                 .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1)
-                .clamp(1, 16);
-            // The account name (the database key) and the display name sent
-            // to the games are the same unless the display name is empty,
-            // in which case the account keeps the default name.
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|count| count.max(1));
             let account_base = if name.is_empty() {
                 "Stand-in".to_string()
             } else {
                 name.clone()
             };
-            let mut peers: Vec<(u32, String)> = Vec::new();
-            for index in 0..count {
-                let account_name: String = if index == 0 {
-                    account_base.clone()
-                } else {
-                    format!("{account_base} {}", index + 1)
-                        .chars()
-                        .take(16)
-                        .collect()
-                };
-                let display_name: String = if index == 0 {
-                    name.clone()
-                } else if name.is_empty() {
-                    String::new()
-                } else {
-                    format!("{name} {}", index + 1).chars().take(16).collect()
-                };
-                let existing = accounts.by_name(&account_name).ok().flatten();
-                let pid = match existing {
-                    Some(account) => Some(account.pid),
-                    None => match accounts.create(&account_name, [0; 16]) {
-                        Ok(true) => accounts
-                            .by_name(&account_name)
-                            .ok()
-                            .flatten()
-                            .map(|account| account.pid),
-                        _ => None,
-                    },
-                };
-                match pid {
-                    Some(pid) if pid < 65536 => {
-                        if display_name.is_empty() {
-                            log_info!(
-                                "Public lobby stand-in: {account_name} (PID {pid}, empty \
-                                 display name) as a peer station"
-                            );
-                        } else {
-                            log_info!(
-                                "Public lobby stand-in: {display_name} (PID {pid}) as a peer station"
-                            );
-                        }
-                        peers.push((pid, display_name));
-                    }
-                    _ => {
-                        log_error!(
-                            "Stand-in peer: no usable account for {account_name:?}; \
-                             skipping it"
-                        );
-                    }
-                }
-            }
-            if peers.is_empty() {
-                matchmaking.set_standin(&name);
-            } else {
-                matchmaking.set_standin_peers(&peers);
-                fake_stations = peers;
+            matchmaking.set_standin_pool(limit, &account_base, &name);
+            match limit {
+                Some(limit) => log_info!(
+                    "Public lobby stand-in pool: up to {limit} peer station(s), \
+                     display name {name:?}"
+                ),
+                None => log_info!(
+                    "Public lobby stand-in pool: unlimited peer stations, display name {name:?}"
+                ),
             }
         } else {
             matchmaking.set_standin(&name);
@@ -1757,7 +1708,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         match &remote {
             Some(address) => {
                 let token = tunnels_token()?;
-                if !fake_stations.is_empty() {
+                if matchmaking.standin_peer {
                     log_warn!(
                         "Stand-in peer: the separate tunnels process cannot answer for it; \
                          the lobby-only stand-in is used instead"
@@ -1772,9 +1723,8 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
                 let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
                 tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
-                for (pid, name) in &fake_stations {
-                    tunnel.enable_fake_station(*pid, name);
-                }
+                // Stand-in stations are allocated lazily by matchmaking
+                // (which enables them on the tunnel as they are created).
                 matchmaking.race_tunnel = Some(Box::new(tunnel));
             }
         }

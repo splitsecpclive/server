@@ -77,9 +77,11 @@ Environment:
                        the server answers for (needs its own account)
   SPLITSECPC_STANDIN_NAME
                        the stand-in's name, overriding SPLITSECPC_STANDIN
-  SPLITSECPC_STANDIN_COUNT
-                       how many stand-in stations to run (default 1);
-                       public lobbies fill up with them to capacity
+                       (may be empty: the stand-in then shows with no name)
+  SPLITSECPC_MAX_STANDIN_COUNT
+                       maximum stand-in stations that may exist on the
+                       server in total; unset is unlimited. At most two
+                       join any one public lobby, allocated as needed
   SPLITSECPC_STANDIN_PEER
                        answer the stand-in as a peer station (needs
                        SPLITSECPC_STANDIN and the in-process race tunnel)";

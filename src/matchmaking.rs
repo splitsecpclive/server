@@ -210,6 +210,14 @@ pub struct Matchmaking {
     /// (`SPLITSECPC_STANDIN_PEER`): its station URL is its own tunnel port
     /// instead of the host's.
     pub standin_peer: bool,
+    /// How many stand-in stations may exist in total (the pool);
+    /// `None` is unlimited. Stand-ins are allocated lazily as lobbies
+    /// need them.
+    standin_limit: Option<usize>,
+    /// Account-name base for allocated stand-ins (the database key).
+    standin_account_base: String,
+    /// Display-name base for allocated stand-ins (may be empty).
+    standin_display_base: String,
 }
 
 #[derive(Clone)]
@@ -222,6 +230,16 @@ struct Standin {
 /// 1000 and would need millions of registrations to get here.
 const STANDIN_PID: u32 = 0x00FF_FFFF;
 
+/// `base` for the first of a series, `base 2`, `base 3`, ... after that
+/// (capped at the game's 16-character name limit).
+fn suffixed(base: &str, index: usize) -> String {
+    if index == 0 {
+        base.to_string()
+    } else {
+        format!("{base} {}", index + 1).chars().take(16).collect()
+    }
+}
+
 impl Matchmaking {
     /// Enables the public-lobby stand-in with a display name and the station
     /// URL the game is given for it. Its own traffic never arrives.
@@ -233,7 +251,9 @@ impl Matchmaking {
     }
 
     /// The stand-ins as real stations (`SPLITSECPC_STANDIN_PEER`): dedicated
-    /// account PIDs the race tunnel answers for.
+    /// account PIDs the race tunnel answers for. (Tests seed the pool this
+    /// way; production allocates lazily through `set_standin_pool`.)
+    #[cfg(test)]
     pub fn set_standin_peers(&mut self, peers: &[(u32, String)]) {
         self.standins = peers
             .iter()
@@ -243,6 +263,68 @@ impl Matchmaking {
             })
             .collect();
         self.standin_peer = true;
+        // A seeded pool does not grow.
+        self.standin_limit = Some(self.standins.len());
+    }
+
+    /// Configures the stand-in pool for real stations
+    /// (`SPLITSECPC_STANDIN_PEER`): at most `limit` stations may exist in
+    /// total (`None`: unlimited), allocated lazily as lobbies need them.
+    /// Account names and the names shown to games derive from the bases
+    /// (the first station uses the base, later ones a number suffix; an
+    /// empty display base stays empty).
+    pub fn set_standin_pool(
+        &mut self,
+        limit: Option<usize>,
+        account_base: &str,
+        display_base: &str,
+    ) {
+        self.standin_limit = limit;
+        self.standin_account_base = account_base.to_string();
+        self.standin_display_base = display_base.to_string();
+        self.standin_peer = true;
+    }
+
+    /// Creates one more pooled stand-in station (account plus the tunnel
+    /// answering for it), unless the pool limit is reached.
+    fn alloc_standin(&mut self) -> Option<Standin> {
+        if self
+            .standin_limit
+            .is_some_and(|limit| self.standins.len() >= limit)
+        {
+            return None;
+        }
+        let accounts = self.accounts.as_ref()?;
+        let index = self.standins.len();
+        let account_name = suffixed(&self.standin_account_base, index);
+        let display_name = if self.standin_display_base.is_empty() {
+            String::new()
+        } else {
+            suffixed(&self.standin_display_base, index)
+        };
+        let existing = accounts.by_name(&account_name).ok().flatten();
+        let pid = match existing {
+            Some(account) => Some(account.pid),
+            None => match accounts.create(&account_name, [0; 16]) {
+                Ok(true) => accounts
+                    .by_name(&account_name)
+                    .ok()
+                    .flatten()
+                    .map(|account| account.pid),
+                _ => None,
+            },
+        };
+        let pid = pid.filter(|pid| *pid < 65536)?;
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.enable_fake_station(pid, &display_name);
+        }
+        let standin = Standin {
+            pid,
+            name: display_name,
+        };
+        log_info!("Stand-in pool: allocated {account_name} (PID {pid})");
+        self.standins.push(standin.clone());
+        Some(standin)
     }
 
     /// Whether `pid` is a stand-in answering as a peer station.
@@ -749,22 +831,23 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes stand-ins so a public lobby with two real players
-    /// presents more participants to the game's automatic countdown (a
-    /// third; with several stand-ins configured, up to the lobby's
-    /// capacity). They wait until both real players are in, so the two
-    /// real games sync cleanly first; a stand-in joining a lone host's
-    /// lobby (the earlier behaviour, tried 2026-12-12) left the host
-    /// stalled at race start in ways a real third player does not. They
-    /// leave again when a third real player joins, one of the two real
-    /// players leaves, or the lobby stops being public.
+    /// Adds or removes stand-ins so a public lobby reaches the game's
+    /// automatic-countdown count (three) even with a single real player:
+    /// at most two stand-ins join any one lobby, immediately when it is
+    /// created. The configured stand-ins are a server-wide pool
+    /// (`SPLITSECPC_MAX_STANDIN_COUNT` is how many may exist in total;
+    /// unset is unlimited), shared between simultaneous public lobbies
+    /// in pool
+    /// order; a lobby whose turn comes when the pool is empty (and at
+    /// its limit) gets none. They leave again when a third real player
+    /// joins or the lobby stops being public.
     fn refresh_standin(&mut self, id: u32) {
-        if self.standins.is_empty() {
+        if self.standins.is_empty() && !self.standin_peer {
             return;
         }
         let standins = self.standins.clone();
         let is_standin = |p: u32| standins.iter().any(|s| s.pid == p);
-        let (host, at, desired, present, real) = {
+        let (host, at, desired, present, real, free) = {
             let Some(gathering) = self.gatherings.get(&id) else {
                 return;
             };
@@ -784,25 +867,57 @@ impl Matchmaking {
             } else {
                 usize::from(gathering.max)
             };
-            let desired = if gathering.is_public() == Some(true) && real.len() == 2 {
-                standins.len().min(slots.saturating_sub(real.len()))
+            let desired = if gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) {
+                2usize.min(slots.saturating_sub(real.len()))
             } else {
                 0
             };
+            // Pool stand-ins not currently in any lobby.
+            let in_use: std::collections::HashSet<u32> = self
+                .gatherings
+                .values()
+                .flat_map(|g| g.participants.iter().copied())
+                .collect();
+            let free: Vec<Standin> = standins
+                .iter()
+                .filter(|s| !in_use.contains(&s.pid))
+                .cloned()
+                .collect();
             let at = gathering
                 .participants
                 .iter()
                 .position(|&p| p == gathering.host)
                 .map_or(0, |index| index + 1);
-            (gathering.host, at, desired, present, real)
+            (gathering.host, at, desired, present, real, free)
         };
-        // Add the missing stand-ins right after the host, in order.
-        for (inserted, standin) in standins
-            .iter()
-            .skip(present.len())
-            .take(desired.saturating_sub(present.len()))
-            .enumerate()
-        {
+        // Add the missing stand-ins right after the host, in pool order,
+        // allocating new ones if the free ones run out.
+        let need = desired.saturating_sub(present.len());
+        let mut additions: Vec<Standin> = free.iter().take(need).cloned().collect();
+        while additions.len() < need {
+            match self.alloc_standin() {
+                Some(standin) => additions.push(standin),
+                None => break,
+            }
+        }
+        if additions.len() < need {
+            match self.standin_limit {
+                Some(limit) if self.standins.len() >= limit => log_warn!(
+                    "Lobby {id} needs a stand-in but the stand-in cap \
+                     (SPLITSECPC_MAX_STANDIN_COUNT={limit}) is reached; it gets {} of \
+                     its {} stand-in(s) (already present: {})",
+                    additions.len(),
+                    need,
+                    present.len()
+                ),
+                _ => log_warn!(
+                    "Lobby {id} needs {} stand-in(s) but only {} could be allocated",
+                    need,
+                    additions.len()
+                ),
+            }
+        }
+        for (inserted, standin) in additions.iter().enumerate() {
             if let Some(gathering) = self.gatherings.get_mut(&id) {
                 let at = (at + inserted).min(gathering.participants.len());
                 gathering.participants.insert(at, standin.pid);
@@ -1243,8 +1358,24 @@ mod tests {
     struct RecordingAccounts(std::sync::Mutex<Vec<String>>);
 
     impl crate::accounts::Accounts for RecordingAccounts {
-        fn by_name(&self, _name: &str) -> Result<Option<crate::accounts::Account>, String> {
-            Ok(None)
+        fn by_name(&self, name: &str) -> Result<Option<crate::accounts::Account>, String> {
+            let names = self.0.lock().unwrap();
+            Ok(names
+                .iter()
+                .position(|recorded| recorded == name)
+                .map(|index| crate::accounts::Account {
+                    pid: 6000 + index as u32,
+                    key: [0; 16],
+                }))
+        }
+
+        fn create(&self, name: &str, _hash: [u8; 16]) -> Result<bool, String> {
+            let mut names = self.0.lock().unwrap();
+            if names.iter().any(|recorded| recorded == name) {
+                return Ok(false);
+            }
+            names.push(name.to_string());
+            Ok(true)
         }
 
         fn by_pid(&self, _pid: u32) -> Result<Option<crate::accounts::Account>, String> {
@@ -1535,56 +1666,126 @@ mod tests {
     }
 
     #[test]
-    fn the_standin_waits_for_two_real_players() {
+    fn the_standin_joins_a_public_lobby_immediately() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
 
-        // Alone in the lobby, the host gets no stand-in yet.
+        // The host alone already gets the stand-in, so the lobby reaches
+        // the game's countdown count of three with a single real player.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
-        assert!(lobby.take_notices().is_empty());
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
 
-        // Once a second real player is in, the stand-in joins between them.
+        // A second real player joining keeps the stand-in (the joiner
+        // learns the full participant list on joining; only the host got
+        // a join notice for the stand-in).
         lobby.join(1001, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
         let notices = lobby.take_notices();
         assert!(notices.iter().any(|notice| notice.to == 1000
             && notice.kind == NOTIFY_JOIN
             && notice.source == STANDIN_PID));
-        assert!(notices.iter().any(|notice| notice.to == 1001
-            && notice.kind == NOTIFY_JOIN
-            && notice.source == STANDIN_PID));
     }
 
     #[test]
-    fn several_standins_fill_a_public_lobby_to_capacity() {
+    fn standins_are_a_pool_shared_between_lobbies() {
         let mut lobby = Matchmaking::default();
-        let peers: Vec<(u32, String)> = (0..7)
+        let peers: Vec<(u32, String)> = (0..5)
             .map(|i| (1024 + i, format!("Stand-in {}", i + 1)))
             .collect();
         lobby.set_standin_peers(&peers);
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
-        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         for (pid, _) in &peers {
             lobby.register_stations(*pid, vec!["prudp:/address=10.0.0.9;port=9".into()]);
         }
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        let mut second = gathering(2, 0, 1, &[2000]);
+        second.host = 2000;
+        second.owner = 2000;
+        lobby.gatherings.insert(2, second);
+        lobby.register_stations(2000, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        let mut third = gathering(3, 0, 1, &[3000]);
+        third.host = 3000;
+        third.owner = 3000;
+        lobby.gatherings.insert(3, third);
+        lobby.register_stations(3000, vec!["prudp:/address=10.0.0.3;port=3".into()]);
 
-        // With only the host in, no stand-ins yet.
+        // At most two per lobby, taken from the pool in order.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
-        assert!(lobby.take_notices().is_empty());
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        lobby.refresh_standin(2);
+        assert_eq!(lobby.gatherings[&2].participants, [2000, 1026, 1027]);
+        // The third lobby gets only what is left of the pool.
+        lobby.refresh_standin(3);
+        assert_eq!(lobby.gatherings[&3].participants, [3000, 1028]);
 
-        // The second real player brings in six stand-ins (seven configured
-        // minus the two real slots), filling the lobby.
-        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        // A second real player joining lobby 1 keeps its two stand-ins
+        // (and does not draw more from the pool).
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.4;port=4".into()]);
         lobby.join(1001, 1, "").unwrap();
-        let mut expected = vec![1000];
-        expected.extend(1024..=1029);
-        expected.push(1001);
-        assert_eq!(lobby.gatherings[&1].participants, expected);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025, 1001]);
+    }
+
+    #[test]
+    fn standins_are_allocated_lazily_up_to_the_cap() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_pool(Some(3), "Stand-in", "");
+        let accounts = Arc::new(RecordingAccounts::default());
+        lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        let mut second = gathering(2, 0, 1, &[2000]);
+        second.host = 2000;
+        second.owner = 2000;
+        lobby.gatherings.insert(2, second);
+        lobby.register_stations(2000, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        let mut third = gathering(3, 0, 1, &[3000]);
+        third.host = 3000;
+        third.owner = 3000;
+        lobby.gatherings.insert(3, third);
+        lobby.register_stations(3000, vec!["prudp:/address=10.0.0.3;port=3".into()]);
+
+        // Two allocated for the first lobby, one more (the cap) for the
+        // second, none for the third; display names stay empty.
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants.len(), 3);
+        lobby.refresh_standin(2);
+        assert_eq!(lobby.gatherings[&2].participants.len(), 2);
+        lobby.refresh_standin(3);
+        assert_eq!(lobby.gatherings[&3].participants, [3000]);
+        assert_eq!(lobby.standins.len(), 3);
+        assert!(lobby.standins.iter().all(|standin| standin.name.is_empty()));
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            [
+                "Stand-in".to_string(),
+                "Stand-in 2".to_string(),
+                "Stand-in 3".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unlimited_pool_allocates_as_needed() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_pool(None, "Stand-in", "Stand-in");
+        lobby.accounts =
+            Some(Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>);
+        for id in 1..=3u32 {
+            let host = 1000 * id;
+            let mut game = gathering(id, 0, 1, &[host]);
+            game.host = host;
+            game.owner = host;
+            lobby.gatherings.insert(id, game);
+            lobby.register_stations(host, vec![format!("prudp:/address=10.0.0.{id};port={id}")]);
+            lobby.refresh_standin(id);
+            assert_eq!(lobby.gatherings[&id].participants.len(), 3);
+        }
+        assert_eq!(lobby.standins.len(), 6);
+        assert_eq!(lobby.standins[0].name, "Stand-in");
+        assert_eq!(lobby.standins[5].name, "Stand-in 6");
     }
 
     #[test]

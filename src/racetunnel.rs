@@ -974,6 +974,9 @@ pub trait RaceTunnels: Send {
     fn target(&mut self, viewer: u32, number: u16) -> Option<u32>;
     fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo);
     fn add_player(&mut self, session: i64, pid: u32);
+    /// Answers ports to and from `pid` with a stand-in station instead of
+    /// forwarding them. Only the in-process tunnel can do this.
+    fn enable_fake_station(&mut self, _pid: u32, _name: &str) {}
     fn end_match(&mut self, session: i64);
     /// Ports in use, when this process can count them.
     fn ports(&self) -> Option<usize>;
@@ -1009,6 +1012,9 @@ impl RaceTunnels for RaceTunnel {
     }
     fn add_player(&mut self, session: i64, pid: u32) {
         RaceTunnel::add_player(self, session, pid);
+    }
+    fn enable_fake_station(&mut self, pid: u32, name: &str) {
+        RaceTunnel::enable_fake_station(self, pid, name);
     }
     fn end_match(&mut self, session: i64) {
         RaceTunnel::end_match(self, session);
