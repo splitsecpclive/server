@@ -76,14 +76,18 @@ const REGISTER_BODY: [u8; 34] = [
     0x00, 0x00,
 ];
 
-/// The class-5 objects an established station creates toward a
-/// joiner, as (handle index, stream byte 0, stream byte 1): the
-/// create stream is `[b0, b1, 0, 0, fe ff 3f 00]`, the kind-0
-/// answer UPDATE carries `[b0, b1 + 1, 0, 0, fe ff 3f 00]` and
-/// the RESPONSE `[b0, b1, 0, 0, b0, b1 + 1, 0, 0]`. Verified
-/// invariant 2026-12-12 in two captures (host->guest matches
-/// 235403 and guest-as-host->fake 234232, byte-identical per
-/// index); assumed the same for a third station.
+/// The IDGenerator (class 5, `_DO_IDGenerator`) objects an
+/// established station creates toward a joiner, as (handle
+/// index, stream byte 0, stream byte 1): the create stream is
+/// `[b0, b1, 0, 0, fe ff 3f 00]`, the kind-0 answer UPDATE
+/// carries `[b0, b1 + 1, 0, 0, fe ff 3f 00]` (dataset 1,
+/// `m_oMasterRange`) and the RESPONSE
+/// `[b0, b1, 0, 0, b0, b1 + 1, 0, 0]`. Verified invariant
+/// 2026-12-12 in two captures (host->guest 235403 and
+/// guest-as-host->fake 234232, byte-identical per index);
+/// assumed the same for a third station. Class 5 = IDGenerator
+/// pinned from live instances in the running game 2026-12-13
+/// (see docs/race-protocol.md).
 const CLS5_OBJECTS: [(u32, u8, u8); 21] = [
     (0x02, 0x01, 0x00),
     (0x03, 0x02, 0x01),
@@ -108,8 +112,8 @@ const CLS5_OBJECTS: [(u32, u8, u8); 21] = [
     (0x21, 0x01, 0x00),
 ];
 
-/// The kind-0 answer pair for one class-5 object: the UPDATE
-/// (dataset 1 after the event) and the RESPONSE to the event.
+/// The kind-0 answer pair for one IDGenerator (class 5): the
+/// UPDATE (dataset 1 after the event) and the RESPONSE.
 /// Mirrors the captured bundles message for message.
 fn cls5_answer_messages(counter: u16, target: u32, b0: u8, b1: u8) -> [Vec<u8>; 2] {
     let mut upd = vec![0x02];
@@ -450,7 +454,7 @@ struct Peer {
     lobby_objects_done: bool,
     creates_sent: bool,
     kind0_sent: bool,
-    /// Host answers to our kind-0 events (one UPDATE per class-5 object);
+    /// Host answers to our kind-0 events (one UPDATE per IDGenerator (class 5) object);
     /// our own objects go out only once they are all in, as a captured
     /// joiner's do.
     kind0_answers: usize,
@@ -459,11 +463,11 @@ struct Peer {
     /// (`send_established`): we act as the already-synced station
     /// and the peer is the joiner.
     established_sent: bool,
-    /// Our class-5 handles sent toward this peer (the kind-0 event
-    /// targets we answer).
+    /// Our IDGenerator (class 5) handles sent toward this
+    /// peer (the kind-0 event targets we answer).
     established_cls5: Vec<u32>,
     /// Kind-0 events this peer sent us answered so far, and whether
-    /// every established class-5 object has been answered.
+    /// every established IDGenerator (class 5) object has been answered.
     kind0_answers_sent: usize,
     kind0_from_peer_done: bool,
     /// UPD+RESP answers queued during one inbound bundle, flushed
@@ -1461,7 +1465,7 @@ impl FakeStation {
                 // A ver-02 JOIN_RESPONSE: the peer as joiner answering
                 // our JOIN_REQUEST (captured guest->fake 2026-12-12:
                 // one URL, no station handles). The peer then waits
-                // for the established station's burst - its class-5
+                // for the established station's burst - its IDGenerator (class 5)
                 // creates to aim kind-0 events at - before sending
                 // its own objects; sending our slot objects alone
                 // (the previous proactive attempt) left it waiting
@@ -1747,7 +1751,7 @@ impl FakeStation {
 
     /// The host's lobby objects have arrived: a burst of clock packets
     /// (as a captured joiner sends at this point, before its kind-0
-    /// events), then kind-0 events to its class-5 objects, then our own
+    /// events), then kind-0 events to its IDGenerator (class 5) objects, then our own
     /// objects.
     fn after_lobby_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         {
@@ -1755,7 +1759,7 @@ impl FakeStation {
             peer.last_clock = now;
             peer.lobby_objects_done = true;
             log_info!(
-                "Stand-in: lobby objects from PID {pid} ({} class-5 objects), sending kind-0 events",
+                "Stand-in: lobby objects from PID {pid} ({} IDGenerator (class 5) objects), sending kind-0 events",
                 peer.class5.len()
             );
         }
@@ -1809,7 +1813,7 @@ impl FakeStation {
     }
 
     /// A handle with an explicit object index (the established
-    /// station's class-5 and singleton objects).
+    /// station's IDGenerator (class 5) and singleton objects).
     fn handle_idx(&self, station: u32, class: u32, index: u32) -> u32 {
         (class << 22) | (((station & 0xFF) - 1) << 8) | index
     }
@@ -1921,13 +1925,16 @@ impl FakeStation {
     /// Act as the established station toward a joining peer, as
     /// the host does in a captured join (guest lines 15-31 of
     /// capture 235403): a ver-01 station mapping with the class-0
-    /// station registrations, then our class-5 objects (which the
-    /// joiner aims its kind-0 events at) and the singleton session
-    /// objects (classes 6, 18, 20, 23). The room-state objects
-    /// (classes 24/27) are the lobby host's and are not sent: the
-    /// joiner already has them from the host. Our own slot objects
-    /// follow once the joiner has sent its creates
-    /// (`on_create` class 26), as the host's follow a joiner's.
+    /// (RootDO) station registrations, then our Station object
+    /// (class 3, `_DO_Station`), our IDGenerators (class 5,
+    /// which the joiner aims its kind-0 events at) and the
+    /// singleton session objects (PromotionReferee 6, SessionClock
+    /// 18, cLiveDORoom 20, cDOMessages 23). The host-owned objects
+    /// (cATVNetDOGameSetup 24,
+    /// cATVNetDORoomState 27) are not sent: the joiner already has
+    /// them from the host. Our own slot objects follow once the
+    /// joiner has sent its creates (`on_create` class 26), as the
+    /// host's follow a joiner's.
     fn send_established(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let my_station = self.resolve_my_station(pid);
         let peer_station = self.resolve_peer_station(pid, my_station);
@@ -1956,14 +1963,15 @@ impl FakeStation {
             first.push(msg);
         }
         self.send_bundle(pid, &first, now, out);
-        // Our class-3 station object next, before any class-5
-        // create naming us as master: in both established captures
+        // Our Station object (_DO_Station, class 3) next, before
+        // any IDGenerator create naming us as master: in
+        // both established captures
         // (host->guest 235403: cls3 ctr561 then cls5 from ctr563;
         // guest-as-host->fake 234232: cls3 ctr41 then cls5 ctr43)
-        // the station object precedes the class-5 objects, and a
+        // the station object precedes the IDGenerator (class 5) objects, and a
         // burst without it crashed the guest (2026-12-13, twice:
         // alive through the mapping/cls0 bundle, dead before any
-        // ACK for the class-5 bundle). The UPDATE pair is the same
+        // ACK for the IDGenerator (class 5) bundle). The UPDATE pair is the same
         // form a guest sends the host for its own station object
         // (and the form our proactive burst sent without crashing
         // the guest in lobby 22); the UPDATE handler creates the
@@ -2002,7 +2010,7 @@ impl FakeStation {
 
     /// A kind-0 event from the joining peer (bundle member type
     /// `0x0A` with the captured `[4,0,0,1,0,0]` tail) aimed at one
-    /// of our established class-5 objects: queue the UPDATE +
+    /// of our established IDGenerator (class 5) objects: queue the UPDATE +
     /// RESPONSE pair (`cls5_answer_messages`); `on_netz` flushes
     /// them as one bundle at the end of the inbound bundle.
     fn on_kind0_event(&mut self, pid: u32, message: &[u8]) {
@@ -2013,7 +2021,7 @@ impl FakeStation {
         let target = u32_at(message, 11).unwrap_or(0);
         let index = target & 0xFF;
         let Some(&(_, b0, b1)) = CLS5_OBJECTS.iter().find(|(i, _, _)| *i == index) else {
-            log_debug!("Stand-in: kind-0 event for unknown class-5 index {index} from PID {pid}");
+            log_debug!("Stand-in: kind-0 event for unknown IDGenerator (class 5) index {index} from PID {pid}");
             return;
         };
         let peer = self.peers.get_mut(&pid).expect("peer");

@@ -51,6 +51,27 @@ dataset (DS) generated from a DDL file (`.\NetZ\cATVNet*DDL.cpp`):
 | `cATVNetDOGameSetup` | `cATVNetDSGameSetupData` | race setup |
 | `cATVNetDORoomState` | `cATVNetDSRoomStateData` | room |
 
+The Quazal framework DOs on the same protocol. Class IDs pinned
+2026-12-13 by scanning the running host game (vtable -> instances ->
+handle at `+0x3C`; see `race-protocol.md` for the method):
+
+| DO | Dataset / methods | Carries |
+|---|---|---|
+| `Quazal::_DO_Station` | `m_dsConnectionInfo`, `m_dsIdentification`, `m_dsInfo`, `m_dsStationState`; method `SignalAsFaulty` | station URLs and state (class 3) |
+| `Quazal::_DO_Session` | `m_dsSessionInfo`, `m_dsUserDefinedState`; methods `RetrieveURLs`, `SynchronizeTermination` | session attributes text (class 4) |
+| `Quazal::_DO_IDGenerator` | dataset `m_oMasterRange`; method `RequestIDRangeFromMaster` | ID ranges; the joiner's kind-`0x00` events target these (class 5) |
+| `Quazal::_DO_PromotionReferee` | methods `ConfirmElection`, `DeclinePromotion`, `ElectNewMaster` | master-election referee singleton (class 6) |
+| `Quazal::_DO_SessionClock` | methods `AdjustTime`, `SyncRequest`, `SyncResponse` | clock pulses (class 18) |
+| `Quazal::_DO_cLiveDOStation` | dataset `mStation` | per-game station object for the live-update session (class 19) |
+| `Quazal::_DO_cLiveDORoom` | dataset `mCounts` | live-update room counts (class 20) |
+| `Quazal::_DO_cNetChatParticipant` | — | per-game chat participant object (class 22) |
+| `Quazal::_DO_cDOMessages` | methods `ProcessMessage`, `ProcessMessageWithBuffer` | game message pump singleton (class 23) |
+| `Quazal::_DO_RootDO` | methods `AddDuplicationLocation`, `DeleteDuplication`, `RemoveFromCachedDuplicationSet` | base of all DOs; class 0's registration objects are unpinned (no live instances found) |
+
+`Quazal::_DO_DefaultCell` (dataset `m_dsParam`) has a vtable in the
+retail executable but no live instances in a lobby host process: not a
+race-tunnel wire class there.
+
 `cATVNetEventSlotManager` assigns them to slots, migrates updaters between
 stations and fills empty slots with AI (its log strings describe this).
 

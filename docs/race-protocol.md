@@ -409,6 +409,16 @@ by their vtables, `game-internals.md`) hold these handles:
 
 | Class (`handle >> 22`) | Handles | Object | Messages |
 |---|---|---|---|
+| 0 | station in bits 16-21, index in bits 0-7 | station-connection registration objects (C++ class not pinned: no live instances found in a heap scan of the host process, 2026-12-13 - likely transient; `_DO_RootDO` by role) | subtype-3 create of the joiner's station registration and subtype-1 create of the sender's (in the `0x01` bundle) |
+| 3 | `0x00C0000N` | `Quazal::_DO_Station`, one per game | dataset 1: station URLs (`m_dsConnectionInfo`); dataset 4: `[3, 0]` |
+| 4 | `0x01000002` | `Quazal::_DO_Session`, one per game | session attributes: a `KEY=value\|...` text blob |
+| 5 | `0x01400xxx` | `Quazal::_DO_IDGenerator`, twenty-one per established station | dataset 1 (`m_oMasterRange`), 8 bytes, sent as the answer to a kind-`0x00` event (method 4, its `RequestIDRangeFromMaster` - **likely**) |
+| 6 | `0x01800001` | `Quazal::_DO_PromotionReferee`, one per game | empty stream |
+| 18 | `0x04800003` | `Quazal::_DO_SessionClock`, one per game | methods: AdjustTime 11, SyncRequest 12, SyncResponse 13 (clock pulses, above) |
+| 19 | `0x04C00xxx` | `Quazal::_DO_cLiveDOStation`, one per game | 37-byte create blob: two clock stamps |
+| 20 | `0x05000006` | `Quazal::_DO_cLiveDORoom`, one per game | 2-byte stream |
+| 22 | `0x05800xxx` | `Quazal::_DO_cNetChatParticipant`, one per game | 13-byte stream: two stamps |
+| 23 | `0x05C00004` | `Quazal::_DO_cDOMessages`, one per game | empty stream |
 | 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: difficulty, mode and track (`02 05 00 00 06 01 <difficulty << 4 \| flag> <mode> <track>`; below) |
 | 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
 | 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |
@@ -419,10 +429,23 @@ by their vtables, `game-internals.md`) hold these handles:
 | 31 | `0x07C0xxxx` | `cATVNetDONemesisTruckUpdater`, eight in a Race-mode race | listed in the room state |
 | 33 | `0x0840xxxx` | `cATVNetDOGameModeUpdater`, one per car | `0x02`, 22 bytes: below |
 
-The 14-byte `0x02` message (class 5) is none of the game's classes: one of
-NetZ's own. Message types `0x04`, `0x08`, `0x0b` and `0x10` (some carrying
-station URLs) are not decoded; neither is whose handles are numbered how (the
-low 22 bits: `0x000xxx` and `0x001xxx` both seen for one owner).
+The 14-byte `0x02` message (class 5) is none of the game's classes: an
+IDGenerator. The framework class names and IDs above were pinned
+2026-12-13 by scanning the running host game: for each candidate class
+from the retail executable's RTTI/DDL strings (`_DO_Station`,
+`_DO_Session`, `_DO_IDGenerator`, `_DO_PromotionReferee`,
+`_DO_SessionClock`, `_DO_cLiveDOStation`, `_DO_cLiveDORoom`,
+`_DO_cNetChatParticipant`, `_DO_cDOMessages`), resolve its vtable
+(TypeDescriptor -> Complete Object Locator -> vtable), find instances in
+memory and read the handle at `+0x3C` (master station at `+0x14`): the
+class is `handle >> 22`. That confirms 3, 4, 5, 6, 18, 19, 20, 22 and 23
+above; `_DO_DefaultCell` has a vtable but no live instances in the host
+process (not a race-tunnel class in a lobby), and class 0's objects have
+no instances with a handle at `+0x3C` in the DO heap - likely transient
+registration objects, C++ class unpinned. Message types `0x04`, `0x08`,
+`0x0b` and `0x10` (some carrying station URLs) are not decoded; neither
+is whose handles are numbered how (the low 22 bits: `0x000xxx` and
+`0x001xxx` both seen for one owner).
 
 ### Game mode data (type `0x02`, 22 bytes, class 33)
 
@@ -549,19 +572,20 @@ notes below.)
    received them) and a subtype-1 create of the host's station object.
 3. The joiner answers with a bundle: `0x0d` and two `0x08`s.
 4. The host sends the lobby objects, reliably, in large bundles (fragmented
-   if needed): its own station object (subtype 2, handle `0x00C00001`, URL
-   list blob), the room object (handle class 4, a `KEY=value|...` text blob
-   with the room attributes), twenty-one objects of class 5, and one each
-   of classes 6, 18, 20, 23, the game setup (24) and the room state (27).
+   if needed): its own Station object (subtype 2, handle `0x00C00001`, URL
+   list blob), the Session object (handle class 4, a `KEY=value|...` text
+   blob with the room attributes), twenty-one IDGenerators (class 5),
+   and one each of PromotionReferee (6), SessionClock (18), cLiveDORoom
+   (20), cDOMessages (23), the game setup (24) and the room state (27).
    The host is duplication master of all of them.
 5. The joiner sends an event (bundle, kind `0x00`) to each of the twenty-one
-   class-5 objects. The host answers each with a `0x02` update of that
+   IDGenerators. The host answers each with a `0x02` update of that
    object (dataset 1, 8-byte stream) and a `0x0b`.
 6. The joiner sends its station object's datasets (`0x02`, datasets 1 and
    4: URL list and a status byte), then creates its own objects, mastered
-   by its station: peer game state (28), two objects of classes 19 and 22
-   (timestamps in their blobs; masters **Likely** the client/garage
-   presence objects), player setup (25) and its player slot (26); then
+   by its station: peer game state (28), its cLiveDOStation (19) and
+   cNetChatParticipant (22) (timestamps in their blobs), player setup
+   (25) and its player slot (26); then
    updates the slot and peer state. Player setup dataset 1 (player data)
    and dataset 2 (vehicle data) follow in the same bundle.
 7. The host creates its own classes 19, 22, 25, 26 and 28 the same way.
