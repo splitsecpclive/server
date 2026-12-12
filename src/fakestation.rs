@@ -340,6 +340,11 @@ struct Peer {
     /// marks a rematch, whose owner bundle goes out at 4 even if
     /// the host skips its finalize step. Cleared with the peer.
     own_car: u32,
+    /// The host's own copies of our car/game-mode objects for this
+    /// slot (its cls29/33 creates): deleted alongside ours at race
+    /// load, since deleting only the owner's handles left the
+    /// host's copies — the ones it renders — parked on the grid.
+    host_copy_handles: Vec<u32>,
     grid_state: Option<Vec<u8>>,
     /// The peer's vehicle data as captured from its class-25 setup
     /// object: dataset 2 verbatim from updates, and the vehicle
@@ -413,6 +418,7 @@ impl Peer {
             own_idx29: 1,
             own_gamemode: 0,
             own_car: 0,
+            host_copy_handles: Vec::new(),
             grid_state: None,
             host_vehicle_ds2: None,
             host_vehicle_segment: None,
@@ -1302,6 +1308,14 @@ impl FakeStation {
                 peer.host_slot_objects = true;
                 peer.slot_objects_at = Some(now);
             }
+            // Remember the host's copies of our car/game-mode for
+            // this slot, to delete them at race load (`start_race`).
+            if matches!(class, 29 | 33)
+                && (mid == station_mid || mid + 1 == station_mid)
+                && !peer.host_copy_handles.contains(&handle)
+            {
+                peer.host_copy_handles.push(handle);
+            }
             if peer.peer_state >= 3 && matches!(class, 29 | 30 | 33) {
                 log_debug!(
                     "Stand-in: host create cls={class} handle={handle:#x} len={} \
@@ -1760,6 +1774,7 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.own_setup_sent = false;
                         peer.own_gamemode = 0;
+                        peer.host_copy_handles.clear();
                     }
                     if value == 9 {
                         peer.racing = true;
@@ -1782,6 +1797,7 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.setup4_at = None;
                         peer.own_setup_sent = false;
+                        peer.host_copy_handles.clear();
                         peer.racing = false;
                     }
                     if value >= 3 && previous < 3 {
@@ -1910,7 +1926,9 @@ impl FakeStation {
     /// session quit (seen 2026-12-12, "Stand-in 2 remains on the
     /// track"). So delete our car and game-mode objects first
     /// (NetZ type 0x04, `<handle>`; the format is assumed from the
-    /// dispatch table, `docs/race-protocol.md`), then quit the
+    /// dispatch table, `docs/race-protocol.md`), together with the
+    /// host's own copies of them for our slot (the handles it
+    /// renders), then quit the
     /// session as a leaving station does (DISCONNECT), and drop
     /// our state for this peer. The tunnel port stays open, and a
     /// rematch re-syncs from scratch when the host opens its
@@ -1922,10 +1940,16 @@ impl FakeStation {
             if peer.my_id == 0 || peer.peer_sig == [0; 4] {
                 return;
             }
-            [peer.own_car, peer.own_gamemode]
+            let mut handles: Vec<u32> = [peer.own_car, peer.own_gamemode]
                 .into_iter()
                 .filter(|handle| *handle != 0)
-                .collect::<Vec<u32>>()
+                .collect();
+            for handle in &peer.host_copy_handles {
+                if !handles.contains(handle) {
+                    handles.push(*handle);
+                }
+            }
+            handles
         };
         if !handles.is_empty() {
             log_info!(
