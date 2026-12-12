@@ -228,6 +228,13 @@ struct Peer {
     peer_id: u8,
     peer_sig: [u8; 4],
     peer_station: u32,
+    /// Our station handle as the peer assigns it (from its `0x01` mapping,
+    /// field A): the host numbers the stations in its own session, so as a
+    /// joining third station we are its station 2, not 3. Everything we
+    /// send (station updates, creates, clocks, events) must use this
+    /// number or the peer's registry never matches us (match 204: every
+    /// bundle ACKed, host stuck at syncing, claiming station 3).
+    my_station: u32,
     /// Their SYN arrived; our CONNECT was sent in reply to THEIR connect is
     /// separate: `my_syn` is the handshake we initiated.
     peer_syn: bool,
@@ -292,6 +299,7 @@ impl Peer {
             peer_id: 0,
             peer_sig: [0; 4],
             peer_station: 0,
+            my_station: MY_STATION,
             peer_syn: false,
             peer_connected: false,
             my_syn_sent: false,
@@ -358,7 +366,7 @@ impl Peer {
     }
 
     fn station_word(&self) -> u16 {
-        match MY_STATION & 0xFF {
+        match self.my_station & 0xFF {
             1 => 0x083C,
             2 => 0x043C,
             _ => 0x023C,
@@ -366,7 +374,7 @@ impl Peer {
     }
 
     fn station_byte(&self) -> u8 {
-        0x0E_u8.wrapping_sub((MY_STATION & 0xFF) as u8)
+        0x0E_u8.wrapping_sub((self.my_station & 0xFF) as u8)
     }
 }
 
@@ -584,7 +592,8 @@ impl FakeStation {
                             let a = u32_at(&packet.payload, 4).unwrap_or(0);
                             let b = u32_at(&packet.payload, 8).unwrap_or(0);
                             for handle in [a, b] {
-                                if handle != 0 && handle != MY_STATION {
+                                if handle != 0 && handle != MY_STATION && handle != peer.my_station
+                                {
                                     peer.peer_station = handle;
                                 }
                             }
@@ -818,8 +827,8 @@ impl FakeStation {
             let seq = peer.next_reliable();
             let (a, b) = if peer.peer_station != 0 {
                 (
-                    peer.peer_station.min(MY_STATION),
-                    peer.peer_station.max(MY_STATION),
+                    peer.peer_station.min(peer.my_station),
+                    peer.peer_station.max(peer.my_station),
                 )
             } else {
                 (0, 0)
@@ -935,7 +944,7 @@ impl FakeStation {
             if m.len() >= 21 {
                 if let (Some(station), Some(clock)) = (u32_at(m, 7), u32_at(m, 17)) {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    if station != 0 && station != MY_STATION {
+                    if station != 0 && station != MY_STATION && station != peer.my_station {
                         peer.peer_station = station;
                     }
                     peer.clock_base = Some((clock, now));
@@ -958,7 +967,11 @@ impl FakeStation {
                 let mut respond = Vec::new();
                 {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    // A is the recipient's station, B the sender's.
+                    // A is the recipient's station (ours, as the sender
+                    // numbers it), B the sender's.
+                    if a != 0 {
+                        peer.my_station = a;
+                    }
                     if b != 0 {
                         peer.peer_station = b;
                     }
@@ -1020,10 +1033,10 @@ impl FakeStation {
             match class {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
-                29 if master == MY_STATION => {
+                29 if master == MY_STATION || master == peer.my_station => {
                     peer.my_cars.entry(handle).or_insert((0, 0));
                 }
-                33 if master == MY_STATION => {
+                33 if master == MY_STATION || master == peer.my_station => {
                     for (_, gamemode) in peer.my_cars.values_mut() {
                         if *gamemode == 0 {
                             *gamemode = handle;
@@ -1079,7 +1092,7 @@ impl FakeStation {
                         0,
                         0,
                     ];
-                    m.extend_from_slice(&MY_STATION.to_le_bytes());
+                    m.extend_from_slice(&peer.my_station.to_le_bytes());
                     m.extend_from_slice(&handle.to_le_bytes());
                     m.extend_from_slice(&[4, 0, 0, 1, 0, 0]);
                     messages.push(m);
@@ -1094,8 +1107,15 @@ impl FakeStation {
         // objects, which in captures follows our slot update.
     }
 
-    fn handle(&self, class: u32) -> u32 {
-        (class << 22) | (((MY_STATION & 0xFF) - 1) << 8) | 1
+    fn handle(&self, station: u32, class: u32) -> u32 {
+        (class << 22) | (((station & 0xFF) - 1) << 8) | 1
+    }
+
+    /// Our station handle as `pid`'s side assigns it to us.
+    fn station_of(&self, pid: u32) -> u32 {
+        self.peers
+            .get(&pid)
+            .map_or(MY_STATION, |peer| peer.my_station)
     }
 
     fn update_message(&self, handle: u32, dataset: u8, stream: &[u8]) -> Vec<u8> {
@@ -1109,6 +1129,7 @@ impl FakeStation {
     /// A subtype-2 create with one dataset blob (`<ds id> <stream>`), or an
     /// empty blob when `stream` is empty.
     fn create_message(&mut self, pid: u32, handle: u32, stream: &[u8]) -> Vec<u8> {
+        let station = self.station_of(pid);
         let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             let counter = peer.create_counter;
@@ -1119,7 +1140,7 @@ impl FakeStation {
         m.extend_from_slice(&counter.to_le_bytes());
         m.extend_from_slice(&2u32.to_le_bytes());
         m.extend_from_slice(&handle.to_le_bytes());
-        m.extend_from_slice(&MY_STATION.to_le_bytes());
+        m.extend_from_slice(&station.to_le_bytes());
         m.push(2);
         if stream.is_empty() {
             m.extend_from_slice(&4u32.to_le_bytes());
@@ -1143,11 +1164,12 @@ impl FakeStation {
             }
             self.station_stream(peer)
         };
-        let peergame = self.handle(28);
-        let setup = self.handle(25);
-        let slot = self.handle(26);
-        let class19 = self.handle(19);
-        let class22 = self.handle(22);
+        let station = self.station_of(pid);
+        let peergame = self.handle(station, 28);
+        let setup = self.handle(station, 25);
+        let slot = self.handle(station, 26);
+        let class19 = self.handle(station, 19);
+        let class22 = self.handle(station, 22);
         let player_stream = self.player_data_stream();
         let vehicle_stream = self.vehicle_data_stream();
         let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
@@ -1160,8 +1182,8 @@ impl FakeStation {
         blob25.push(2);
         blob25.extend_from_slice(&vehicle_stream);
         let first = vec![
-            self.update_message(MY_STATION, 1, &station_stream),
-            self.update_message(MY_STATION, 4, &[3, 0]),
+            self.update_message(station, 1, &station_stream),
+            self.update_message(station, 4, &[3, 0]),
             self.create_message(pid, peergame, &[0]),
             self.create_message(pid, class22, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             self.create_message(pid, class19, &blob19),
@@ -1298,7 +1320,7 @@ impl FakeStation {
                         self.start_race(pid, now, out);
                     }
                     // Step our own peer state along with the peer's.
-                    let peergame = self.handle(28);
+                    let peergame = self.handle(self.station_of(pid), 28);
                     let update = self.update_message(peergame, 1, &[value]);
                     self.send_bundle(pid, &[update], now, out);
                 }
@@ -1350,11 +1372,12 @@ impl FakeStation {
         if already {
             return;
         }
-        let car = self.handle(29);
-        let gamemode = self.handle(33);
-        let slot = self.handle(26);
-        let peergame = self.handle(28);
-        let setup = self.handle(25);
+        let station = self.station_of(pid);
+        let car = self.handle(station, 29);
+        let gamemode = self.handle(station, 33);
+        let slot = self.handle(station, 26);
+        let peergame = self.handle(station, 28);
+        let setup = self.handle(station, 25);
         let mut state = vec![0u8; 23];
         state[20] = 0x7F;
         state[21] = 0xFF;
@@ -1401,7 +1424,7 @@ impl FakeStation {
                     0,
                     0,
                 ];
-                m.extend_from_slice(&MY_STATION.to_le_bytes());
+                m.extend_from_slice(&peer.my_station.to_le_bytes());
                 m.extend_from_slice(&target.to_le_bytes());
                 m.extend_from_slice(&[0x0F, 0, 0x67, 12, 0]);
                 m.extend_from_slice(&(number as u32).to_le_bytes());
@@ -1427,7 +1450,7 @@ impl FakeStation {
         body.extend_from_slice(&counter.to_le_bytes());
         body.extend_from_slice(&peer.station_word().to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
-        body.extend_from_slice(&MY_STATION.to_le_bytes());
+        body.extend_from_slice(&peer.my_station.to_le_bytes());
         body.push(3);
         body.push(0);
         body.extend_from_slice(&0x0480u16.to_le_bytes());
