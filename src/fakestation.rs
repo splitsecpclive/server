@@ -438,6 +438,14 @@ pub struct FakeStation {
     name: String,
     peers: HashMap<u32, Peer>,
     order: Vec<u32>,
+    /// The lobby host: the first peer the tunnel paired us with in
+    /// this gathering. We initiate sessions only toward the host;
+    /// a late-joining non-host guest drops a session we initiate
+    /// (invented session IDs, zero station handles in CONNECT) and
+    /// never ACKs the reliable announce/JOIN — it only accepts
+    /// sessions it opens itself with host-assigned IDs (lobby 97,
+    /// 2026-12-12). Reset by `clear_peers`.
+    host_pid: Option<u32>,
 }
 
 /// f32 -> f16 bits, truncating (only used for large round
@@ -462,6 +470,7 @@ impl FakeStation {
             name: name.to_string(),
             peers: HashMap::new(),
             order: Vec::new(),
+            host_pid: None,
         }
     }
 
@@ -492,6 +501,11 @@ impl FakeStation {
     /// peer was given for the stand-in, announced back to it.
     pub fn want_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
         let now = Instant::now();
+        if self.host_pid.is_none() {
+            self.host_pid = Some(pid);
+        } else if !self.peers.contains_key(&pid) && self.host_pid != Some(pid) {
+            log_info!("Stand-in: waiting for PID {pid} to open a session (not the lobby host)");
+        }
         // A stand-in reallocated to a different pair (its announce URL is
         // per-pair) must not carry the previous session's state into the
         // new one. Within one allocation the URL repeats, so this does
@@ -532,6 +546,7 @@ impl FakeStation {
     pub fn clear_peers(&mut self) {
         self.peers.clear();
         self.order.clear();
+        self.host_pid = None;
     }
 
     fn peer_mut(&mut self, pid: u32, now: Instant) -> &mut Peer {
@@ -1875,7 +1890,14 @@ impl FakeStation {
                 !peer.my_syn_sent
                     && peer.addr.is_some()
                     && (peer.syn_at.is_some_and(|at| now >= at)
-                        || (peer.want && !peer.peer_syn)
+                        // Initiate only toward the lobby host: a
+                        // non-host guest drops sessions we open (see
+                        // `host_pid`). Toward anyone else we answer
+                        // their SYN instead; the reciprocal session
+                        // after their CONNECT (`peer_connected`)
+                        // still goes out, now with their station
+                        // handles learned from that CONNECT.
+                        || (peer.want && !peer.peer_syn && self.host_pid == Some(pid))
                         || peer.peer_connected)
             };
             if due {
