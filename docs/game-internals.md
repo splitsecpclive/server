@@ -14,11 +14,25 @@ Each statement is marked as in `race-protocol.md`, plus:
 ## Sending
 
 **Checked.** Every send in three logged races (about 14,000 datagrams) came from
-one call site, `0x5D3814`: a generic socket wrapper (`0x5D3700`) that calls
-`WSASendTo` through the import slot `0xB9B348`. Sends are overlapped. Its
-callers lead into the Quazal transport, then virtual dispatch, so call stacks
-at the send do not reach the game's serialisers. The way in is the class
-names.
+one call site: a generic socket wrapper (`0x5D3700`, retail build) that calls
+`WSASendTo` through a function pointer in the socket object. Sends are
+overlapped. Its callers lead into the Quazal transport, then virtual dispatch,
+so call stacks at the send do not reach the game's serialisers. The way in is
+the class names.
+
+**Read** (2026-12-12, retail build `D:\Prog\Disney Interactive Studios\Split
+Second\SplitSecond.exe`, the same `.text` layout as the Steam build): the
+wrapper has two callers, at `0x5E0B7A` and `0x5E17DD`, inside the Quazal
+library's stream/endpoint code. The Steam build encrypts
+`0x401000`–`0x6DE000` of `.text` on disk (SecuROM decrypts it at load; the
+retail build leaves the same range in plaintext, and 1208 of 1946 `.text`
+pages are byte-identical between the builds). Addresses below are the retail
+build's; in the encrypted range they apply to the live process only approximately
+(the Steam live call site read from the logger was `0x5D3814`, inside the same
+wrapper).
+
+The wire format that follows from the transport is in `race-protocol.md`
+("Peer sessions", "NetZ packets", "Joining, starting and finishing").
 
 ## Duplicated objects
 
@@ -101,6 +115,36 @@ holds the player's peer state (`+0x70`) and setup (`+0x74`) handles. The
 dataset is at `+0x58` (as for the car updater); in the game mode updater,
 those are the 16 bytes it sends. A game mode updater changed master at a
 race's finish, from one game to the other.
+
+## Countdown and slot management
+
+**Checked** (retail build, 2026-12-12, decompiled with Ghidra; `FUN_` names
+are Ghidra's):
+
+| Function | Address | What it does |
+|---|---|---|
+| countdown gate | `0x873C40` | Returns 1 only if the human count (`0x873540`) reaches the required number **and** every gathered slot object is a valid human slot (`0x8843B0`: byte at object `+0x5C`). The required number is 3 when `DAT_00D6F830+0x5C == 1` and that object's `+0xB0` is 0, else 2, or 1 when the manager's `+0x180` flag is set. Failing the human check logs "Can't start countdown - there's still a non-human cATVNetDOPlayerDOHandles around!" (`0xC2C028`, referenced at `0x873E3F`) |
+| start countdown | `0x870340` | Requires the room-state object (`+0xB8`) and room state 1 (`0x880FE0`), then `0x8807F0` starts it. Its log strings are at `0xC2BBD0`/`0xC2BC14` (referenced `0x870373`/`0x87034E`) |
+| human count | `0x873540` | Counts gathered objects whose type (`0x59AA60`) is not 4 |
+| `Peer_HasAllPlayerDOHandles` | `0x878170` | For slots 0–7 of the room state at `0x00D91E70`: the slot duplicate must be valid and its referenced objects valid (`0x877E40`); logs at `0xC2CBE0`… (`0x8782ED`) |
+| `Host_PopulateSlots` | `0x87B1A0` | Per slot: a human slot is kept, a non-human one the host now owns is deleted ("deleting an AI … that we've become an owner of…", `0xC2D538`), an empty one gets AI objects created ("Created AI DOs in slot %d", `0xC2D630`, referenced `0x87B80C`) |
+| `HostMigrateAIUpdatersLoadBalanced` | `0x87A4D0` | Per AI slot, picks the next person in rotation (`0x879190`); keeps the updater when the target is the host's own station, otherwise migrates it (`0x87A0C0`). With no target it logs "there's no one we can migrate AI players to!" (`0xC2D278`, referenced `0x87A677`) and gives up |
+
+So a third station starts a public race by replicating a valid human slot
+(setup and peer-state objects valid beside it) before any AI slot objects
+exist; the race setup then populates AI slots and migrates their updaters
+round-robin over the human stations. `src/fakestation.rs` plays that part;
+which AI cars it is handed in a three-station race is the rotation in
+`0x879190`, not yet decompiled.
+
+Dataset field names read from the DDL registrations (`.data`): the player
+slot dataset carries `mStartedAsHumanPlayer`, `mPlayerUpdater`,
+`mPlayerSetup`, `mPeerState`, `mIsHumanPlayer`, `mEventUpdater`,
+`mPhysicsHandle`, `mXUID`, `mIsHeadsetAttached`, `mActiveIndex`; the game
+setup dataset `mTrack`, `mGameModeIndex`, `mAIDifficulty`,
+`mRankedMatchStartTime`, `mSessionClockTime`; the room state dataset
+`mNumPlayers`, `mEventStartTime`, `mTotalSlots`, `mInviteSlots`. The wire
+layouts that follow from the captures are in `race-protocol.md`.
 
 ## From the car to the update
 
@@ -705,7 +749,10 @@ The executable on disk is packed (the section table has `Stext`,
 static disassembly of `SplitSecond.exe` from disk is useless for code.
 Addresses are still fixed from run to run, and the code can be dumped from
 the live process and disassembled there (that is how the `0x510A9C` call
-site was read).
+site was read). The retail build (no `S*` sections) carries the same
+`.text` in plaintext — 1208 of 1946 pages byte-identical to the Steam
+build — and is the readable copy for the encrypted range
+`0x401000`–`0x6DE000` (the Quazal library); see "Sending" above.
 
 
 ## Save files and their serialiser

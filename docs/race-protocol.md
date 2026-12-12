@@ -31,6 +31,131 @@ server traffic uses `0xd2`. One datagram often holds several packets.
 | n | payload |
 | 1 | checksum |
 
+## Peer sessions
+
+**Confirmed** from the tunnel captures (matches 155 to 171, both directions
+seen because the tunnel carries both). Between two games there are *two*
+PRUDP sessions, one initiated by each side, over the one station socket
+(UDP 9103 directly, or the tunnel port). Source and destination bytes are
+both `0x11`. Each session has its own random session ID (one byte, never 0)
+and connection signature (the four bytes in `SYN`/`CONNECT`); sequence
+numbers are counted separately for reliable data, unreliable data and pings,
+CONNECT being sequence 1 of the reliable space.
+
+The side that initiates a session sends, in order:
+
+1. `SYN` (kind 0, flags `NEED_ACK|HAS_SIZE`): session 0, signature 0,
+   sequence 0, connection signature placeholder `0`, size 0. The answer is
+   a `SYN` with `ACK|HAS_SIZE` whose connection-signature field holds the
+   initiator's signature.
+2. `CONNECT` (kind 1, flags `RELIABLE|NEED_ACK|HAS_SIZE`): the session ID,
+   signature = own connection signature, connection-signature field = the
+   peer's, and a 12-byte payload: a u32 length (8) and two u32s. The first
+   initiator sends `0, 0`; the side initiating the second session sends the
+   two station handles (`0x00C00001`, `0x00C00002`) there (**Confirmed** in
+   every captured join, both host orders).
+3. The answer is a `CONNECT` with `ACK|HAS_SIZE`, the responder's own
+   session ID and signature, empty payload.
+
+Reliable `DATA` (flags `RELIABLE|NEED_ACK|HAS_SIZE`) is acknowledged by a
+`DATA` with `ACK|HAS_SIZE`, empty payload, sequence = the acknowledged
+sequence, in the *acknowledger's own initiated session*. Both sides send a
+`PING` (kind 4, `NEED_ACK|HAS_SIZE`) about once a second when nothing else
+is due, answered the same way in their own session. Leaving sends a
+`DISCONNECT` (kind 3, `RELIABLE|NEED_ACK|HAS_SIZE`, next reliable sequence)
+on each side's own initiated session, answered like a reliable `DATA`.
+
+Fragmentation follows `src/server.rs`: a payload is split into chunks, the
+fragment byte counts 1, 2, … and the last chunk carries 0. In the captures
+the only fragmented payload is 984 bytes (963 + 21); whether the chunk size
+is a fixed 963-ish limit or the socket buffer is **Likely** not fully known
+from eight captures with one example — the server's own 900-byte message
+chunks are accepted by the game, so any chunking that reassembles is fine.
+
+Reliable packets the peer does not acknowledge are resent with the same
+sequence (**Likely**, from the PRUDP design; no loss was captured in the
+tunnel). The server's client connections resend after 1.5 s, eight times.
+
+## NetZ packets
+
+**Confirmed.** A payload is one NetZ packet:
+
+| Bytes | Field |
+|---|---|
+| 4 | size: the payload length minus 5 |
+| 1 | packet type, below |
+| n | body |
+| 1 | checksum, as in bundles above |
+
+Types seen between games (bundle messages carry the same type byte as their
+first byte, without the size or checksum):
+
+| Type | Where | Meaning |
+|---|---|---|
+| `0x01` | bundle, reliable | Station/session mapping, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes) |
+| `0x02` | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates |
+| `0x08` | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further |
+| `0x0a` | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join |
+| `0x0b` | bundle, reliable | A reply per duplicated object after the join-time updates: `0b <counter u16> 01 00 06 00 <state bytes>` (15 bytes) |
+| `0x0d` | bundle, reliable | Answer to `0x01`: `0d 01 00 <station A> <station B>` (11 bytes) |
+| `0x0f` | alone, reliable | A bundle (above) |
+| `0x10` | bundle, reliable | Create a duplicated object (below) |
+| `0x14` | alone, reliable | Station URL announce (below) |
+| `0x15` | alone, reliable | Answer to `0x14`: `15 <u32 1> <u8 0>` |
+
+### The station clock packet (`0x0a` alone)
+
+**Confirmed** in structure, **Likely** in meaning: each station sends one
+every 2 seconds (and a burst of about a dozen as it joins). Body:
+
+| Bytes | Field |
+|---|---|
+| 2 | counter, counting up per sender |
+| 4 | `0x3c` plus a station-dependent high word: `0x083c` for station 1, `0x043c` for station 2 — **Likely** a bit per station index; a third station's value is not known |
+| 4 | own station handle |
+| 1 | `3` |
+| 1 | `0` |
+| 2 | `80 04` |
+| 1 | station-dependent: `0x0d` for station 1, `0x0c` for station 2 — **Likely** counting down from a fixed top per session; a third station's value is not known |
+| 1 | `0` |
+| 4 | a millisecond clock both stations agree on (equal in both directions at the same moment; about 750 when a guest joins **Likely** since the session began) |
+| 4 (+12 for the host) | zero; the host alone adds a second millisecond clock and eight zero bytes |
+
+### Station URL announce (`0x14`)
+
+**Confirmed.** Sent reliably by a joining station right after its session
+connects: `14 <u32 counter = 3>` then its station URLs, each a u16 length
+(including the NUL) plus the text, then the packet checksum. Three URLs are
+sent (the game's own addresses, LAN and public, each tagged `RVCID=<PID>`),
+whether or not the race tunnel rewrites them for the peer — through the
+tunnel the peer still connects to the tunnel port it was given by the
+server, and treats these as the station's other addresses. The host answers
+`0x15` and then initiates its own session back.
+
+### Creating an object (`0x10`)
+
+**Confirmed** in layout from many captures; the subtype field's exact
+meaning is **Likely** as read:
+
+| Bytes | Field |
+|---|---|
+| 1 | `0x10` |
+| 4 | counter, counting up per sender over all its creates |
+| 4 | subtype: 2 for ordinary game objects, 1 and 3 only for the two station objects at join and for the per-object registrations at race setup |
+| 4 | object handle |
+| 4 | duplication master station handle |
+| 1 | `2` |
+| 4 | bytes from here to the end of the message |
+| 4 | blob length |
+| n | blob: `<dataset u8> <stream>`, the object's initial data (empty blob for objects with no initial data) |
+
+Subtype 3 (one per join, the *peer's* station object) and subtype 1 (the
+peer's station object from the other side, then per-physics-object
+registrations at race setup) carry two extra bytes after the handle (a
+`0x00c0` marker and the slot handle they belong to); their blobs are a
+station's URL list and a station handle respectively. The exact split is
+**Likely**; a stand-in must reproduce them byte for byte per station role.
+
 ## Message bundles
 
 **Confirmed** for payloads whose fifth byte is `0x0f`. Car updates and power
@@ -42,7 +167,12 @@ plays travel in these.
 | 1 | `0x0f` |
 | 4 + n | a message length, then the message; repeated |
 | 4 | `0`, ending the list |
-| 1 | unknown |
+| 1 | checksum (below) |
+
+Every NetZ packet payload (a bundle, or a single message sent alone) ends
+with one checksum byte: the PRUDP word-sum checksum with key `0`, over all
+the preceding payload bytes (**Confirmed**: every bundle in eight captures,
+1282 in one of them).
 
 Car updates are sent unreliably (PRUDP flags `0x08`), power plays and other
 one-off messages reliably (`0x0e`).
@@ -350,6 +480,116 @@ Probably not sent at all (2026-12-07, every datagram in eight in-game captures,
   or how full their meter was. The only frequent message is the car update, so
   a meter that changes all the time is not streamed; a rare message carrying
   it is not ruled out.
+
+## Joining, starting and finishing (station to station)
+
+**Confirmed** from the tunnel captures, in order. A *joiner* is the second
+game to enter a lobby; the host created the lobby. (A third station joining
+follows the joiner's part towards both existing stations; see the stand-in
+notes below.)
+
+1. The joiner initiates a PRUDP session to the host (above), then sends,
+   reliably and alone, its `0x14` station URL announce. A `0x51` probe
+   datagram (24 bytes: `51 51`, type 5, a direction byte, the sender's PID,
+   a token from the matchmaking probe call, zeros, and the key-0 checksum
+   as the last byte) goes to the host's station address around the same
+   time; the host answers with the direction byte set, echoing the token.
+   Probes may be appended to a `DATA` datagram after its last packet.
+2. The host answers `0x15`, initiates its own session back (CONNECT options
+   carrying both station handles), and sends a reliable bundle: `0x01`, a
+   subtype-3 create of the joiner's station object (its URLs as the host
+   received them) and a subtype-1 create of the host's station object.
+3. The joiner answers with a bundle: `0x0d` and two `0x08`s.
+4. The host sends the lobby objects, reliably, in large bundles (fragmented
+   if needed): its own station object (subtype 2, handle `0x00C00001`, URL
+   list blob), the room object (handle class 4, a `KEY=value|...` text blob
+   with the room attributes), twenty-one objects of class 5, and one each
+   of classes 6, 18, 20, 23, the game setup (24) and the room state (27).
+   The host is duplication master of all of them.
+5. The joiner sends an event (bundle, kind `0x00`) to each of the twenty-one
+   class-5 objects. The host answers each with a `0x02` update of that
+   object (dataset 1, 8-byte stream) and a `0x0b`.
+6. The joiner sends its station object's datasets (`0x02`, datasets 1 and
+   4: URL list and a status byte), then creates its own objects, mastered
+   by its station: peer game state (28), two objects of classes 19 and 22
+   (timestamps in their blobs; masters **Likely** the client/garage
+   presence objects), player setup (25) and its player slot (26); then
+   updates the slot and peer state. Player setup dataset 1 (player data)
+   and dataset 2 (vehicle data) follow in the same bundle.
+7. The host creates its own classes 19, 22, 25, 26 and 28 the same way.
+   Both sides stay in the lobby state (peer state byte 2), exchanging the
+   clock packet every 2 s and pings every 1 s.
+
+Race setup (peer state byte 3 on both, host first):
+
+8. The host creates the AI slot objects (26) and, per car slot, the car
+   updater (29) and game mode updater (33), the one physics object updater
+   (30), eight truck updaters (31), and a subtype-1 class-0 registration
+   per dynamic track object. The joiner creates its own car and game mode
+   updaters. Handles are allocated by the creator; the host's own car ends
+   with the highest of its handles.
+9. Slot updates (`0x02` class 26) name each slot's car and game mode
+   handles; the side that masters a car relays its slot with the player
+   byte clear.
+10. AI updaters are migrated between stations to balance the load
+    (`HostMigrateAIUpdatersLoadBalanced`): with two stations the AI cars
+    alternate, the joiner taking slots 2, 4, 6. The receiving side answers
+    `0x08`s. Peer state steps 4, then 6, then 7 on both sides.
+
+Start (peer state 8, then 9):
+
+11. The host sends the room state stamp, reliable. First car updates
+    follow within a millisecond or two: each station sends its four cars
+    (its player and its AI) unreliably every 233 ms, starting stationary
+    on the grid. The race-progress event (kind `0x6f`) starts at 1 and is
+    sent by the host alone about every 5 s. The owner of each car sends
+    its car-state event (kind `0x67`, state 3, placed) and game mode data.
+
+Finish (peer state 10, then 11, then 2):
+
+12. Slot updates and class-0 registrations are sent again as the DOs are
+    reset for the lobby; car updates stop. No destroy message type was
+    seen: objects are abandoned and recreated for the next race. Back in
+    the lobby the clock packet and pings continue.
+
+Leaving the lobby tears both sessions down with `DISCONNECT` (above); no
+NetZ farewell message was seen.
+
+Peer state (`cATVNetDSPeerStateData`, one byte, **Confirmed** values;
+meaning **Likely**): 2 lobby, 3 race setup, 4 setup, 6 setup, 7 ready,
+8 countdown, 9 racing, 10 finishing, 11 results counted, back to 2. The
+host steps first each time by a few tens of milliseconds.
+
+### What a stand-in station must do
+
+For the server to stand in as a real third station (not just a lobby
+listing), it must, per real station:
+
+- hold a real PID whose station URL (from `Register`/`RequestURLs`, in
+  tunnel mode a tunnel port) reaches it, and answer `0x51` probes with the
+  response form;
+- run both PRUDP sessions (answer the peer's initiated session; initiate
+  its own back after its `0x14`), with reliable resend, fragmentation,
+  1 s pings and the 2 s clock packet (adopting the session clock the host
+  sends; a third station's clock-packet constants are not yet known);
+- play the joiner's part: `0x14` announce, answer `0x01` with `0x0d` and
+  `0x08`s, kind-`0x00` events to the host's twenty-one class-5 objects
+  (exact contents **Likely** copied from a captured join), create its
+  classes 19, 22, 25, 26, 28 and send their datasets, and answer the
+  host's equivalent creates;
+- track the host's room state and slot updates to learn its car handles;
+  at peer state 9 send its cars' updates (a parked grid car is enough for
+  the race to run), placed events and game mode data, and follow the
+  peer-state steps back to the lobby;
+- accept migrated AI updaters (`0x08` answers) — sending parked updates
+  for them is acceptable to the other games (**Likely**, not yet tried).
+
+Not yet known (needs a three-station capture or the library code): handle
+allocation bases for a third station's own objects, its clock-packet
+constants, who initiates sessions between the two existing stations and
+the third, and how AI updaters split three ways (the rotation function
+`0x879190`). The countdown condition itself is decompiled: see
+`game-internals.md` ("Countdown and slot management").
 
 ## Watching in the race tunnel
 

@@ -56,11 +56,15 @@ pub fn checksum_with(key: u8, data: &[u8]) -> u8 {
 
 impl Packet {
     pub fn parse(data: &[u8]) -> Result<Self, ParseError> {
+        Self::parse_with(CHECKSUM_KEY, data)
+    }
+
+    pub fn parse_with(key: u8, data: &[u8]) -> Result<Self, ParseError> {
         if data.len() < MIN_LEN {
             return Err(ParseError::TooShort);
         }
         let (content, actual) = (&data[..data.len() - 1], data[data.len() - 1]);
-        let expected = checksum(content);
+        let expected = checksum_with(key, content);
         if expected != actual {
             return Err(ParseError::BadChecksum { expected, actual });
         }
@@ -77,6 +81,10 @@ impl Packet {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(CHECKSUM_KEY)
+    }
+
+    pub fn encode_with(&self, key: u8) -> Vec<u8> {
         let mut out = vec![
             self.source,
             self.destination,
@@ -86,7 +94,7 @@ impl Packet {
         out.extend_from_slice(&self.signature);
         out.extend_from_slice(&self.sequence.to_le_bytes());
         out.extend_from_slice(&self.body);
-        out.push(checksum(&out));
+        out.push(checksum_with(key, &out));
         out
     }
 }

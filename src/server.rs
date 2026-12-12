@@ -1619,18 +1619,54 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let mut matchmaking = Matchmaking::default();
     matchmaking.accounts = Some(Arc::clone(&accounts) as Arc<dyn Accounts>);
     let mut notifications = switched_on("SPLITSECPC_NOTIFICATIONS");
+    // With SPLITSECPC_STANDIN_PEER the stand-in is a real station: it gets a
+    // dedicated account (so its PID fits the probe packets' 16-bit field)
+    // and the race tunnel answers its ports itself. Without it the stand-in
+    // is the older lobby-only listing pointed at the host.
+    let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
+    let mut fake_station: Option<(u32, String)> = None;
     if let Ok(name) = std::env::var("SPLITSECPC_STANDIN") {
         let name = if name == "1" {
             "Stand-in".to_string()
         } else {
             name
         };
-        matchmaking.set_standin(&name);
+        if standin_peer {
+            let existing = accounts.by_name(&name).ok().flatten();
+            let pid = match existing {
+                Some(account) => Some(account.pid),
+                None => match accounts.create(&name, [0; 16]) {
+                    Ok(true) => accounts
+                        .by_name(&name)
+                        .ok()
+                        .flatten()
+                        .map(|account| account.pid),
+                    _ => None,
+                },
+            };
+            match pid {
+                Some(pid) if pid < 65536 => {
+                    matchmaking.set_standin_peer(&name, pid);
+                    fake_station = Some((pid, name.clone()));
+                    log_info!("Public lobby stand-in: {name} (PID {pid}) as a peer station");
+                }
+                _ => {
+                    log_error!(
+                        "Stand-in peer: no usable account for {name:?}; using the lobby-only stand-in"
+                    );
+                    matchmaking.set_standin(&name);
+                }
+            }
+        } else {
+            matchmaking.set_standin(&name);
+            log_info!("Public lobby stand-in: {name}, with join notifications on");
+        }
         // The game only learns about the stand-in from its join notification;
         // without notifications the host still sees one player and its launch
         // is refused.
         notifications = true;
-        log_info!("Public lobby stand-in: {name}, with join notifications on");
+    } else if standin_peer {
+        log_error!("SPLITSECPC_STANDIN_PEER needs SPLITSECPC_STANDIN to name the stand-in");
     }
     // With SPLITSECPC_TUNNELS, both tunnels run in their own process
     // (`splitsecpclive tunnels`), so that races outlive a restart of this one.
@@ -1641,6 +1677,13 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         match &remote {
             Some(address) => {
                 let token = tunnels_token()?;
+                if fake_station.is_some() {
+                    log_warn!(
+                        "Stand-in peer: the separate tunnels process cannot answer for it; \
+                         the lobby-only stand-in is used instead"
+                    );
+                    matchmaking.standin_peer = false;
+                }
                 log_info!("Race tunnel on {ip}, in the tunnels process at {address}");
                 let tunnels = RemoteTunnels::new(address.clone(), token, ip);
                 matchmaking.race_tunnel = Some(Box::new(tunnels));
@@ -1649,6 +1692,9 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
                 let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
                 tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+                if let Some((pid, name)) = &fake_station {
+                    tunnel.enable_fake_station(*pid, name);
+                }
                 matchmaking.race_tunnel = Some(Box::new(tunnel));
             }
         }

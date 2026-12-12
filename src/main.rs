@@ -4,6 +4,7 @@ extern crate splitsecpclive_protocol;
 mod accounts;
 mod aidrivers;
 mod api;
+mod fakestation;
 mod health;
 mod limits;
 mod matchmaking;
@@ -70,7 +71,13 @@ Environment:
   SPLITSECPC_TUNNELS   host:port of a tunnels process's control listener: the
                        server then leaves both tunnels to it (default: off)
   SPLITSECPC_TUNNELS_TOKEN
-                       the token both sides share for that";
+                       the token both sides share for that
+  SPLITSECPC_STANDIN   name for a fake third player in public lobbies;
+                       with SPLITSECPC_STANDIN_PEER=1 it is a real station
+                       the server answers for (needs its own account)
+  SPLITSECPC_STANDIN_PEER
+                       answer the stand-in as a peer station (needs
+                       SPLITSECPC_STANDIN and the in-process race tunnel)";
 
 /// Parses a hex string, as used by the captures and the tests.
 fn hex(data: &[u8]) -> String {

@@ -204,6 +204,10 @@ pub struct Matchmaking {
     /// A fake third player for public lobbies, so their automatic countdown
     /// starts with only two real players. It has no connection of its own.
     standin: Option<Standin>,
+    /// The stand-in is a real station answered by the server itself
+    /// (`SPLITSECPC_STANDIN_PEER`): its station URL is its own tunnel port
+    /// instead of the host's.
+    pub standin_peer: bool,
 }
 
 #[derive(Clone)]
@@ -224,6 +228,16 @@ impl Matchmaking {
             pid: STANDIN_PID,
             name: name.to_string(),
         });
+    }
+
+    /// The stand-in as a real station (`SPLITSECPC_STANDIN_PEER`): a
+    /// dedicated account PID the race tunnel answers for.
+    pub fn set_standin_peer(&mut self, name: &str, pid: u32) {
+        self.standin = Some(Standin {
+            pid,
+            name: name.to_string(),
+        });
+        self.standin_peer = true;
     }
 
     fn is_standin(&self, pid: u32) -> bool {
@@ -423,18 +437,23 @@ impl Matchmaking {
         // The stand-in has no game of its own: point at the lobby's host, which
         // does answer, but keep the stand-in's PID in the URL. On the race
         // tunnel that is a port to the host; otherwise the host's own address.
-        let station = self
-            .standin
-            .as_ref()
-            .filter(|standin| standin.pid == target)
-            .and_then(|_| {
-                self.gatherings.values().find_map(|gathering| {
-                    (gathering.participants.contains(&viewer)
-                        && gathering.participants.contains(&target))
-                    .then_some(gathering.host)
+        // With a peer stand-in (`standin_peer`) the server answers for the
+        // stand-in itself on its own tunnel port instead.
+        let station = if self.standin_peer && self.is_standin(target) {
+            target
+        } else {
+            self.standin
+                .as_ref()
+                .filter(|standin| standin.pid == target)
+                .and_then(|_| {
+                    self.gatherings.values().find_map(|gathering| {
+                        (gathering.participants.contains(&viewer)
+                            && gathering.participants.contains(&target))
+                        .then_some(gathering.host)
+                    })
                 })
-            })
-            .unwrap_or(target);
+                .unwrap_or(target)
+        };
         let direct = self.stations_of(station)?;
         let ours = viewer != station && !self.tunnelled.contains_key(&station);
         let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| ours) else {

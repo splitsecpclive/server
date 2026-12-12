@@ -1,0 +1,1585 @@
+//! A station that is not a game: the server's stand-in speaking the peer
+//! protocol (PRUDP + NetZ) as a third player would, so real games count it
+//! as a peer without a third copy running. Format: `docs/race-protocol.md`
+//! ("Peer sessions", "NetZ packets", "Joining, starting and finishing").
+//!
+//! Each pair of stations has one logical PRUDP connection whose packets
+//! carry the sender's session ID and signature (both sides run the
+//! SYN/CONNECT handshake towards each other, as captured). Reliable
+//! sequence numbers run per sender across both handshakes; ACKs echo the
+//! acknowledged sequence on the acker's own session ID.
+//!
+//! Assumed, not yet seen from a real third station (a three-station
+//! capture may correct these): station handle `0x00C00003`, handle bases
+//! `(station-1) << 8` for its own objects, and the clock packet's
+//! station-dependent words (station 1 sends `0x083c`/`0x0d`, station 2
+//! `0x043c`/`0x0c`; station 3 is extrapolated). Everything else is copied
+//! from two-station captures (matches 155 to 171 through the race tunnel).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use crate::prudp::{checksum_with, FLAG_ACK, FLAG_NEED_ACK, FLAG_RELIABLE};
+
+const SRC: u8 = 0x11;
+const DST: u8 = 0x11;
+const SYN: u8 = 0;
+const CONNECT: u8 = 1;
+const DATA: u8 = 2;
+const DISCONNECT: u8 = 3;
+const PING: u8 = 4;
+
+const FLAG_HAS_SIZE: u8 = 8;
+const FRAGMENT: usize = 950;
+const RESEND_AFTER: Duration = Duration::from_millis(1500);
+const RESEND_TRIES: u8 = 8;
+const SYN_RESEND: Duration = Duration::from_secs(1);
+const PING_EVERY: Duration = Duration::from_secs(1);
+const CLOCK_EVERY: Duration = Duration::from_secs(2);
+const CARS_EVERY: Duration = Duration::from_millis(233);
+
+/// The station handle a third station is given, in join order.
+const MY_STATION: u32 = 0x00C0_0003;
+
+/// One datagram to send through the tunnel port to `pid`.
+pub type Out = (u32, Vec<u8>);
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    data.get(at..at + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")))
+}
+
+/// A NetZ packet: size, type, body, key-0 checksum over all preceding bytes.
+fn netz_packet(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(body);
+    let sum = checksum_with(0, &out);
+    out.push(sum);
+    out
+}
+
+/// A bundle packet holding `messages`.
+fn bundle(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for message in messages {
+        body.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        body.extend_from_slice(message);
+    }
+    body.extend_from_slice(&0u32.to_le_bytes());
+    netz_packet(0x0F, &body)
+}
+
+/// Decodes a NetZ packet into its messages (bundle members, or the packet
+/// itself for single-message types). `None` if the framing is wrong.
+fn netz_messages(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if payload.len() < 6 {
+        return None;
+    }
+    if u32_at(payload, 0)? as usize + 5 != payload.len() {
+        return None;
+    }
+    if checksum_with(0, &payload[..payload.len() - 1]) != payload[payload.len() - 1] {
+        log_warn!("Stand-in: NetZ packet with a bad checksum dropped");
+        return None;
+    }
+    if payload[4] != 0x0F {
+        return Some(vec![payload[4..payload.len() - 1].to_vec()]);
+    }
+    let mut data = &payload[5..payload.len() - 1];
+    let mut out = Vec::new();
+    while data.len() >= 4 {
+        let length = u32_at(data, 0)? as usize;
+        if length == 0 {
+            break;
+        }
+        if length > data.len() - 4 {
+            return None;
+        }
+        out.push(data[4..4 + length].to_vec());
+        data = &data[4 + length..];
+    }
+    Some(out)
+}
+
+struct Parsed {
+    kind: u8,
+    flags: u8,
+    session: u8,
+    #[allow(dead_code)] // kept for signature checks and logging
+    signature: [u8; 4],
+    sequence: u16,
+    conn_sig: [u8; 4],
+    fragment: u8,
+    payload: Vec<u8>,
+}
+
+/// Parses one PRUDP packet from the front of `data`; returns it and the rest.
+fn parse_packet(data: &[u8]) -> Option<(Parsed, &[u8])> {
+    if data.len() < 11 || data[0] != SRC || data[1] != DST {
+        return None;
+    }
+    let kind = data[2] & 7;
+    let flags = data[2] >> 3;
+    let mut pos = 10usize;
+    let take = |pos: &mut usize, n: usize| -> Option<Vec<u8>> {
+        let slice = data.get(*pos..*pos + n)?.to_vec();
+        *pos += n;
+        Some(slice)
+    };
+    let mut conn_sig = [0u8; 4];
+    if kind == SYN || kind == CONNECT {
+        conn_sig = take(&mut pos, 4)?.try_into().ok()?;
+    }
+    let mut fragment = 0;
+    if kind == DATA {
+        fragment = *data.get(pos)?;
+        pos += 1;
+    }
+    let size = if flags & FLAG_HAS_SIZE != 0 {
+        let bytes = take(&mut pos, 2)?;
+        u16::from_le_bytes([bytes[0], bytes[1]]) as usize
+    } else {
+        data.len().checked_sub(pos + 1)?
+    };
+    let payload = take(&mut pos, size)?;
+    if data.len() < pos + 1 || checksum_with(0, &data[..pos]) != data[pos] {
+        return None;
+    }
+    Some((
+        Parsed {
+            kind,
+            flags,
+            session: data[3],
+            signature: data[4..8].try_into().ok()?,
+            sequence: u16::from_le_bytes([data[8], data[9]]),
+            conn_sig,
+            fragment,
+            payload,
+        },
+        &data[pos + 1..],
+    ))
+}
+
+/// One argument per wire field, as captured.
+#[allow(clippy::too_many_arguments)]
+fn encode_packet(
+    kind: u8,
+    flags: u8,
+    session: u8,
+    signature: [u8; 4],
+    sequence: u16,
+    conn_sig: [u8; 4],
+    fragment: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![SRC, DST, kind | (flags << 3), session];
+    out.extend_from_slice(&signature);
+    out.extend_from_slice(&sequence.to_le_bytes());
+    if kind == SYN || kind == CONNECT {
+        out.extend_from_slice(&conn_sig);
+    }
+    if kind == DATA {
+        out.push(fragment);
+    }
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(payload);
+    out.push(checksum_with(0, &out));
+    out
+}
+
+struct Unacked {
+    datagram: Vec<u8>,
+    sent: Instant,
+    tries: u8,
+}
+
+/// Per-peer state: one logical connection, both handshake directions.
+struct Peer {
+    addr: Option<SocketAddr>,
+    want: bool,
+    announce_url: String,
+    // PRUDP, ours.
+    my_id: u8,
+    my_sig: [u8; 4],
+    // PRUDP, theirs.
+    peer_id: u8,
+    peer_sig: [u8; 4],
+    peer_station: u32,
+    /// Their SYN arrived; our CONNECT was sent in reply to THEIR connect is
+    /// separate: `my_syn` is the handshake we initiated.
+    peer_syn: bool,
+    peer_connected: bool,
+    my_syn_sent: bool,
+    my_syn_acked: bool,
+    my_connect_sent: bool,
+    my_connected: bool,
+    reliable_out: u16,
+    unreliable_out: u16,
+    ping_out: u16,
+    unacked: HashMap<u16, Unacked>,
+    ahead: HashMap<u16, Parsed>,
+    reliable_in_next: u16,
+    fragments: Vec<u8>,
+    frag_unreliable: Vec<u8>,
+    last_ping: Instant,
+    syn_sent_at: Instant,
+    syn_at: Option<Instant>,
+    announced: bool,
+    // NetZ.
+    create_counter: u32,
+    event_counter: u16,
+    ack_counter: u16,
+    objects: HashMap<u32, (u32, u32)>,
+    class5: Vec<u32>,
+    event_target: u32,
+    creates_sent: bool,
+    kind0_sent: bool,
+    peer_state: u8,
+    clock_base: Option<(u32, Instant)>,
+    room_slots: [u32; 8],
+    /// Cars mastered by the stand-in: car handle -> (car number, game mode handle).
+    my_cars: HashMap<u32, (u8, u32)>,
+    own_car_created: bool,
+    grid_state: Option<Vec<u8>>,
+    gamemode_template: Option<Vec<u8>>,
+    racing: bool,
+    last_clock: Instant,
+    last_cars: Instant,
+}
+
+impl Peer {
+    fn new(now: Instant) -> Self {
+        Peer {
+            addr: None,
+            want: false,
+            announce_url: String::new(),
+            my_id: 0,
+            my_sig: [0; 4],
+            peer_id: 0,
+            peer_sig: [0; 4],
+            peer_station: 0,
+            peer_syn: false,
+            peer_connected: false,
+            my_syn_sent: false,
+            my_syn_acked: false,
+            my_connect_sent: false,
+            my_connected: false,
+            reliable_out: 0,
+            unreliable_out: 0,
+            ping_out: 0,
+            unacked: HashMap::new(),
+            ahead: HashMap::new(),
+            reliable_in_next: 1,
+            fragments: Vec::new(),
+            frag_unreliable: Vec::new(),
+            last_ping: now,
+            syn_sent_at: now,
+            syn_at: None,
+            announced: false,
+            create_counter: 1,
+            event_counter: 2,
+            ack_counter: 1,
+            objects: HashMap::new(),
+            class5: Vec::new(),
+            event_target: 0,
+            creates_sent: false,
+            kind0_sent: false,
+            peer_state: 0,
+            clock_base: None,
+            room_slots: [0; 8],
+            my_cars: HashMap::new(),
+            own_car_created: false,
+            grid_state: None,
+            gamemode_template: None,
+            racing: false,
+            last_clock: now,
+            last_cars: now,
+        }
+    }
+
+    fn clock(&self, now: Instant) -> u32 {
+        match self.clock_base {
+            Some((value, at)) => value.wrapping_add(now.duration_since(at).as_millis() as u32),
+            None => 0,
+        }
+    }
+
+    fn next_reliable(&mut self) -> u16 {
+        self.reliable_out = self.reliable_out.wrapping_add(1);
+        self.reliable_out
+    }
+
+    fn next_counter(&mut self) -> u16 {
+        let counter = self.event_counter;
+        self.event_counter = self.event_counter.wrapping_add(1);
+        counter
+    }
+
+    fn station_word(&self) -> u16 {
+        match MY_STATION & 0xFF {
+            1 => 0x083C,
+            2 => 0x043C,
+            _ => 0x023C,
+        }
+    }
+
+    fn station_byte(&self) -> u8 {
+        0x0E_u8.wrapping_sub((MY_STATION & 0xFF) as u8)
+    }
+}
+
+pub struct FakeStation {
+    pid: u32,
+    name: String,
+    peers: HashMap<u32, Peer>,
+    order: Vec<u32>,
+}
+
+impl FakeStation {
+    pub fn new(pid: u32, name: &str) -> Self {
+        FakeStation {
+            pid,
+            name: name.to_string(),
+            peers: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    fn random4() -> [u8; 4] {
+        crate::crypto::random::<4>()
+    }
+
+    fn random_sig(&self, avoid: [u8; 4]) -> [u8; 4] {
+        let mut sig = Self::random4();
+        if sig == avoid || sig == [0; 4] {
+            sig[0] = sig[0].wrapping_add(1).max(1);
+        }
+        sig
+    }
+
+    fn random_id(&self, avoid: u8) -> u8 {
+        let mut id = Self::random4()[0];
+        if id == 0 || id == avoid {
+            id = id.wrapping_add(1).max(1);
+            if id == avoid {
+                id = id.wrapping_add(1).max(1);
+            }
+        }
+        id
+    }
+
+    /// The tunnel wants this peer reachable: `url` is the station URL the
+    /// peer was given for the stand-in, announced back to it.
+    pub fn want_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
+        let now = Instant::now();
+        let peer = self.peer_mut(pid, now);
+        peer.want = true;
+        if addr.is_some() {
+            peer.addr = addr;
+        }
+        if !url.is_empty() {
+            peer.announce_url = url;
+        }
+    }
+
+    pub fn forget_peer(&mut self, pid: u32) {
+        self.peers.remove(&pid);
+        self.order.retain(|&p| p != pid);
+    }
+
+    fn peer_mut(&mut self, pid: u32, now: Instant) -> &mut Peer {
+        if !self.peers.contains_key(&pid) {
+            self.order.push(pid);
+            self.peers.insert(pid, Peer::new(now));
+        }
+        self.peers.get_mut(&pid).expect("just inserted")
+    }
+
+    /// One datagram arrived from a real player (on either tunnel port).
+    pub fn on_datagram(
+        &mut self,
+        from_pid: u32,
+        from: SocketAddr,
+        data: &[u8],
+        now: Instant,
+    ) -> Vec<Out> {
+        let mut out = Vec::new();
+        let mut packets = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            if rest.starts_with(b"\x51\x51") {
+                if rest.len() >= 24 {
+                    if let Some(reply) = self.probe_reply(&rest[..24]) {
+                        out.push((from_pid, reply));
+                    }
+                }
+                break;
+            }
+            match parse_packet(rest) {
+                Some((packet, after)) => {
+                    packets.push(packet);
+                    rest = after;
+                }
+                None => {
+                    log_warn!("Stand-in: undecodable datagram from PID {from_pid}");
+                    break;
+                }
+            }
+        }
+        for packet in packets {
+            let peer = self.peer_mut(from_pid, now);
+            peer.addr = Some(from);
+            self.apply_packet(from_pid, packet, now, &mut out);
+        }
+        out
+    }
+
+    /// A NAT probe request (direction byte 0): answer with the response
+    /// form, our PID in the same field, the token echoed.
+    fn probe_reply(&self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() != 24 || data[10] != 0 {
+            return None;
+        }
+        let mut reply = data.to_vec();
+        reply[10] = 1;
+        reply[11..13].copy_from_slice(&((self.pid & 0xFFFF) as u16).to_le_bytes());
+        reply[23] = checksum_with(0, &reply[..23]);
+        Some(reply)
+    }
+
+    fn probe_request(&self) -> Vec<u8> {
+        let mut out = vec![0x51, 0x51, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+        out.extend_from_slice(&((self.pid & 0xFFFF) as u16).to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&[0; 4]);
+        let sum = checksum_with(0, &out);
+        out.push(sum);
+        out
+    }
+
+    fn apply_packet(&mut self, pid: u32, packet: Parsed, now: Instant, out: &mut Vec<Out>) {
+        match packet.kind {
+            SYN => {
+                if packet.flags & FLAG_ACK != 0 {
+                    // SYN-ACK for a session we initiated.
+                    if !self.peers[&pid].my_syn_sent {
+                        return;
+                    }
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    peer.peer_sig = packet.conn_sig;
+                    peer.my_syn_acked = true;
+                    self.send_connect(pid, now, out);
+                } else {
+                    // The peer's SYN: choose our session identity now and
+                    // answer with SYN-ACK naming their signature.
+                    let freshman = !self.peers[&pid].peer_syn;
+                    if freshman {
+                        let my_sig = self.random_sig(packet.conn_sig);
+                        let my_id = self.random_id(packet.session);
+                        let peer = self.peers.get_mut(&pid).expect("peer");
+                        peer.peer_syn = true;
+                        peer.peer_sig = packet.conn_sig;
+                        if peer.my_id == 0 {
+                            peer.my_id = my_id;
+                            peer.my_sig = my_sig;
+                        }
+                    }
+                    let reply = encode_packet(
+                        SYN,
+                        FLAG_ACK | FLAG_HAS_SIZE,
+                        0,
+                        [0; 4],
+                        0,
+                        packet.conn_sig,
+                        0,
+                        &[],
+                    );
+                    out.push((pid, reply));
+                }
+            }
+            CONNECT => {
+                if packet.flags & FLAG_ACK != 0 {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    peer.my_connected = true;
+                } else {
+                    let (my_id, my_sig) = {
+                        let peer = &self.peers[&pid];
+                        (peer.my_id, peer.my_sig)
+                    };
+                    {
+                        let peer = self.peers.get_mut(&pid).expect("peer");
+                        peer.peer_connected = true;
+                        peer.peer_id = packet.session;
+                        peer.available(reliable_next_after(packet.sequence));
+                        if packet.payload.len() >= 12 {
+                            let a = u32_at(&packet.payload, 4).unwrap_or(0);
+                            let b = u32_at(&packet.payload, 8).unwrap_or(0);
+                            for handle in [a, b] {
+                                if handle != 0 && handle != MY_STATION {
+                                    peer.peer_station = handle;
+                                }
+                            }
+                        }
+                    }
+                    let reply = encode_packet(
+                        CONNECT,
+                        FLAG_ACK | FLAG_HAS_SIZE,
+                        my_id,
+                        my_sig,
+                        packet.sequence,
+                        [0; 4],
+                        0,
+                        &[],
+                    );
+                    out.push((pid, reply));
+                    self.after_connect(pid, now, out);
+                }
+            }
+            DATA => self.on_data(pid, packet, now, out),
+            PING => {
+                if packet.flags & FLAG_ACK == 0 {
+                    let peer = &self.peers[&pid];
+                    let pong = encode_packet(
+                        PING,
+                        FLAG_ACK | FLAG_HAS_SIZE,
+                        peer.my_id,
+                        peer.my_sig,
+                        packet.sequence,
+                        [0; 4],
+                        0,
+                        &[],
+                    );
+                    out.push((pid, pong));
+                }
+            }
+            DISCONNECT if packet.flags & FLAG_RELIABLE != 0 && packet.flags & FLAG_ACK == 0 => {
+                let peer = &self.peers[&pid];
+                let ack = encode_packet(
+                    DISCONNECT,
+                    FLAG_ACK | FLAG_HAS_SIZE,
+                    peer.my_id,
+                    peer.my_sig,
+                    packet.sequence,
+                    [0; 4],
+                    0,
+                    &[],
+                );
+                out.push((pid, ack));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_data(&mut self, pid: u32, packet: Parsed, now: Instant, out: &mut Vec<Out>) {
+        if packet.flags & FLAG_ACK != 0 {
+            self.peers
+                .get_mut(&pid)
+                .expect("peer")
+                .unacked
+                .remove(&packet.sequence);
+            return;
+        }
+        let reliable = packet.flags & FLAG_RELIABLE != 0;
+        if reliable {
+            let (my_id, my_sig) = {
+                let peer = &self.peers[&pid];
+                (peer.my_id, peer.my_sig)
+            };
+            let ack = encode_packet(
+                DATA,
+                FLAG_ACK | FLAG_HAS_SIZE,
+                my_id,
+                my_sig,
+                packet.sequence,
+                [0; 4],
+                0,
+                &[],
+            );
+            out.push((pid, ack));
+        }
+        let payloads = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if reliable {
+                peer.ahead.insert(packet.sequence, packet);
+                let mut ready = Vec::new();
+                // Resync tolerance: if the expected sequence was skipped
+                // (a CONNECT consumed one, or an early packet was missed),
+                // jump to the lowest buffered sequence.
+                if !peer.ahead.contains_key(&peer.reliable_in_next) {
+                    if let Some(&lowest) = peer.ahead.keys().min() {
+                        let gap = peer.reliable_in_next.abs_diff(lowest);
+                        if gap > 0 && gap < 32768 {
+                            peer.reliable_in_next = lowest;
+                        }
+                    }
+                }
+                while let Some(next) = peer.ahead.remove(&peer.reliable_in_next) {
+                    peer.reliable_in_next = peer.reliable_in_next.wrapping_add(1);
+                    if next.fragment != 0 {
+                        peer.fragments.extend_from_slice(&next.payload);
+                    } else if !peer.fragments.is_empty() {
+                        peer.fragments.extend_from_slice(&next.payload);
+                        ready.push(std::mem::take(&mut peer.fragments));
+                    } else {
+                        ready.push(next.payload);
+                    }
+                }
+                ready
+            } else if packet.fragment != 0 {
+                peer.frag_unreliable.extend_from_slice(&packet.payload);
+                Vec::new()
+            } else if !peer.frag_unreliable.is_empty() {
+                peer.frag_unreliable.extend_from_slice(&packet.payload);
+                vec![std::mem::take(&mut peer.frag_unreliable)]
+            } else {
+                vec![packet.payload]
+            }
+        };
+        for payload in payloads {
+            self.on_netz(pid, payload, now, out);
+        }
+    }
+
+    /// The peer's CONNECT arrived: send our station announce, then start
+    /// our own session back (captured order for a joining station).
+    fn after_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let announce = {
+            let peer = &self.peers[&pid];
+            (!peer.announced).then(|| self.announce_payload(peer))
+        };
+        if let Some(payload) = announce {
+            if let Some(peer) = self.peers.get_mut(&pid) {
+                peer.announced = true;
+                peer.syn_at = Some(now + Duration::from_millis(150));
+            }
+            self.send_reliable(pid, &payload, now, out);
+        }
+    }
+
+    fn announce_payload(&self, peer: &Peer) -> Vec<u8> {
+        let urls = self.announce_urls(peer);
+        let mut body = Vec::new();
+        body.extend_from_slice(&(urls.len() as u32).to_le_bytes());
+        for url in &urls {
+            body.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+            body.extend_from_slice(url.as_bytes());
+            body.push(0);
+        }
+        netz_packet(0x14, &body)
+    }
+
+    fn announce_url(&self, peer: &Peer) -> String {
+        if peer.announce_url.is_empty() {
+            "prudp:/address=127.0.0.1;port=9103".to_string()
+        } else {
+            peer.announce_url.clone()
+        }
+    }
+
+    fn announce_urls(&self, peer: &Peer) -> Vec<String> {
+        let base = self.announce_url(peer);
+        vec![
+            format!("{base};sid=1"),
+            format!("{base};RVCID={}", self.pid),
+            format!("{base};sid=15;type=3;RVCID={}", self.pid),
+        ]
+    }
+
+    /// Start our initiated session to a peer.
+    fn initiate(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let (already, sig, id) = {
+            let peer = &self.peers[&pid];
+            (peer.my_syn_sent, peer.my_sig, peer.my_id)
+        };
+        if already {
+            return;
+        }
+        let (sig, id) = if id != 0 {
+            (sig, id)
+        } else {
+            let sig = self.random_sig([0; 4]);
+            let id = self.random_id(self.peers[&pid].peer_id);
+            (sig, id)
+        };
+        let peer = self.peers.get_mut(&pid).expect("peer");
+        peer.my_sig = sig;
+        peer.my_id = id;
+        peer.my_syn_sent = true;
+        peer.syn_sent_at = now;
+        peer.syn_at = None;
+        out.push((pid, self.probe_request()));
+        let syn = encode_packet(
+            SYN,
+            FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            0,
+            [0; 4],
+            0,
+            sig,
+            0,
+            &[],
+        );
+        out.push((pid, syn));
+    }
+
+    fn send_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let datagram = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if peer.my_connect_sent || !peer.my_syn_acked {
+                return;
+            }
+            peer.my_connect_sent = true;
+            let seq = peer.next_reliable();
+            let (a, b) = if peer.peer_station != 0 {
+                (
+                    peer.peer_station.min(MY_STATION),
+                    peer.peer_station.max(MY_STATION),
+                )
+            } else {
+                (0, 0)
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&8u32.to_le_bytes());
+            payload.extend_from_slice(&a.to_le_bytes());
+            payload.extend_from_slice(&b.to_le_bytes());
+            let datagram = encode_packet(
+                CONNECT,
+                FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                peer.my_id,
+                peer.my_sig,
+                seq,
+                peer.peer_sig,
+                0,
+                &payload,
+            );
+            peer.unacked.insert(
+                seq,
+                Unacked {
+                    datagram: datagram.clone(),
+                    sent: now,
+                    tries: 1,
+                },
+            );
+            datagram
+        };
+        out.push((pid, datagram));
+    }
+
+    fn send_reliable(&mut self, pid: u32, payload: &[u8], now: Instant, out: &mut Vec<Out>) {
+        let datagrams = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if peer.my_id == 0 {
+                return;
+            }
+            let chunks: Vec<&[u8]> = payload.chunks(FRAGMENT).collect();
+            let mut made = Vec::new();
+            for (index, chunk) in chunks.iter().enumerate() {
+                let fragment = if index + 1 == chunks.len() {
+                    0
+                } else {
+                    (index + 1) as u8
+                };
+                let seq = peer.next_reliable();
+                let datagram = encode_packet(
+                    DATA,
+                    FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                    peer.my_id,
+                    peer.my_sig,
+                    seq,
+                    [0; 4],
+                    fragment,
+                    chunk,
+                );
+                peer.unacked.insert(
+                    seq,
+                    Unacked {
+                        datagram: datagram.clone(),
+                        sent: now,
+                        tries: 1,
+                    },
+                );
+                made.push(datagram);
+            }
+            made
+        };
+        for datagram in datagrams {
+            out.push((pid, datagram));
+        }
+    }
+
+    fn send_unreliable(&mut self, pid: u32, payload: &[u8], out: &mut Vec<Out>) {
+        let datagram = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if peer.my_id == 0 {
+                return;
+            }
+            peer.unreliable_out = peer.unreliable_out.wrapping_add(1);
+            encode_packet(
+                DATA,
+                FLAG_HAS_SIZE,
+                peer.my_id,
+                peer.my_sig,
+                peer.unreliable_out,
+                [0; 4],
+                0,
+                payload,
+            )
+        };
+        out.push((pid, datagram));
+    }
+
+    fn send_bundle(&mut self, pid: u32, messages: &[Vec<u8>], now: Instant, out: &mut Vec<Out>) {
+        let payload = bundle(messages);
+        self.send_reliable(pid, &payload, now, out);
+    }
+
+    /// A whole NetZ packet arrived from a peer.
+    fn on_netz(&mut self, pid: u32, payload: Vec<u8>, now: Instant, out: &mut Vec<Out>) {
+        let Some(messages) = netz_messages(&payload) else {
+            return;
+        };
+        // A lone clock packet: type 0x0a outside a bundle.
+        if payload.len() >= 6 && payload[4] == 0x0A && messages.len() == 1 {
+            let m = &messages[0];
+            if m.len() >= 21 {
+                if let (Some(station), Some(clock)) = (u32_at(m, 7), u32_at(m, 17)) {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    if station != 0 && station != MY_STATION {
+                        peer.peer_station = station;
+                    }
+                    peer.clock_base = Some((clock, now));
+                }
+            }
+            return;
+        }
+        for message in &messages {
+            self.on_message(pid, message, now, out);
+        }
+    }
+
+    fn on_message(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        match message.first().copied().unwrap_or(0) {
+            0x01 if message.len() == 12 => {
+                let (a, b) = (
+                    u32_at(message, 2).unwrap_or(0),
+                    u32_at(message, 6).unwrap_or(0),
+                );
+                let mut respond = Vec::new();
+                {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    // A is the recipient's station, B the sender's.
+                    if b != 0 {
+                        peer.peer_station = b;
+                    }
+                    let mut ack = vec![0x0D, 1, 0];
+                    ack.extend_from_slice(&b.to_le_bytes());
+                    ack.extend_from_slice(&a.to_le_bytes());
+                    respond.push(ack);
+                    for _ in 0..2 {
+                        let counter = peer.ack_counter;
+                        peer.ack_counter = peer.ack_counter.wrapping_add(1);
+                        respond.push(vec![
+                            0x08,
+                            (counter & 0xFF) as u8,
+                            (counter >> 8) as u8,
+                            1,
+                            0,
+                            6,
+                            0,
+                        ]);
+                    }
+                }
+                self.send_bundle(pid, &respond, now, out);
+            }
+            0x10 => self.on_create(pid, message, now, out),
+            0x02 if message.len() >= 6 => self.on_update(pid, message, now, out),
+            _ => {}
+        }
+    }
+
+    fn on_create(&mut self, pid: u32, message: &[u8], _now: Instant, _out: &mut Vec<Out>) {
+        if message.len() < 26 {
+            return;
+        }
+        let subtype = u32_at(message, 5).unwrap_or(2);
+        let handle = u32_at(message, 9).unwrap_or(0);
+        let class = handle >> 22;
+        let master_at = if subtype == 2 { 13 } else { 15 };
+        let master = u32_at(message, master_at).unwrap_or(0);
+        let host_batch: bool;
+        {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            peer.objects.insert(handle, (class, master));
+            match class {
+                5 => peer.class5.push(handle),
+                23 => peer.event_target = handle,
+                29 if master == MY_STATION => {
+                    peer.my_cars.entry(handle).or_insert((0, 0));
+                }
+                33 if master == MY_STATION => {
+                    for (_, gamemode) in peer.my_cars.values_mut() {
+                        if *gamemode == 0 {
+                            *gamemode = handle;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            host_batch = class == 27 && peer.event_target != 0;
+        }
+        if host_batch {
+            self.after_lobby_objects(pid, _now, _out);
+        }
+    }
+
+    /// The host's lobby objects have arrived: kind-0 events to its class-5
+    /// objects, then our own objects.
+    fn after_lobby_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let targets = {
+            let peer = self.peers.get(&pid).expect("peer");
+            if peer.kind0_sent {
+                Vec::new()
+            } else {
+                peer.class5.clone()
+            }
+        };
+        if !targets.is_empty() {
+            let mut messages = Vec::new();
+            {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                peer.kind0_sent = true;
+                for handle in targets {
+                    let counter = peer.next_counter();
+                    let mut m = vec![
+                        0x0A,
+                        (counter & 0xFF) as u8,
+                        (counter >> 8) as u8,
+                        0,
+                        8,
+                        0,
+                        0,
+                    ];
+                    m.extend_from_slice(&MY_STATION.to_le_bytes());
+                    m.extend_from_slice(&handle.to_le_bytes());
+                    m.extend_from_slice(&[4, 0, 0, 1, 0, 0]);
+                    messages.push(m);
+                }
+            }
+            self.send_bundle(pid, &messages, now, out);
+        }
+        self.send_own_objects(pid, now, out);
+    }
+
+    fn handle(&self, class: u32) -> u32 {
+        (class << 22) | (((MY_STATION & 0xFF) - 1) << 8) | 1
+    }
+
+    fn update_message(&self, handle: u32, dataset: u8, stream: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x02];
+        m.extend_from_slice(&handle.to_le_bytes());
+        m.push(dataset);
+        m.extend_from_slice(stream);
+        m
+    }
+
+    /// A subtype-2 create with one dataset blob (`<ds id> <stream>`), or an
+    /// empty blob when `stream` is empty.
+    fn create_message(&mut self, pid: u32, handle: u32, stream: &[u8]) -> Vec<u8> {
+        let counter = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let counter = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            counter
+        };
+        let mut m = vec![0x10];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&2u32.to_le_bytes());
+        m.extend_from_slice(&handle.to_le_bytes());
+        m.extend_from_slice(&MY_STATION.to_le_bytes());
+        m.push(2);
+        if stream.is_empty() {
+            m.extend_from_slice(&4u32.to_le_bytes());
+            m.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            let blob_len = stream.len() + 1;
+            m.extend_from_slice(&((blob_len + 4) as u32).to_le_bytes());
+            m.extend_from_slice(&(blob_len as u32).to_le_bytes());
+            m.push(1);
+            m.extend_from_slice(stream);
+        }
+        m
+    }
+
+    /// Create our lobby objects and send their datasets (the joiner's part).
+    fn send_own_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let station_stream = {
+            let peer = self.peers.get(&pid).expect("peer");
+            if peer.creates_sent {
+                return;
+            }
+            self.station_stream(peer)
+        };
+        let peergame = self.handle(28);
+        let setup = self.handle(25);
+        let slot = self.handle(26);
+        let class19 = self.handle(19);
+        let class22 = self.handle(22);
+        let player_stream = self.player_data_stream();
+        let vehicle_stream = self.vehicle_data_stream();
+        let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
+        let mut creates = Vec::new();
+        creates.push(self.create_message(pid, peergame, &[0]));
+        creates.push(self.create_message(pid, class22, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let mut blob19 = vec![0, 0, 0, 0, 1];
+        blob19.resize(37, 0);
+        creates.push(self.create_message(pid, class19, &blob19));
+        // Player setup: both datasets in the create blob, each with its
+        // dataset byte (the second byte is part of the stream here).
+        let mut blob25 = player_stream.clone();
+        blob25.push(2);
+        blob25.extend_from_slice(&vehicle_stream);
+        creates.push(self.create_message(pid, setup, &blob25));
+        creates.push(self.create_message(pid, slot, &slot_stream));
+        let updates = vec![
+            self.update_message(MY_STATION, 1, &station_stream),
+            self.update_message(MY_STATION, 4, &[3, 0]),
+            self.update_message(slot, 1, &slot_stream),
+            self.update_message(peergame, 1, &[2]),
+            self.update_message(setup, 1, &player_stream),
+            self.update_message(setup, 2, &vehicle_stream),
+        ];
+        if let Some(peer) = self.peers.get_mut(&pid) {
+            peer.creates_sent = true;
+        }
+        self.send_bundle(pid, &creates, now, out);
+        self.send_bundle(pid, &updates, now, out);
+    }
+
+    fn station_stream(&self, peer: &Peer) -> Vec<u8> {
+        let base = self.announce_url(peer);
+        let urls = [
+            format!("{base};sid=1"),
+            format!("{base};RVCID={}", self.pid),
+            format!("{base};sid=15;type=3;RVCID={}", self.pid),
+        ];
+        let mut stream = vec![1u8];
+        for url in &urls {
+            stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+            stream.extend_from_slice(url.as_bytes());
+            stream.push(0);
+        }
+        stream.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0]);
+        stream.resize(stream.len() + 15, 0);
+        stream
+    }
+
+    fn player_data_stream(&self) -> Vec<u8> {
+        let mut stream = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0];
+        stream.extend_from_slice(&[0x57, 0x4D, 0xBA, 0x68]);
+        let mut name = self.name.as_bytes().to_vec();
+        name.resize(12, 0);
+        stream.extend_from_slice(&name[..12]);
+        // Uninitialised-looking padding in the captures is zeroed here;
+        // the game's own fields are the number (90) and the 02 beside it.
+        stream.extend_from_slice(&[0, 0, 0, 0, 0, 90, 2, 0, 0, 0, 0]);
+        stream.truncate(35);
+        stream.resize(35, 0);
+        stream
+    }
+
+    fn vehicle_data_stream(&self) -> Vec<u8> {
+        let mut stream = vec![2, 0, 0, 0];
+        stream.extend_from_slice(b"Musclecar_01\0");
+        stream.resize(32, 0);
+        stream.extend_from_slice(&41u32.to_le_bytes());
+        stream
+    }
+
+    fn slot_stream(
+        &self,
+        gamemode: u32,
+        local: u8,
+        peergame: u32,
+        setup: u32,
+        car: u32,
+        human: bool,
+    ) -> Vec<u8> {
+        let mut stream = Vec::with_capacity(35);
+        stream.extend_from_slice(&gamemode.to_le_bytes());
+        stream.push(local);
+        let mut name = self.name.as_bytes().to_vec();
+        name.resize(17, 0);
+        stream.extend_from_slice(&name[..17]);
+        stream.extend_from_slice(&peergame.to_le_bytes());
+        stream.extend_from_slice(&setup.to_le_bytes());
+        stream.extend_from_slice(&car.to_le_bytes());
+        stream.push(if human { 1 } else { 0 });
+        stream
+    }
+
+    fn on_update(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        let handle = u32_at(message, 1).unwrap_or(0);
+        let class = handle >> 22;
+        let dataset = message[5];
+        let stream = &message[6..];
+        match class {
+            28 => {
+                let value = stream.first().copied().unwrap_or(0);
+                let previous = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    let previous = peer.peer_state;
+                    peer.peer_state = value;
+                    if value == 2 {
+                        peer.racing = false;
+                        peer.own_car_created = false;
+                    }
+                    if value == 9 {
+                        peer.racing = true;
+                    }
+                    previous
+                };
+                if value != previous {
+                    if value >= 3 && previous < 3 {
+                        self.setup_race(pid, now, out);
+                    }
+                    if value == 9 {
+                        self.start_race(pid, now, out);
+                    }
+                    // Step our own peer state along with the peer's.
+                    let peergame = self.handle(28);
+                    let update = self.update_message(peergame, 1, &[value]);
+                    self.send_bundle(pid, &[update], now, out);
+                }
+            }
+            27 => {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                for (index, slot) in peer.room_slots.iter_mut().enumerate() {
+                    if let Some(handle) = u32_at(message, 14 + 4 * index) {
+                        *slot = handle;
+                    }
+                }
+            }
+            26 if dataset == 1 && stream.len() >= 35 => {
+                let gamemode = u32_at(stream, 0).unwrap_or(0);
+                let car = u32_at(stream, 30).unwrap_or(0);
+                // Number our cars from the room-state slot order.
+                let index = self.peers[&pid]
+                    .room_slots
+                    .iter()
+                    .position(|&s| s == handle);
+                if let (Some(index), true) = (index, car != 0) {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    if let Some(entry) = peer.my_cars.get_mut(&car) {
+                        entry.0 = index as u8;
+                        entry.1 = gamemode;
+                    }
+                }
+            }
+            29 if dataset == 1 && stream.len() == 23 => {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                if peer.grid_state.is_none() && stream[21] == 0xFF && stream[22] == 0xFF {
+                    peer.grid_state = Some(stream.to_vec());
+                }
+            }
+            33 if dataset == 1 => {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                if peer.gamemode_template.is_none() {
+                    peer.gamemode_template = Some(stream.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Peer state reached race setup: create our player car and game mode
+    /// updaters and say which car our slot drives.
+    fn setup_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let already = self.peers[&pid].own_car_created;
+        if already {
+            return;
+        }
+        let car = self.handle(29);
+        let gamemode = self.handle(33);
+        let slot = self.handle(26);
+        let peergame = self.handle(28);
+        let setup = self.handle(25);
+        let mut state = vec![0u8; 23];
+        state[20] = 0x7F;
+        state[21] = 0xFF;
+        state[22] = 0xFF;
+        let mut messages = Vec::new();
+        messages.push(self.create_message(pid, gamemode, &[0u8; 16]));
+        messages.push(self.create_message(pid, car, &state));
+        let slot_stream = self.slot_stream(gamemode, 1, peergame, setup, car, true);
+        messages.push(self.update_message(slot, 1, &slot_stream));
+        {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            peer.own_car_created = true;
+            peer.my_cars.insert(car, (0, gamemode));
+        }
+        self.send_bundle(pid, &messages, now, out);
+    }
+
+    /// Peer state reached racing: placed events and game mode data for our
+    /// cars; the parked updates follow from `tick`.
+    fn start_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let (cars, target, clock, template) = {
+            let peer = &self.peers[&pid];
+            (
+                peer.my_cars.clone(),
+                peer.event_target,
+                peer.clock(now),
+                peer.gamemode_template.clone(),
+            )
+        };
+        if cars.is_empty() {
+            return;
+        }
+        let mut messages = Vec::new();
+        for (&_car, &(number, gamemode)) in &cars {
+            let event = {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                let counter = peer.next_counter();
+                let mut m = vec![
+                    0x0A,
+                    (counter & 0xFF) as u8,
+                    (counter >> 8) as u8,
+                    4,
+                    0x10,
+                    0,
+                    0,
+                ];
+                m.extend_from_slice(&MY_STATION.to_le_bytes());
+                m.extend_from_slice(&target.to_le_bytes());
+                m.extend_from_slice(&[0x0F, 0, 0x67, 12, 0]);
+                m.extend_from_slice(&(number as u32).to_le_bytes());
+                m.extend_from_slice(&3u32.to_le_bytes());
+                m.extend_from_slice(&clock.to_le_bytes());
+                m
+            };
+            messages.push(event);
+            if gamemode != 0 {
+                let mut stream = template.clone().unwrap_or_default();
+                stream.resize(16, 0);
+                messages.push(self.update_message(gamemode, 1, &stream));
+            }
+        }
+        self.send_bundle(pid, &messages, now, out);
+    }
+
+    fn clock_packet(&mut self, pid: u32, now: Instant) -> Vec<u8> {
+        let peer = self.peers.get_mut(&pid).expect("peer");
+        let counter = peer.next_counter();
+        let clock = peer.clock(now);
+        let mut body = Vec::new();
+        body.extend_from_slice(&counter.to_le_bytes());
+        body.extend_from_slice(&peer.station_word().to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&MY_STATION.to_le_bytes());
+        body.push(3);
+        body.push(0);
+        body.extend_from_slice(&0x0480u16.to_le_bytes());
+        body.push(peer.station_byte());
+        body.push(0);
+        body.extend_from_slice(&clock.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        netz_packet(0x0A, &body)
+    }
+
+    fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let (cars, state) = {
+            let peer = &self.peers[&pid];
+            if !peer.racing || peer.my_cars.is_empty() {
+                return;
+            }
+            let mut state = peer.grid_state.clone().unwrap_or_else(|| {
+                let mut state = vec![0u8; 23];
+                state[20] = 0x7F;
+                state[21] = 0xFF;
+                state[22] = 0xFF;
+                state
+            });
+            let ticks = (peer.clock(now) & 0x7FFF) as u16;
+            state[18..20].copy_from_slice(&ticks.to_le_bytes());
+            (peer.my_cars.keys().copied().collect::<Vec<_>>(), state)
+        };
+        let messages: Vec<Vec<u8>> = cars
+            .iter()
+            .map(|&car| self.update_message(car, 1, &state))
+            .collect();
+        let payload = bundle(&messages);
+        self.send_unreliable(pid, &payload, out);
+    }
+
+    /// Periodic work: session initiation, resends, pings, clock packets,
+    /// car updates. Called from the tunnel's receive timeouts.
+    pub fn tick(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        for pid in self.order.clone() {
+            if !self.peers.contains_key(&pid) {
+                continue;
+            }
+            // Initiate our session when wanted (the joining station goes
+            // first), or shortly after our announce when the peer went
+            // first.
+            let due = {
+                let peer = &self.peers[&pid];
+                !peer.my_syn_sent
+                    && peer.addr.is_some()
+                    && (peer.syn_at.is_some_and(|at| now >= at)
+                        || (peer.want && !peer.peer_syn)
+                        || peer.peer_connected)
+            };
+            if due {
+                self.initiate(pid, now, &mut out);
+            }
+            // SYN retransmit until acknowledged.
+            let resend_syn = {
+                let peer = &self.peers[&pid];
+                peer.my_syn_sent
+                    && !peer.my_syn_acked
+                    && now.duration_since(peer.syn_sent_at) >= SYN_RESEND
+            };
+            if resend_syn {
+                let syn = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    peer.syn_sent_at = now;
+                    encode_packet(
+                        SYN,
+                        FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                        0,
+                        [0; 4],
+                        0,
+                        peer.my_sig,
+                        0,
+                        &[],
+                    )
+                };
+                out.push((pid, syn));
+            }
+            if self.peers[&pid].my_syn_acked && !self.peers[&pid].my_connect_sent {
+                self.send_connect(pid, now, &mut out);
+            }
+            // Reliable resends.
+            let resends: Vec<Vec<u8>> = {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                let mut made = Vec::new();
+                for unacked in peer.unacked.values_mut() {
+                    if now.duration_since(unacked.sent) >= RESEND_AFTER
+                        && unacked.tries < RESEND_TRIES
+                    {
+                        unacked.tries += 1;
+                        unacked.sent = now;
+                        made.push(unacked.datagram.clone());
+                    }
+                }
+                made
+            };
+            for datagram in resends {
+                out.push((pid, datagram));
+            }
+            // Ping about once a second on our session.
+            let ping_due = {
+                let peer = &self.peers[&pid];
+                peer.my_id != 0
+                    && peer.my_syn_acked
+                    && now.duration_since(peer.last_ping) >= PING_EVERY
+            };
+            if ping_due {
+                let ping = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    peer.last_ping = now;
+                    peer.ping_out = peer.ping_out.wrapping_add(1);
+                    encode_packet(
+                        PING,
+                        FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                        peer.my_id,
+                        peer.my_sig,
+                        peer.ping_out,
+                        [0; 4],
+                        0,
+                        &[],
+                    )
+                };
+                out.push((pid, ping));
+            }
+            // Clock packet every 2 s once the peer is connected.
+            let clock_due = {
+                let peer = &self.peers[&pid];
+                peer.peer_connected && now.duration_since(peer.last_clock) >= CLOCK_EVERY
+            };
+            if clock_due {
+                if let Some(peer) = self.peers.get_mut(&pid) {
+                    peer.last_clock = now;
+                }
+                let packet = self.clock_packet(pid, now);
+                self.send_unreliable(pid, &packet, &mut out);
+            }
+            // Car updates while racing.
+            let cars_due = {
+                let peer = &self.peers[&pid];
+                peer.racing && now.duration_since(peer.last_cars) >= CARS_EVERY
+            };
+            if cars_due {
+                if let Some(peer) = self.peers.get_mut(&pid) {
+                    peer.last_cars = now;
+                }
+                self.car_updates(pid, now, &mut out);
+            }
+            // Fallback for a non-host peer: our objects go out once its
+            // session is up and it has sent some of its own.
+            let fallback = {
+                let peer = &self.peers[&pid];
+                !peer.creates_sent && peer.peer_connected && peer.objects.len() > 4
+            };
+            if fallback {
+                self.send_own_objects(pid, now, &mut out);
+            }
+        }
+        out
+    }
+}
+
+/// The reliable sequence after a CONNECT (CONNECT occupies one).
+fn reliable_next_after(sequence: u16) -> u16 {
+    sequence.wrapping_add(1)
+}
+
+impl Peer {
+    fn available(&mut self, next: u16) {
+        // Keep the in-order cursor at least past the CONNECT we just took.
+        if self.reliable_in_next == 1 {
+            self.reliable_in_next = next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_checksum_matches_the_games() {
+        let messages = [vec![0x02, 1, 0, 0, 7, 1, 2]];
+        let payload = bundle(&messages);
+        assert_eq!(payload.len(), 4 + 1 + 4 + 7 + 4 + 1);
+        assert_eq!(
+            checksum_with(0, &payload[..payload.len() - 1]),
+            *payload.last().unwrap()
+        );
+        assert_eq!(netz_messages(&payload).unwrap(), messages);
+    }
+
+    #[test]
+    fn syn_packet_shape() {
+        let sig = [0x5F, 0x7E, 0x00, 0x5A];
+        let packet = encode_packet(
+            SYN,
+            FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            0,
+            [0; 4],
+            0,
+            sig,
+            0,
+            &[],
+        );
+        assert_eq!(packet.len(), 17);
+        assert_eq!(packet[2], 0x60);
+        assert_eq!(&packet[10..14], &sig);
+        let (parsed, rest) = parse_packet(&packet).unwrap();
+        assert_eq!(parsed.kind, SYN);
+        assert_eq!(parsed.conn_sig, sig);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn slot_stream_layout() {
+        let fake = FakeStation::new(1007, "Stand-in");
+        let stream = fake.slot_stream(0x0840_0201, 1, 0x0700_0201, 0x0640_0201, 0x0740_0201, true);
+        assert_eq!(stream.len(), 35);
+        assert_eq!(u32_at(&stream, 0), Some(0x0840_0201));
+        assert_eq!(stream[4], 1);
+        assert_eq!(&stream[5..13], b"Stand-in");
+        assert_eq!(u32_at(&stream, 22), Some(0x0700_0201));
+        assert_eq!(u32_at(&stream, 26), Some(0x0640_0201));
+        let message = fake.update_message(0x0680_0201, 1, &stream);
+        assert_eq!(message.len(), 41);
+        assert_eq!(u32_at(&message, 36), Some(0x0740_0201));
+        assert_eq!(message[40], 1);
+    }
+
+    #[test]
+    fn clock_packet_shape() {
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        let packet = fake.clock_packet(1000, Instant::now());
+        assert_eq!(packet.len(), 30);
+        assert_eq!(packet[4], 0x0A);
+        assert_eq!(u32_at(&packet, 11), Some(MY_STATION));
+        assert_eq!(packet[15], 3);
+        assert_eq!(checksum_with(0, &packet[..29]), packet[29]);
+        assert!(netz_messages(&packet).is_some());
+    }
+
+    #[test]
+    fn handshake_between_two_fake_stations() {
+        // Two stand-ins talking PRUDP to each other complete both
+        // handshakes and exchange announces, pumping datagrams between
+        // them with time advancing in 200 ms steps.
+        let addr_a: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:9104".parse().unwrap();
+        let mut a = FakeStation::new(1007, "Stand-in");
+        let mut b = FakeStation::new(1000, "Host");
+        a.want_peer(
+            1000,
+            Some(addr_b),
+            "prudp:/address=127.0.0.1;port=9104".into(),
+        );
+        b.want_peer(
+            1007,
+            Some(addr_a),
+            "prudp:/address=127.0.0.1;port=9103".into(),
+        );
+        let mut now = Instant::now();
+        let mut a_out = a.tick(now);
+        let mut b_out: Vec<Out> = Vec::new();
+        for _ in 0..40 {
+            now += Duration::from_millis(200);
+            let mut next_a = Vec::new();
+            let mut next_b = Vec::new();
+            for (dest, datagram) in a_out.drain(..) {
+                assert_eq!(dest, 1000);
+                next_b.extend(b.on_datagram(1007, addr_a, &datagram, now));
+            }
+            for (dest, datagram) in b_out.drain(..) {
+                assert_eq!(dest, 1007);
+                next_a.extend(a.on_datagram(1000, addr_b, &datagram, now));
+            }
+            next_a.extend(a.tick(now));
+            next_b.extend(b.tick(now));
+            a_out = next_a;
+            b_out = next_b;
+            if a.peers[&1000].my_connected
+                && b.peers[&1007].my_connected
+                && a.peers[&1000].announced
+                && b.peers[&1007].announced
+            {
+                break;
+            }
+        }
+        assert!(
+            a.peers[&1000].my_connected,
+            "A's initiated session connects"
+        );
+        assert!(
+            b.peers[&1007].my_connected,
+            "B's initiated session connects"
+        );
+        assert!(a.peers[&1000].announced, "A announced its stations");
+        assert!(b.peers[&1007].announced, "B announced its stations");
+    }
+}
