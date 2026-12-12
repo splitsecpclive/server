@@ -2185,8 +2185,14 @@ impl FakeStation {
                 }
             }
         }
+        // No fallback through vehicle_data_stream here: in AI mode
+        // that calls back into ai_pick (via ai_driver), and with
+        // seed+difficulty captured before any car model (the host's
+        // join bundle order) that recursed until the tunnel thread
+        // overflowed its stack and the server died (2026-12-12,
+        // lobby 14: stand-ins vanished from the lobby).
         if cars.is_empty() {
-            cars.push(model_string(&self.vehicle_data_stream(pid))?);
+            return None;
         }
         let references: Vec<&str> = cars.iter().map(String::as_str).collect();
         crate::aidrivers::pick(&references, difficulty, peer.room_seed)
@@ -2850,6 +2856,33 @@ mod tests {
         assert_eq!(&stream[12..12 + expected.len()], expected.as_bytes());
         // Once set, a later call does not re-pick or resend.
         fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ai_pick_without_any_car_model_does_not_recurse() {
+        // Seed+difficulty known but no peer car model captured yet
+        // (the host's join bundle order): ai_pick must give up, and
+        // the vehicle stream must fall back to the mirror/fallback
+        // instead of recursing ai_pick -> vehicle_data_stream ->
+        // ai_driver -> ai_pick until the stack overflows (lobby 14,
+        // 2026-12-12: server thread died, stand-ins left the lobby).
+        let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.ai_slot = true;
+        fake.want_peer(1000, None, String::new());
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.room_seed = 330;
+            peer.difficulty = Some(0);
+        }
+        assert!(fake.ai_pick(1000).is_none());
+        assert!(fake.ai_driver(1000).is_none());
+        let vehicle = fake.vehicle_data_stream(1000);
+        assert_eq!(vehicle.len(), 36);
+        assert_eq!(model_string(&vehicle).as_deref(), Some("Musclecar_01"));
+        let mut out = Vec::new();
+        fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
+        assert!(fake.peers[&1000].display_name.is_none());
         assert!(out.is_empty());
     }
 
