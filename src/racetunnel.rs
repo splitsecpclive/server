@@ -1041,7 +1041,18 @@ fn send_fake_outs(table: &mut Table, outs: Vec<crate::fakestation::Out>) {
             );
             continue;
         };
-        let destination = port.seen.or_else(|| table.players.get(&dest).copied());
+        // The game's peer socket, not its secure-connection address: the
+        // player sends its probes and SYNs to the stand-in's port, and
+        // replies must go back to that socket. (The stand-in's own port
+        // towards the player is never sent to, so its `seen` stays empty;
+        // the signed-in address is a different UDP port of the same game
+        // and its packets discard what arrives there.)
+        let destination = table
+            .ports
+            .get(&(dest, fake_pid))
+            .and_then(|peer| peer.seen)
+            .or(port.seen)
+            .or_else(|| table.players.get(&dest).copied());
         match destination {
             Some(address) => {
                 let result = port.socket.send_to(&datagram, address);

@@ -478,6 +478,7 @@ impl FakeStation {
                     // answer with SYN-ACK naming their signature.
                     let freshman = !self.peers[&pid].peer_syn;
                     if freshman {
+                        log_info!("Stand-in: PID {pid} opened a session to it");
                         let my_sig = self.random_sig(packet.conn_sig);
                         let my_id = self.random_id(packet.session);
                         let peer = self.peers.get_mut(&pid).expect("peer");
@@ -512,6 +513,9 @@ impl FakeStation {
                     };
                     {
                         let peer = self.peers.get_mut(&pid).expect("peer");
+                        if !peer.peer_connected {
+                            log_info!("Stand-in: PID {pid} connected to it");
+                        }
                         peer.peer_connected = true;
                         peer.peer_id = packet.session;
                         peer.available(reliable_next_after(packet.sequence));
@@ -711,6 +715,7 @@ impl FakeStation {
         peer.my_syn_sent = true;
         peer.syn_sent_at = now;
         peer.syn_at = None;
+        log_info!("Stand-in: probing and opening a session to PID {pid}");
         out.push((pid, self.probe_request()));
         let syn = encode_packet(
             SYN,
@@ -1345,6 +1350,10 @@ impl FakeStation {
                     && now.duration_since(peer.syn_sent_at) >= SYN_RESEND
             };
             if resend_syn {
+                // Probe again too: the first probe went out before the
+                // peer's socket address was known and may have been lost,
+                // and the peer may be waiting for it before answering.
+                out.push((pid, self.probe_request()));
                 let syn = {
                     let peer = self.peers.get_mut(&pid).expect("peer");
                     peer.syn_sent_at = now;
