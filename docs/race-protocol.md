@@ -696,7 +696,12 @@ listing), it must, per real station:
   logs its prediction from the room-state seed, difficulty and
   the latest captured car models). Whether the host then
   replaces the slot that way (vs. keeping a flipped human slot)
-  is being verified live;
+  is being verified live. It also publishes its predicted
+  driver's name in its player data and slot during the lobby —
+  seed, difficulty and car model are captured from the host's
+  join-time creates (room-state stamp at create-stream offset
+  0) — so the lobby list shows a picked AI candidate name
+  instead of the account name;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).

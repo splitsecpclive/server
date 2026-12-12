@@ -109,21 +109,36 @@ fn car_model_at(bytes: &[u8]) -> Option<usize> {
         .min()
 }
 
+/// The model ID in a vehicle stream (see `car_model_at`), as text.
+fn model_string(bytes: &[u8]) -> Option<String> {
+    let at = car_model_at(bytes)?;
+    let end = bytes[at..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .map_or(bytes.len(), |pos| at + pos);
+    std::str::from_utf8(&bytes[at..end])
+        .ok()
+        .map(str::to_string)
+}
+
+/// Picked AI drivers as `NAME #number car`, in car-number order.
+fn format_drivers(drivers: &[&crate::aidrivers::Driver]) -> String {
+    drivers
+        .iter()
+        .map(|driver| format!("{} #{} {}", driver.name, driver.number, driver.car))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The AI drivers the game will pick for a race with these player
 /// cars, difficulty and room-state seed: the same locally derived
-/// pick as in private races (`crate::aidrivers`), as
-/// `NAME #number car` in car-number order. No station sends these;
-/// a slot the host owns as AI takes the next driver in the list,
-/// with that driver's own car — replacing any host copy of ours.
+/// pick as in private races (`crate::aidrivers`). No station sends
+/// these; a slot the host owns as AI takes the next driver in the
+/// list, with that driver's own car — replacing any host copy.
+#[cfg(test)]
 fn predicted_ai_names(cars: &[&str], difficulty: u8, seed: u32) -> Option<String> {
     let picked = crate::aidrivers::pick(cars, difficulty, seed)?;
-    Some(
-        picked
-            .iter()
-            .map(|driver| format!("{} #{} {}", driver.name, driver.number, driver.car))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    Some(format_drivers(&picked))
 }
 
 /// A NetZ packet: size, type, body, key-0 checksum over all preceding bytes.
@@ -342,6 +357,11 @@ struct Peer {
     /// locally (`crate::aidrivers`), logged at the AI handover.
     room_seed: u32,
     difficulty: Option<u8>,
+    /// The predicted AI driver's name to publish in our player data
+    /// and slot instead of the account name (`ai_slot` only), so
+    /// the lobby list shows a picked AI candidate. Set once per
+    /// session, when seed, difficulty and a car model are known.
+    display_name: Option<String>,
     /// Race setup, the owner's part (match 268): the host creates our
     /// game-mode and car objects for our slot, and the owner then
     /// creates its own copies, publishes them in its PlayerDOHandles
@@ -450,6 +470,7 @@ impl Peer {
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
+            display_name: None,
             slot_finalized: false,
             host_slot_objects: false,
             slot_objects_at: None,
@@ -1317,6 +1338,21 @@ impl FakeStation {
                 23 => peer.event_target = handle,
                 _ => {}
             }
+            // The room-state seed (lobby-open stamp, stream offset 0)
+            // and the game-setup difficulty (first stream byte) ride
+            // in the host's join-time creates (subtype 2, stream at
+            // message offset 27); updates restamp them only at race
+            // start/finish. Capture the first seed seen: it is the
+            // race's AI seed for the first race (`aidrivers`).
+            if subtype == 2 && message.len() > 27 {
+                match class {
+                    24 => peer.difficulty = Some(message[27] >> 4),
+                    27 if peer.room_seed == 0 => {
+                        peer.room_seed = u32_at(message, 27).unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
             // The peer's setup-object create blob carries its
             // vehicle segment after the player data; keep it for
             // our own create (see `vehicle_segment_stream`) —
@@ -1416,6 +1452,9 @@ impl FakeStation {
         if host_batch {
             self.after_lobby_objects(pid, now, out);
         }
+        // Seed, difficulty and car model may all be known now:
+        // publish the predicted AI name for the lobby list.
+        self.maybe_predict_display_name(pid, now, out);
     }
 
     /// The host's lobby objects have arrived: a burst of clock packets
@@ -1542,9 +1581,12 @@ impl FakeStation {
         let slot = self.handle(station, 26);
         let class19 = self.handle(station, 19);
         let class22 = self.handle(station, 22);
-        let player_stream = self.player_data_stream();
+        // Publish the predicted AI name from the first objects on
+        // if the seed, difficulty and model already arrived.
+        self.maybe_predict_display_name(pid, now, out);
+        let player_stream = self.player_data_stream(pid);
         let vehicle_stream = self.vehicle_data_stream(pid);
-        let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
+        let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true, self.name_for(pid));
         // Captured order (match 171): station datasets first, then our
         // creates with the player-setup datasets right after its create,
         // all in one bundle; then the slot and peer-state updates.
@@ -1607,7 +1649,17 @@ impl FakeStation {
         stream
     }
 
-    fn player_data_stream(&self) -> Vec<u8> {
+    /// The name to publish on `pid`'s session: the predicted AI
+    /// driver's name once known (`maybe_predict_display_name`),
+    /// else the account name.
+    fn name_for(&self, pid: u32) -> &str {
+        self.peers
+            .get(&pid)
+            .and_then(|peer| peer.display_name.as_deref())
+            .unwrap_or(&self.name)
+    }
+
+    fn player_data_stream(&self, pid: u32) -> Vec<u8> {
         // A guest's ds1 prefix (`00 1c 00 00 00 42 00 00`, from captures):
         // the host-style `ff ff ff ff ff ff 00 00` we sent before is what
         // a host writes for its own player data, and applying it as a
@@ -1616,7 +1668,7 @@ impl FakeStation {
         stream.extend_from_slice(&[0x57, 0x4D, 0xBA, 0x68]);
         // The name field is 16 bytes including its NUL (see
         // docs/race-protocol.md, "Player data").
-        let mut name = self.name.as_bytes().to_vec();
+        let mut name = self.name_for(pid).as_bytes().to_vec();
         name.resize(16, 0);
         stream.extend_from_slice(&name[..16]);
         // Then, in stream offsets: an unknown byte the captures leave
@@ -1770,7 +1822,15 @@ impl FakeStation {
             self.update_message(
                 slot,
                 1,
-                &self.slot_stream(gamemode, 1, peergame, setup, car, !self.ai_slot),
+                &self.slot_stream(
+                    gamemode,
+                    1,
+                    peergame,
+                    setup,
+                    car,
+                    !self.ai_slot,
+                    self.name_for(pid),
+                ),
             ),
             self.update_message(peergame, 1, &[6]),
         ];
@@ -1807,6 +1867,7 @@ impl FakeStation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // one per wire field, in order
     fn slot_stream(
         &self,
         gamemode: u32,
@@ -1815,11 +1876,12 @@ impl FakeStation {
         setup: u32,
         car: u32,
         human: bool,
+        display_name: &str,
     ) -> Vec<u8> {
         let mut stream = Vec::with_capacity(35);
         stream.extend_from_slice(&gamemode.to_le_bytes());
         stream.push(local);
-        let mut name = self.name.as_bytes().to_vec();
+        let mut name = display_name.as_bytes().to_vec();
         name.resize(17, 0);
         stream.extend_from_slice(&name[..17]);
         stream.extend_from_slice(&peergame.to_le_bytes());
@@ -2021,6 +2083,97 @@ impl FakeStation {
             }
             _ => {}
         }
+        // A capture above (model, seed or difficulty) may complete
+        // the prediction: publish the lobby name as soon as it does.
+        self.maybe_predict_display_name(pid, now, out);
+    }
+
+    /// The AI drivers predicted for this lobby's race, from the
+    /// host's room-state seed and difficulty and every peer's
+    /// latest captured car model. The pick bands candidates by
+    /// rating distance from the players' cars, so a car change
+    /// re-rolls it; models are followed until the start window
+    /// (peer state 7), as vehicle mirroring is.
+    fn ai_pick(&self, pid: u32) -> Option<Vec<&'static crate::aidrivers::Driver>> {
+        let peer = self.peers.get(&pid)?;
+        let difficulty = peer.difficulty?;
+        if peer.room_seed == 0 {
+            return None;
+        }
+        let mut cars: Vec<String> = Vec::new();
+        for peer in self.peers.values() {
+            let model = peer
+                .host_vehicle_ds2
+                .as_deref()
+                .and_then(model_string)
+                .or_else(|| peer.host_vehicle_segment.as_deref().and_then(model_string));
+            if let Some(model) = model {
+                if !cars.contains(&model) {
+                    cars.push(model);
+                }
+            }
+        }
+        if cars.is_empty() {
+            cars.push(model_string(&self.vehicle_data_stream(pid))?);
+        }
+        let references: Vec<&str> = cars.iter().map(String::as_str).collect();
+        crate::aidrivers::pick(&references, difficulty, peer.room_seed)
+    }
+
+    /// Once seed, difficulty and a car model are all known (`ai_slot`
+    /// only), publish a picked AI driver's name as ours in the
+    /// player data and slot, so the lobby list shows it during the
+    /// countdown. Which driver: pool PIDs are allocated
+    /// consecutively, so `pid % picks` gives consecutive stand-ins
+    /// consecutive picked drivers (the host's own assignment, if
+    /// the slot becomes a genuine AI slot, is separate). If our
+    /// objects already went out under the account name, resend
+    /// player data and slot with the new name (human byte as the
+    /// phase requires: set in the lobby, cleared from setup on).
+    fn maybe_predict_display_name(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        if !self.ai_slot || self.peers[&pid].display_name.is_some() {
+            return;
+        }
+        let Some(drivers) = self.ai_pick(pid) else {
+            return;
+        };
+        if drivers.is_empty() {
+            return;
+        }
+        let driver = &drivers[(pid as usize) % drivers.len()];
+        let name = driver.name.to_string();
+        log_info!(
+            "Stand-in: lobby name for PID {pid} will be {name} (#{}, {})",
+            driver.number,
+            driver.car
+        );
+        let (creates_sent, gamemode, car, peer_state) = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            peer.display_name = Some(name);
+            (
+                peer.creates_sent,
+                peer.own_gamemode,
+                peer.own_car,
+                peer.peer_state,
+            )
+        };
+        if creates_sent {
+            let station = self.station_of(pid);
+            let setup = self.handle(station, 25);
+            let slot = self.handle(station, 26);
+            let peergame = self.handle(station, 28);
+            let human = !(self.ai_slot && peer_state >= 3);
+            let name = self.name_for(pid).to_string();
+            let messages = vec![
+                self.update_message(setup, 1, &self.player_data_stream(pid)),
+                self.update_message(
+                    slot,
+                    1,
+                    &self.slot_stream(gamemode, 1, peergame, setup, car, human, &name),
+                ),
+            ];
+            self.send_bundle(pid, &messages, now, out);
+        }
     }
 
     /// Hand our slot to the AI: republish our PlayerDOHandles with
@@ -2047,58 +2200,16 @@ impl FakeStation {
         log_info!(
             "Stand-in: handing PID {pid}'s slot to the AI (human byte cleared at peer state 7)"
         );
-        // Which AI drivers this race picks, predicted from the
-        // host's room-state seed and difficulty (see
-        // `predicted_ai_names`): if the slot became a genuine AI
-        // slot, these are its names (and liveries).
-        let (seed, difficulty) = {
-            let peer = self.peers.get(&pid).expect("peer");
-            (peer.room_seed, peer.difficulty)
-        };
-        if seed != 0 {
-            if let Some(difficulty) = difficulty {
-                // The pick bands candidates by rating distance from
-                // the players' cars, so a car change re-rolls it:
-                // use every peer's latest captured model (changes
-                // are followed until the start window, peer state 7).
-                let model_of = |bytes: &[u8]| -> Option<String> {
-                    let at = car_model_at(bytes)?;
-                    let end = bytes[at..]
-                        .iter()
-                        .position(|byte| *byte == 0)
-                        .map_or(bytes.len(), |pos| at + pos);
-                    std::str::from_utf8(&bytes[at..end])
-                        .ok()
-                        .map(str::to_string)
-                };
-                let mut cars: Vec<String> = Vec::new();
-                for peer in self.peers.values() {
-                    let model = peer
-                        .host_vehicle_ds2
-                        .as_deref()
-                        .and_then(model_of)
-                        .or_else(|| peer.host_vehicle_segment.as_deref().and_then(model_of));
-                    if let Some(model) = model {
-                        if !cars.contains(&model) {
-                            cars.push(model);
-                        }
-                    }
-                }
-                if cars.is_empty() {
-                    if let Some(model) = model_of(&self.vehicle_data_stream(pid)) {
-                        cars.push(model);
-                    }
-                }
-                let references: Vec<&str> = cars.iter().map(String::as_str).collect();
-                if let Some(names) = predicted_ai_names(&references, difficulty, seed) {
-                    log_info!(
-                        "Stand-in: predicted AI drivers (seed {seed}, difficulty {difficulty}, cars {}): {names}",
-                        cars.join("/")
-                    );
-                }
-            }
+        // Which AI drivers this race picks (see `ai_pick`): if the
+        // slot became a genuine AI slot, these are its names, cars
+        // and liveries.
+        if let Some(drivers) = self.ai_pick(pid) {
+            log_info!(
+                "Stand-in: predicted AI drivers: {}",
+                format_drivers(&drivers)
+            );
         }
-        let stream = self.slot_stream(gamemode, 1, peergame, setup, car, false);
+        let stream = self.slot_stream(gamemode, 1, peergame, setup, car, false, self.name_for(pid));
         self.send_bundle(pid, &[self.update_message(slot, 1, &stream)], now, out);
     }
 
@@ -2112,7 +2223,7 @@ impl FakeStation {
         let setup = self.handle(station, 25);
         let vehicle = self.vehicle_data_stream(pid);
         let mut messages = vec![
-            self.update_message(setup, 1, &self.player_data_stream()),
+            self.update_message(setup, 1, &self.player_data_stream(pid)),
             self.update_message(setup, 2, &vehicle),
         ];
         if self.ai_slot {
@@ -2123,7 +2234,7 @@ impl FakeStation {
             // livery, parked at the grid), seen 2026-12-12.
             let slot = self.handle(station, 26);
             let peergame = self.handle(station, 28);
-            let stream = self.slot_stream(0, 1, peergame, setup, 0, false);
+            let stream = self.slot_stream(0, 1, peergame, setup, 0, false, self.name_for(pid));
             messages.push(self.update_message(slot, 1, &stream));
         }
         self.peers.get_mut(&pid).expect("peer").vehicle_sent = Some(vehicle);
@@ -2561,7 +2672,15 @@ mod tests {
     #[test]
     fn slot_stream_layout() {
         let fake = FakeStation::new(1007, "Stand-in");
-        let stream = fake.slot_stream(0x0840_0201, 1, 0x0700_0201, 0x0640_0201, 0x0740_0201, true);
+        let stream = fake.slot_stream(
+            0x0840_0201,
+            1,
+            0x0700_0201,
+            0x0640_0201,
+            0x0740_0201,
+            true,
+            "Stand-in",
+        );
         assert_eq!(stream.len(), 35);
         assert_eq!(u32_at(&stream, 0), Some(0x0840_0201));
         assert_eq!(stream[4], 1);
@@ -2574,8 +2693,15 @@ mod tests {
         assert_eq!(message[40], 1);
         // The AI handover (`send_ai_slot_flip`) is the same stream
         // with only the human byte cleared.
-        let ai_stream =
-            fake.slot_stream(0x0840_0201, 1, 0x0700_0201, 0x0640_0201, 0x0740_0201, false);
+        let ai_stream = fake.slot_stream(
+            0x0840_0201,
+            1,
+            0x0700_0201,
+            0x0640_0201,
+            0x0740_0201,
+            false,
+            "Stand-in",
+        );
         assert_eq!(ai_stream.len(), 35);
         assert_eq!(&ai_stream[..34], &stream[..34]);
         assert_eq!(ai_stream[34], 0);
@@ -2596,6 +2722,37 @@ mod tests {
             )
         );
         assert_eq!(predicted_ai_names(&["Spaceship_01"], 0, 330), None);
+    }
+
+    #[test]
+    fn lobby_display_name_is_a_predicted_ai_driver() {
+        let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.ai_slot = true;
+        fake.want_peer(1000, None, String::new());
+        let mut ds2 = vec![2, 0, 0, 0];
+        ds2.extend_from_slice(b"Supercar_07\0");
+        ds2.resize(36, 0);
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.room_seed = 330;
+            peer.difficulty = Some(0);
+            peer.host_vehicle_ds2 = Some(ds2);
+        }
+        let mut out = Vec::new();
+        fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
+        let picked = crate::aidrivers::pick(&["Supercar_07"], 0, 330).expect("pick");
+        let expected = picked[(1000usize) % picked.len()].name;
+        assert_eq!(
+            fake.peers[&1000].display_name.as_deref(),
+            Some(expected),
+            "the lobby name is the picked driver at pid % picks"
+        );
+        assert_eq!(fake.name_for(1000), expected);
+        let stream = fake.player_data_stream(1000);
+        assert_eq!(&stream[12..12 + expected.len()], expected.as_bytes());
+        // Once set, a later call does not re-pick or resend.
+        fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
