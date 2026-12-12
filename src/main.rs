@@ -4,6 +4,7 @@ extern crate splitsecpclive_protocol;
 mod accounts;
 mod aidrivers;
 mod api;
+mod classes;
 mod fakestation;
 mod health;
 mod limits;

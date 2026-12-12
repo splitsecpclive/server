@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use crate::classes::*;
 use crate::prudp::{checksum_with, FLAG_ACK, FLAG_NEED_ACK, FLAG_RELIABLE};
 
 const SRC: u8 = 0x11;
@@ -56,36 +57,6 @@ const CARS_EVERY: Duration = Duration::from_millis(233);
 /// serves pooled stand-ins whose recorded host is another
 /// lobby's host.
 const INITIATE_AFTER: Duration = Duration::from_secs(4);
-
-/// NetZ DO class IDs (top 10 bits of a handle, `handle >> 22`),
-/// named from the retail executable's RTTI/DDL registrations
-/// (`Quazal::_DO_*`, `cATVNetDO*`). Framework IDs pinned from
-/// live instances in the running game 2026-12-13 (see
-/// docs/race-protocol.md); class 0's C++ name is unpinned (no
-/// live instances found - RootDO by role). Unused ones are
-/// defined for completeness (the stand-in does not send or
-/// handle them yet).
-pub(crate) const CLASS_ROOT_DO: u32 = 0;
-pub(crate) const CLASS_STATION: u32 = 3;
-#[allow(dead_code)]
-pub(crate) const CLASS_SESSION: u32 = 4;
-pub(crate) const CLASS_ID_GENERATOR: u32 = 5;
-pub(crate) const CLASS_PROMOTION_REFEREE: u32 = 6;
-pub(crate) const CLASS_SESSION_CLOCK: u32 = 18;
-pub(crate) const CLASS_LIVE_DO_STATION: u32 = 19;
-pub(crate) const CLASS_LIVE_DO_ROOM: u32 = 20;
-pub(crate) const CLASS_NET_CHAT_PARTICIPANT: u32 = 22;
-pub(crate) const CLASS_DO_MESSAGES: u32 = 23;
-pub(crate) const CLASS_GAME_SETUP: u32 = 24;
-pub(crate) const CLASS_PLAYER_SETUP: u32 = 25;
-pub(crate) const CLASS_PLAYER_DO_HANDLES: u32 = 26;
-pub(crate) const CLASS_ROOM_STATE: u32 = 27;
-pub(crate) const CLASS_PEER_GAME_STATE: u32 = 28;
-pub(crate) const CLASS_PLAYER_UPDATER: u32 = 29;
-pub(crate) const CLASS_PHYSICS_OBJECT_UPDATER: u32 = 30;
-#[allow(dead_code)]
-pub(crate) const CLASS_NEMESIS_TRUCK_UPDATER: u32 = 31;
-pub(crate) const CLASS_GAME_MODE_UPDATER: u32 = 33;
 
 /// The station handle a third station is given, in join order.
 const MY_STATION: u32 = (CLASS_STATION << 22) | 3;
