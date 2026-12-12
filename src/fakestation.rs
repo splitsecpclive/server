@@ -1194,6 +1194,29 @@ impl FakeStation {
     }
 
     fn send_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        // Station handles in the CONNECT payload (sorted min/max, as
+        // the host's CONNECT to a guest carries both): toward a
+        // non-host guest we know them from the room host's mapping
+        // (third_station / the host's own learned number) even
+        // though this session never learns them directly - sending
+        // zeroes there is what got our sessions dropped in lobby 97
+        // (zero station handles in CONNECT) and leaves the guest's
+        // per-station handler state uncreated. Toward the room host
+        // (or before any mapping) keep the previous behaviour.
+        let (a, b) = if self.room_host_pid.is_some_and(|host| host != pid) {
+            let my = self.resolve_my_station(pid);
+            let their = self.resolve_peer_station(pid, my);
+            log_info!("Stand-in: CONNECT stations for PID {pid}: ours={my:#x} theirs={their:#x}");
+            (my.min(their), my.max(their))
+        } else {
+            match self.peers.get(&pid) {
+                Some(peer) if peer.peer_station != 0 => (
+                    peer.peer_station.min(peer.my_station),
+                    peer.peer_station.max(peer.my_station),
+                ),
+                _ => (0, 0),
+            }
+        };
         let datagram = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if peer.my_connect_sent || !peer.my_syn_acked {
@@ -1202,14 +1225,6 @@ impl FakeStation {
             peer.my_connect_sent = true;
             log_info!("Stand-in: sending CONNECT to PID {pid}");
             let seq = peer.next_reliable();
-            let (a, b) = if peer.peer_station != 0 {
-                (
-                    peer.peer_station.min(peer.my_station),
-                    peer.peer_station.max(peer.my_station),
-                )
-            } else {
-                (0, 0)
-            };
             let mut payload = Vec::new();
             payload.extend_from_slice(&8u32.to_le_bytes());
             payload.extend_from_slice(&a.to_le_bytes());
@@ -1511,6 +1526,13 @@ impl FakeStation {
             0x10 => self.on_create(pid, message, now, out),
             0x02 if message.len() >= 6 => self.on_update(pid, message, now, out),
             0x0A if message.len() >= 21 => self.on_kind0_event(pid, message),
+            0x0D => {
+                // The peer's ack of our TYPE01 station mapping (the
+                // joiner's answer in a captured join, before the
+                // host's lobby objects): proof it processed the
+                // mapping + class-0 registrations without dying.
+                log_info!("Stand-in: PID {pid} acked our station mapping (0x0d)");
+            }
             _ => {}
         }
     }
