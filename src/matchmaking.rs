@@ -732,10 +732,13 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes the stand-in so a public lobby with two real players
-    /// presents a third to the game's automatic countdown. It leaves again when
-    /// a third real player joins, when the lobby stops being public, or at the
-    /// launch.
+    /// Adds or removes the stand-in so a public lobby with one or two real
+    /// players presents another participant to the game's automatic
+    /// countdown (with two real players, a third). It joins as soon as the
+    /// lobby is created, so the host alone can already reach it as a peer
+    /// station and a failure there shows before a second game joins. It
+    /// leaves again when a third real player joins or when the lobby stops
+    /// being public.
     fn refresh_standin(&mut self, id: u32) {
         let Some(standin) = self.standin.clone() else {
             return;
@@ -752,7 +755,7 @@ impl Matchmaking {
                 .collect();
             let has = gathering.participants.len() != real.len();
             let room = gathering.max == 0 || (real.len() as u16) < gathering.max;
-            let need = gathering.is_public() == Some(true) && real.len() == 2 && room;
+            let need = gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) && room;
             let at = gathering
                 .participants
                 .iter()
@@ -1471,6 +1474,22 @@ mod tests {
         assert!(!notices
             .iter()
             .any(|notice| notice.kind == NOTIFY_LEAVE && notice.source == STANDIN_PID));
+    }
+
+    #[test]
+    fn the_standin_joins_a_public_lobby_as_soon_as_it_is_created() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
+        let notices = lobby.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].to, 1000);
+        assert_eq!(notices[0].kind, NOTIFY_JOIN);
+        assert_eq!(notices[0].source, STANDIN_PID);
     }
 
     #[test]
