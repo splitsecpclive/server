@@ -706,7 +706,10 @@ listing), it must, per real station:
   stream with the model token swapped; all table models are
   11 chars), recomputed — with the name — whenever a car
   change re-rolls the pick, so host mirroring cannot override
-  the AI selection in this mode;
+  the AI selection in this mode. Its racing number byte is the
+  picked driver's number (table numbers are 1–92), 99 before a
+  pick is known — not 255, which plates as 55 (mod 100) on the
+  car and reads as −1 in signed fields;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
