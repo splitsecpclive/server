@@ -1854,14 +1854,19 @@ impl FakeStation {
             });
             let ticks = (peer.clock(now) & 0x7FFF) as u16;
             state[18..20].copy_from_slice(&ticks.to_le_bytes());
-            // Park the car well off the track: with node 0xFFFF the
-            // position is absolute, and the captured grid state's
-            // zero position renders at the world origin, on the
-            // track, as a visible obstacle. Far-off coordinates
-            // render nowhere near it instead.
+            // Park the car well off the track. The captured grid
+            // state's zero position rendered at the world origin,
+            // on the track, as a visible obstacle. Node 0xFFFF
+            // made the game ignore the position entirely (the car
+            // stayed at its setup grid placement while decoders
+            // plotted the far-off coordinates), so use node 0 with
+            // the same far relative offset: world position is the
+            // node origin plus this offset, far from any track.
             state[0..2].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
             state[2..4].copy_from_slice(&f16_bits(-5_000.0).to_le_bytes());
             state[4..6].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
+            state[21] = 0;
+            state[22] = 0;
             // Parked updates go out on our own car handle, as a
             // real owner's do (match 268), not on the host's copy.
             (vec![peer.own_car], state)
