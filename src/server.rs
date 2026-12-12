@@ -677,6 +677,9 @@ impl Server {
     }
 
     fn send_notices(&mut self) {
+        // Delayed stand-in top-ups whose time has come (they
+        // generate JOIN notices, flushed just below).
+        self.lobbies().refresh_due_standins(Instant::now());
         let notices = self.lobbies().take_notices();
         if !self.config.notifications {
             return;

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
 use crate::metrics;
@@ -218,6 +219,20 @@ pub struct Matchmaking {
     standin_account_base: String,
     /// Display-name base for allocated stand-ins (may be empty).
     standin_display_base: String,
+    /// How long after a public lobby is created its stand-in
+    /// top-up waits (`SPLITSECPC_STANDIN_DELAY_SECS`, default
+    /// 12 s when the pool is configured, 0 = immediate): a real
+    /// guest joining during the countdown cannot sync with the
+    /// host (seen live 2026-12-12: the host does not complete a
+    /// new station's join while its countdown runs, and the
+    /// guest times out at ~6.5 s), but joining during WAITING
+    /// syncs promptly. Delaying the top-up keeps the lobby in
+    /// WAITING long enough for a late guest to arrive and sync
+    /// first; the stand-ins then join as joiners toward it -
+    /// the direction that works.
+    standin_delay: Duration,
+    /// Lobby ID to when its delayed stand-in top-up falls due.
+    standin_due: HashMap<u32, Instant>,
 }
 
 #[derive(Clone)]
@@ -327,6 +342,30 @@ impl Matchmaking {
         self.standin_account_base = account_base.to_string();
         self.standin_display_base = display_base.to_string();
         self.standin_peer = true;
+        // Delayed top-up (see the `standin_delay` field):
+        // SPLITSECPC_STANDIN_DELAY_SECS, default 12, 0 = immediate.
+        self.standin_delay = Duration::from_secs(
+            std::env::var("SPLITSECPC_STANDIN_DELAY_SECS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(12),
+        );
+    }
+
+    /// Runs any delayed stand-in top-ups whose time has come.
+    /// Called from the secure server's tick (via `send_notices`'s
+    /// path), so JOIN notices from a top-up flush at once.
+    pub fn refresh_due_standins(&mut self, now: Instant) {
+        let due: Vec<u32> = self
+            .standin_due
+            .iter()
+            .filter(|(_, at)| now >= **at)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.standin_due.remove(&id);
+            self.refresh_standin(id);
+        }
     }
 
     /// Creates one more pooled stand-in station (account plus the tunnel
@@ -730,6 +769,7 @@ impl Matchmaking {
         let Some(gathering) = self.gatherings.remove(&id) else {
             return;
         };
+        self.standin_due.remove(&id);
         self.invitations.retain(|i| i.gathering != id);
         for pid in gathering.participants {
             if pid != gathering.owner {
@@ -950,9 +990,23 @@ impl Matchmaking {
                 .map_or(0, |index| index + 1);
             (gathering.host, at, desired, present, real, free)
         };
+        let need = desired.saturating_sub(present.len());
+        // Delayed top-up (see the `standin_delay` field): until
+        // the due time passes, add nobody - the lobby stays in
+        // WAITING so a real guest can join and sync with the
+        // host first. `refresh_due_standins` re-runs this when
+        // the due time passes. (Nothing can need removing
+        // before then: no stand-in has been added yet.)
+        if need > 0
+            && self
+                .standin_due
+                .get(&id)
+                .is_some_and(|due| Instant::now() < *due)
+        {
+            return;
+        }
         // Add the missing stand-ins right after the host, in pool order,
         // allocating new ones if the free ones run out.
-        let need = desired.saturating_sub(present.len());
         let mut additions: Vec<Standin> = free.iter().take(need).cloned().collect();
         while additions.len() < need {
             match self.alloc_standin() {
@@ -1206,6 +1260,14 @@ impl Matchmaking {
                 }
                 self.last_id += 1;
                 (gathering.id, gathering.owner, gathering.host) = (self.last_id, pid, pid);
+                // Delayed top-up (see the `standin_delay` field):
+                // a public lobby's stand-ins arrive only after
+                // the delay, so a real guest can join during
+                // WAITING and sync with the host first.
+                if !self.standin_delay.is_zero() && gathering.is_public() == Some(true) {
+                    self.standin_due
+                        .insert(self.last_id, Instant::now() + self.standin_delay);
+                }
                 self.gatherings.insert(self.last_id, gathering);
                 self.refresh_standin(self.last_id);
                 Writer::default().u32(self.last_id).0
@@ -1772,6 +1834,27 @@ mod tests {
         assert!(notices.iter().any(|notice| notice.to == 1000
             && notice.kind == NOTIFY_JOIN
             && notice.source == STANDIN_PID));
+    }
+
+    #[test]
+    fn the_standin_topup_can_be_delayed() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby.standin_delay = Duration::from_secs(60);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby
+            .standin_due
+            .insert(1, Instant::now() + lobby.standin_delay);
+
+        // Not yet due: nobody is added (the lobby stays in
+        // WAITING so a real guest can sync with the host first).
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+
+        // Due: the top-up runs.
+        lobby.refresh_due_standins(Instant::now() + Duration::from_secs(61));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
     }
 
     #[test]
