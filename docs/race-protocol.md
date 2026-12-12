@@ -681,7 +681,14 @@ listing), it must, per real station:
   moderate drop (y −300 m relative to that node) — whether the
   game accepts that drop for a human slot is being verified
   live. A rematch re-syncs from scratch when the host opens its
-  session again;
+  session again. With `SPLITSECPC_STANDIN_AI=1` (experiment,
+  2026-12-12) the stand-in instead clears the slot's human byte
+  (`mIsHumanPlayer`, the last byte of its class-26 dataset) at
+  peer state 7 — the update a host relays when a player quits
+  and the slot is remapped onto an AI driver, `mStartedAsHuman`
+  staying set — and skips the parked updates; whether placement
+  then assigns an AI driver (livery, driving off) is being
+  verified live;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).

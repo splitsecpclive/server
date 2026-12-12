@@ -498,6 +498,13 @@ pub struct FakeStation {
     /// initiate anyway (a pooled stand-in's recorded host may be
     /// another lobby's). Reset by `clear_peers`.
     host_pid: Option<u32>,
+    /// `SPLITSECPC_STANDIN_AI=1`: after the owner bundle has
+    /// registered our human slot, clear its human byte at peer
+    /// state 7 so the host remaps the slot onto an AI driver —
+    /// as it does for a player who quits mid-race — instead of
+    /// leaving our car parked on the grid with a default livery.
+    /// Experiment (2026-12-12), off by default.
+    ai_slot: bool,
 }
 
 impl FakeStation {
@@ -508,6 +515,7 @@ impl FakeStation {
             peers: HashMap::new(),
             order: Vec::new(),
             host_pid: None,
+            ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
         }
     }
 
@@ -1876,6 +1884,11 @@ impl FakeStation {
                     // setup bundle follows if the host has finalized
                     // our slot (match 268).
                     self.maybe_send_own_setup(pid, now, out);
+                    if value == 7 && self.ai_slot {
+                        // Ready: gate and slot population are done,
+                        // so hand the slot to the AI (see `ai_slot`).
+                        self.send_ai_slot_flip(pid, now, out);
+                    }
                     if value == 9 {
                         // After the echo above: quitting resets the
                         // peer, which the echo bundle still needs.
@@ -1968,6 +1981,34 @@ impl FakeStation {
         }
     }
 
+    /// Hand our slot to the AI: republish our PlayerDOHandles with
+    /// the human byte cleared (`mIsHumanPlayer`), everything else
+    /// exactly as the owner bundle sent it. This is the update a
+    /// host relays when a player quits mid-race and the slot is
+    /// remapped onto an AI driver (`mStartedAsHumanPlayer` stays
+    /// set, so the countdown gate — already passed — and slot
+    /// population are unaffected). Sent at peer state 7, after
+    /// the owner bundle registered the slot and the host
+    /// populated the AI slots.
+    fn send_ai_slot_flip(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let station = self.station_of(pid);
+        let slot = self.handle(station, 26);
+        let peergame = self.handle(station, 28);
+        let setup = self.handle(station, 25);
+        let (gamemode, car) = {
+            let peer = self.peers.get(&pid).expect("peer");
+            (peer.own_gamemode, peer.own_car)
+        };
+        if gamemode == 0 || car == 0 {
+            return;
+        }
+        log_info!(
+            "Stand-in: handing PID {pid}'s slot to the AI (human byte cleared at peer state 7)"
+        );
+        let stream = self.slot_stream(gamemode, 1, peergame, setup, car, false);
+        self.send_bundle(pid, &[self.update_message(slot, 1, &stream)], now, out);
+    }
+
     /// Peer state reached race setup: refresh our player and vehicle
     /// data, as a real guest does at peer state 3 (match 268). The
     /// host then creates its copies of our car and game-mode objects
@@ -2029,8 +2070,12 @@ impl FakeStation {
             // on this session: a burst, since these are unreliable
             // and the DELETE/DISCONNECT right behind them would
             // otherwise leave the mesh at its grid position.
-            for _ in 0..3 {
-                self.car_updates(target, now, out);
+            // (Skipped when the slot was handed to the AI: the
+            // host's takeover, triggered by leaving, owns it then.)
+            if !self.ai_slot {
+                for _ in 0..3 {
+                    self.car_updates(target, now, out);
+                }
             }
             let station = self.station_of(target);
             let peergame = self.handle(station, 28);
@@ -2306,10 +2351,12 @@ impl FakeStation {
             // (peer state 6) and while racing, so the car is
             // already under the track before the race loads and
             // stays there; `start_race` quits the session at
-            // peer state 9.
+            // peer state 9. Skipped when the slot is handed to
+            // the AI (`ai_slot`), so any takeover is the host's.
             let cars_due = {
                 let peer = &self.peers[&pid];
-                (peer.racing || peer.own_setup_sent)
+                !self.ai_slot
+                    && (peer.racing || peer.own_setup_sent)
                     && peer.own_car != 0
                     && now.duration_since(peer.last_cars) >= CARS_EVERY
             };
@@ -2420,6 +2467,13 @@ mod tests {
         assert_eq!(message.len(), 41);
         assert_eq!(u32_at(&message, 36), Some(0x0740_0201));
         assert_eq!(message[40], 1);
+        // The AI handover (`send_ai_slot_flip`) is the same stream
+        // with only the human byte cleared.
+        let ai_stream =
+            fake.slot_stream(0x0840_0201, 1, 0x0700_0201, 0x0640_0201, 0x0740_0201, false);
+        assert_eq!(ai_stream.len(), 35);
+        assert_eq!(&ai_stream[..34], &stream[..34]);
+        assert_eq!(ai_stream[34], 0);
     }
 
     #[test]
