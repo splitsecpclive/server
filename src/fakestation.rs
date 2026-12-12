@@ -1710,9 +1710,6 @@ impl FakeStation {
                     if value >= 3 && previous < 3 {
                         self.setup_race(pid, now, out);
                     }
-                    if value == 9 {
-                        self.start_race(pid, now, out);
-                    }
                     // Step our own peer state along with the peer's.
                     let peergame = self.handle(self.station_of(pid), 28);
                     let update = self.update_message(peergame, 1, &[value]);
@@ -1721,6 +1718,11 @@ impl FakeStation {
                     // setup bundle follows if the host has finalized
                     // our slot (match 268).
                     self.maybe_send_own_setup(pid, now, out);
+                    if value == 9 {
+                        // After the echo above: quitting resets the
+                        // peer, which the echo bundle still needs.
+                        self.start_race(pid, now, out);
+                    }
                 }
             }
             27 => {
@@ -1795,11 +1797,41 @@ impl FakeStation {
         self.send_bundle(pid, &messages, now, out);
     }
 
-    /// Peer state reached racing. A real owner sends nothing here
-    /// (match 268): the host sends the placed event and the room
-    /// state; the owner's parked car updates follow from `tick` on
-    /// its own car handle.
-    fn start_race(&mut self, _pid: u32, _now: Instant, _out: &mut Vec<Out>) {}
+    /// Peer state reached racing (9): the race is loaded and our
+    /// cars are placed on the grid. They must not stay there as
+    /// obstacles: far-off parked positions were ignored by the
+    /// game (node 0xFFFF) or rejected (node 0, huge offset), both
+    /// seen 2026-12-12. So quit the session now, as a leaving
+    /// station does (DISCONNECT; docs/race-protocol.md), and drop
+    /// our state for this peer. The tunnel port stays open, and a
+    /// rematch re-syncs from scratch when the host opens its
+    /// session again. Called after the peer-state 9 echo, which
+    /// still needs the live session.
+    fn start_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let datagram = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if peer.my_id == 0 || peer.peer_sig == [0; 4] {
+                return;
+            }
+            log_info!("Stand-in: quitting session to PID {pid} at race load");
+            let seq = peer.next_reliable();
+            encode_packet(
+                DISCONNECT,
+                FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                peer.my_id,
+                peer.peer_sig,
+                seq,
+                [0; 4],
+                0,
+                &[],
+            )
+        };
+        out.push((pid, datagram));
+        let addr = self.peers[&pid].addr;
+        let mut fresh = Peer::new(now);
+        fresh.addr = addr;
+        self.peers.insert(pid, fresh);
+    }
 
     /// A station clock pulse: an RMC call on the SessionClock object
     /// (target `0x04800003`). The method ID is fixed by the class
