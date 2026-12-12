@@ -260,6 +260,11 @@ struct Peer {
     event_target: u32,
     creates_sent: bool,
     kind0_sent: bool,
+    /// Host answers to our kind-0 events (one UPDATE per class-5 object);
+    /// our own objects go out only once they are all in, as a captured
+    /// joiner's do.
+    kind0_answers: usize,
+    kind0_at: Option<Instant>,
     peer_state: u8,
     clock_base: Option<(u32, Instant)>,
     room_slots: [u32; 8],
@@ -314,6 +319,8 @@ impl Peer {
             event_target: 0,
             creates_sent: false,
             kind0_sent: false,
+            kind0_answers: 0,
+            kind0_at: None,
             peer_state: 0,
             clock_base: None,
             room_slots: [0; 8],
@@ -1060,6 +1067,7 @@ impl FakeStation {
             {
                 let peer = self.peers.get_mut(&pid).expect("peer");
                 peer.kind0_sent = true;
+                peer.kind0_at = Some(now);
                 for handle in targets {
                     let counter = peer.next_counter();
                     let mut m = vec![
@@ -1079,7 +1087,11 @@ impl FakeStation {
             }
             self.send_bundle(pid, &messages, now, out);
         }
-        self.send_own_objects(pid, now, out);
+        // Our own objects follow once the host has answered every kind-0
+        // event (on_update counts them; the tick fallback covers a peer
+        // that never answers). Sending them with the events, as we did in
+        // match 201, leaves the host at syncing: it never creates its own
+        // objects, which in captures follows our slot update.
     }
 
     fn handle(&self, class: u32) -> u32 {
@@ -1244,6 +1256,24 @@ impl FakeStation {
         let class = handle >> 22;
         let dataset = message[5];
         let stream = &message[6..];
+        if class == 5 {
+            // One of the host's answers to our kind-0 events. When they are
+            // all in, send our own objects (the captured order).
+            let ready = {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                if peer.kind0_sent && !peer.creates_sent {
+                    peer.kind0_answers += 1;
+                }
+                peer.kind0_sent
+                    && !peer.creates_sent
+                    && !peer.class5.is_empty()
+                    && peer.kind0_answers >= peer.class5.len()
+            };
+            if ready {
+                self.send_own_objects(pid, now, out);
+                return;
+            }
+        }
         match class {
             28 => {
                 let value = stream.first().copied().unwrap_or(0);
@@ -1552,11 +1582,18 @@ impl FakeStation {
                 }
                 self.car_updates(pid, now, &mut out);
             }
-            // Fallback for a non-host peer: our objects go out once its
-            // session is up and it has sent some of its own.
+            // Fallback: our objects go out if the kind-0 answers never
+            // complete (or never start) - after a grace period, so the
+            // usual path (on_update) wins.
             let fallback = {
                 let peer = &self.peers[&pid];
-                !peer.creates_sent && peer.peer_connected && peer.objects.len() > 4
+                !peer.creates_sent
+                    && peer.peer_connected
+                    && peer.objects.len() > 4
+                    && match peer.kind0_at {
+                        Some(at) => now.duration_since(at) >= Duration::from_secs(3),
+                        None => now.duration_since(peer.created) >= Duration::from_secs(10),
+                    }
             };
             if fallback {
                 self.send_own_objects(pid, now, &mut out);
