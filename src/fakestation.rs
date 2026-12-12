@@ -1025,9 +1025,19 @@ impl FakeStation {
         }
     }
 
-    /// The host's lobby objects have arrived: kind-0 events to its class-5
-    /// objects, then our own objects.
+    /// The host's lobby objects have arrived: a burst of clock packets
+    /// (as a captured joiner sends at this point, before its kind-0
+    /// events), then kind-0 events to its class-5 objects, then our own
+    /// objects.
     fn after_lobby_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            peer.last_clock = now;
+        }
+        for _ in 0..5 {
+            let packet = self.clock_packet(pid, now);
+            self.send_unreliable(pid, &packet, out);
+        }
         let targets = {
             let peer = self.peers.get(&pid).expect("peer");
             if peer.kind0_sent {
@@ -1120,41 +1130,43 @@ impl FakeStation {
         let player_stream = self.player_data_stream();
         let vehicle_stream = self.vehicle_data_stream();
         let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
-        let mut creates = Vec::new();
-        creates.push(self.create_message(pid, peergame, &[0]));
-        creates.push(self.create_message(pid, class22, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        // Captured order (match 171): station datasets first, then our
+        // creates with the player-setup datasets right after its create,
+        // all in one bundle; then the slot and peer-state updates.
         let mut blob19 = vec![0, 0, 0, 0, 1];
         blob19.resize(37, 0);
-        creates.push(self.create_message(pid, class19, &blob19));
-        // Player setup: both datasets in the create blob, each with its
-        // dataset byte (the second byte is part of the stream here).
         let mut blob25 = player_stream.clone();
         blob25.push(2);
         blob25.extend_from_slice(&vehicle_stream);
-        creates.push(self.create_message(pid, setup, &blob25));
-        creates.push(self.create_message(pid, slot, &slot_stream));
-        let updates = vec![
+        let first = vec![
             self.update_message(MY_STATION, 1, &station_stream),
             self.update_message(MY_STATION, 4, &[3, 0]),
-            self.update_message(slot, 1, &slot_stream),
-            self.update_message(peergame, 1, &[2]),
+            self.create_message(pid, peergame, &[0]),
+            self.create_message(pid, class22, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            self.create_message(pid, class19, &blob19),
+            self.create_message(pid, setup, &blob25),
             self.update_message(setup, 1, &player_stream),
             self.update_message(setup, 2, &vehicle_stream),
+            self.create_message(pid, slot, &slot_stream),
+        ];
+        let second = vec![
+            self.update_message(slot, 1, &slot_stream),
+            self.update_message(peergame, 1, &[2]),
         ];
         if let Some(peer) = self.peers.get_mut(&pid) {
             peer.creates_sent = true;
         }
-        self.send_bundle(pid, &creates, now, out);
-        self.send_bundle(pid, &updates, now, out);
+        self.send_bundle(pid, &first, now, out);
+        self.send_bundle(pid, &second, now, out);
     }
 
     fn station_stream(&self, peer: &Peer) -> Vec<u8> {
+        // As captured (match 155/171): the tunnel address with sid=1 first,
+        // then the plain address twice (a real game's other interfaces are
+        // unreachable placeholders here; the session runs over the tunnel
+        // port in the first). No RVCID tags in this dataset.
         let base = self.announce_url(peer);
-        let urls = [
-            format!("{base};sid=1"),
-            format!("{base};RVCID={}", self.pid),
-            format!("{base};sid=15;type=3;RVCID={}", self.pid),
-        ];
+        let urls = [format!("{base};sid=1"), base.clone(), base];
         let mut stream = vec![1u8];
         for url in &urls {
             stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
