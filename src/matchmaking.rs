@@ -1044,13 +1044,11 @@ impl Matchmaking {
         {
             self.stations.remove(&standin.pid);
             self.names.remove(&standin.pid);
-            // Free its tunnel ports and fake-station state at once, as for
-            // a gone player: otherwise the remaining games wait out a
-            // timeout on sessions with a station that is no longer in the
-            // lobby (leaving a lobby with stand-ins took noticeably long).
-            if let Some(tunnel) = &mut self.race_tunnel {
-                tunnel.forget(standin.pid);
-            }
+            // Its tunnel ports stay open: a real player who displaced it
+            // still probes the address it was given, and freeing the port
+            // at once made that probe time out and the joiner abandon the
+            // lobby. The fake station clears its session state when the
+            // peer disconnects, which is what keeps lobby leave fast.
         }
     }
 

@@ -444,6 +444,22 @@ impl FakeStation {
     /// peer was given for the stand-in, announced back to it.
     pub fn want_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
         let now = Instant::now();
+        // A stand-in reallocated to a different pair (its announce URL is
+        // per-pair) must not carry the previous session's state into the
+        // new one. Within one allocation the URL repeats, so this does
+        // not reset a live session.
+        let stale = {
+            let peer = self.peer_mut(pid, now);
+            peer.creates_sent && !url.is_empty() && peer.announce_url != url
+        };
+        if stale {
+            let mut fresh = Peer::new(now);
+            fresh.addr = addr;
+            fresh.want = true;
+            fresh.announce_url = url.clone();
+            self.peers.insert(pid, fresh);
+            return;
+        }
         let peer = self.peer_mut(pid, now);
         peer.want = true;
         if addr.is_some() {
@@ -655,18 +671,30 @@ impl FakeStation {
                 }
             }
             DISCONNECT if packet.flags & FLAG_RELIABLE != 0 && packet.flags & FLAG_ACK == 0 => {
-                let peer = &self.peers[&pid];
+                let (my_id, peer_sig) = {
+                    let peer = &self.peers[&pid];
+                    (peer.my_id, peer.peer_sig)
+                };
                 let ack = encode_packet(
                     DISCONNECT,
                     FLAG_ACK | FLAG_HAS_SIZE,
-                    peer.my_id,
-                    peer.peer_sig,
+                    my_id,
+                    peer_sig,
                     packet.sequence,
                     [0; 4],
                     0,
                     &[],
                 );
                 out.push((pid, ack));
+                // The session is over: drop all state for this peer so we
+                // stop pinging/clocking it (a game leaving a lobby waits
+                // on its stations otherwise) and a later allocation to the
+                // same peer starts from a clean session. The tunnel port
+                // stays open so probes to the stand-in still get answers.
+                let addr = self.peers[&pid].addr;
+                let mut fresh = Peer::new(now);
+                fresh.addr = addr;
+                self.peers.insert(pid, fresh);
             }
             _ => {}
         }
