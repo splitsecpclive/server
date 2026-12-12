@@ -1867,7 +1867,11 @@ impl FakeStation {
             counter
         };
         msg[1..5].copy_from_slice(&counter.to_le_bytes());
-        let handle = self.handle_idx(peer_station, 0, 1);
+        // Class-0 handles carry the station number in bits 16-21,
+        // not bits 8-15 as other classes do (host->guest sub3 is
+        // 0x00020001 for station 2). Encoding it in bits 8-15
+        // (station 0 there) crashed the guest on 2026-12-13.
+        let handle = ((peer_station & 0x3F) << 16) | 1;
         msg[9..13].copy_from_slice(&handle.to_le_bytes());
         msg[15..19].copy_from_slice(&(0x00C0_0000 | my_station).to_le_bytes());
         msg[19] = (peer_station & 0xFF) as u8;
@@ -1906,7 +1910,8 @@ impl FakeStation {
             counter
         };
         msg[1..5].copy_from_slice(&counter.to_le_bytes());
-        let handle = self.handle_idx(my_station, 0, 1);
+        // Class-0 handles: station in bits 16-21 (see sub3 clone).
+        let handle = ((my_station & 0x3F) << 16) | 1;
         msg[9..13].copy_from_slice(&handle.to_le_bytes());
         msg[15..19].copy_from_slice(&(0x00C0_0000 | peer_station).to_le_bytes());
         msg[19] = (peer_station & 0xFF) as u8;
@@ -3163,6 +3168,9 @@ mod tests {
                 0x00
             ]
         );
+        // Class-0 handles carry the station in bits 16-21.
+        assert_eq!(((2 & 0x3F) << 16) | 1, 0x0002_0001);
+        assert_eq!(((3 & 0x3F) << 16) | 1, 0x0003_0001);
         // The table covers exactly the captured index set.
         assert_eq!(CLS5_OBJECTS.len(), 21);
         assert_eq!(CLS5_OBJECTS[0].0, 0x02);
