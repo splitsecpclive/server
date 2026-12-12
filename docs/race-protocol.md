@@ -701,7 +701,12 @@ listing), it must, per real station:
   seed, difficulty and car model are captured from the host's
   join-time creates (room-state stamp at create-stream offset
   0) — so the lobby list shows a picked AI candidate name
-  instead of the account name;
+  instead of the account name. Its published vehicle data is
+  likewise the picked driver's own car (the captured host
+  stream with the model token swapped; all table models are
+  11 chars), recomputed — with the name — whenever a car
+  change re-rolls the pick, so host mirroring cannot override
+  the AI selection in this mode;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).

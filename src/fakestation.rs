@@ -121,6 +121,35 @@ fn model_string(bytes: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `template` (a captured or synthesized vehicle stream) with its
+/// model token replaced by `model`. Table models are all 11 chars
+/// like the captured one, so this is an in-place swap keeping the
+/// settings bytes; the longer-model rebuild is a safety net.
+fn with_model(template: &[u8], model: &str) -> Vec<u8> {
+    let mut out = template.to_vec();
+    if let Some(at) = car_model_at(&out) {
+        let old_end = out[at..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map_or(out.len(), |pos| at + pos);
+        let copy_len = model.len().min(old_end - at);
+        out[at..at + copy_len].copy_from_slice(&model.as_bytes()[..copy_len]);
+        for byte in &mut out[at + copy_len..old_end] {
+            *byte = 0;
+        }
+        if model.len() > old_end - at {
+            let mut rebuilt = out[..at].to_vec();
+            rebuilt.extend_from_slice(model.as_bytes());
+            rebuilt.push(0);
+            rebuilt.extend_from_slice(&out[old_end + 1..]);
+            rebuilt.resize(36, 0);
+            rebuilt.truncate(36);
+            return rebuilt;
+        }
+    }
+    out
+}
+
 /// Picked AI drivers as `NAME #number car`, in car-number order.
 fn format_drivers(drivers: &[&crate::aidrivers::Driver]) -> String {
     drivers
@@ -359,8 +388,8 @@ struct Peer {
     difficulty: Option<u8>,
     /// The predicted AI driver's name to publish in our player data
     /// and slot instead of the account name (`ai_slot` only), so
-    /// the lobby list shows a picked AI candidate. Set once per
-    /// session, when seed, difficulty and a car model are known.
+    /// the lobby list shows a picked AI candidate. Updated whenever
+    /// the pick changes (first prediction, or a car-change re-roll).
     display_name: Option<String>,
     /// Race setup, the owner's part (match 268): the host creates our
     /// game-mode and car objects for our slot, and the owner then
@@ -1708,11 +1737,39 @@ impl FakeStation {
         )
     }
 
-    /// Our vehicle dataset (class 25, ds2): the resolved capture
-    /// verbatim, so the stand-in always carries the host's car —
-    /// model, settings and rating word alike. The synthesized
-    /// Musclecar_01 stream is only the fallback before a capture.
+    /// The picked AI driver this stand-in presents as (`ai_slot`
+    /// only): the pick recomputed from the current seed, difficulty
+    /// and peers' car models, at our own PID's index. None until
+    /// all three inputs are captured.
+    fn ai_driver(&self, pid: u32) -> Option<crate::aidrivers::Driver> {
+        let drivers = self.ai_pick(pid)?;
+        let index = (self.pid as usize) % drivers.len();
+        drivers.get(index).map(|driver| (*driver).clone())
+    }
+
+    /// Our vehicle dataset (class 25, ds2). In AI mode (`ai_slot`)
+    /// always the picked driver's own car — the resolved capture
+    /// as settings template with the model token swapped — so host
+    /// mirroring can never override the AI selection; the capture
+    /// still feeds the pick (a host car change re-rolls it, and
+    /// `maybe_send_vehicle_update` then resends). Otherwise the
+    /// resolved capture verbatim, so the stand-in carries the
+    /// host's car. The synthesized Musclecar_01 stream is only the
+    /// fallback before a capture.
     fn vehicle_data_stream(&self, pid: u32) -> Vec<u8> {
+        if self.ai_slot {
+            if let Some(driver) = self.ai_driver(pid) {
+                let (ds2, segment) = self.resolved_vehicle(pid);
+                let template = ds2.or(segment).unwrap_or_else(|| {
+                    let mut stream = vec![2, 0, 0, 0];
+                    stream.extend_from_slice(b"Musclecar_01\0");
+                    stream.resize(32, 0);
+                    stream.extend_from_slice(&41u32.to_le_bytes());
+                    stream
+                });
+                return with_model(&template, driver.car);
+            }
+        }
         let (ds2, segment) = self.resolved_vehicle(pid);
         if let Some(stream) = ds2 {
             return stream;
@@ -1729,9 +1786,24 @@ impl FakeStation {
 
     /// The vehicle segment of our class-25 create blob, in its
     /// create form (`[2, 0, 0, 0]`, model, settings text, rating
-    /// word): the resolved capture verbatim when we have one,
-    /// else the dataset form, else the synthesized fallback.
+    /// word): in AI mode the picked driver's car (see
+    /// `vehicle_data_stream`), else the resolved capture verbatim
+    /// when we have one, else the dataset form, else the
+    /// synthesized fallback.
     fn vehicle_segment_stream(&self, pid: u32) -> Vec<u8> {
+        if self.ai_slot {
+            if let Some(driver) = self.ai_driver(pid) {
+                let (ds2, segment) = self.resolved_vehicle(pid);
+                let template = segment.or(ds2).unwrap_or_else(|| {
+                    let mut segment = vec![2, 0, 0, 0];
+                    segment.extend_from_slice(b"Musclecar_01\0");
+                    segment.extend_from_slice(b"0|GAME_TYPE=1|G");
+                    segment.extend_from_slice(&[0xB1, 0, 0, 0]);
+                    segment
+                });
+                return with_model(&template, driver.car);
+            }
+        }
         let (ds2, segment) = self.resolved_vehicle(pid);
         if let Some(segment) = segment {
             return segment;
@@ -2123,38 +2195,44 @@ impl FakeStation {
     /// Once seed, difficulty and a car model are all known (`ai_slot`
     /// only), publish a picked AI driver's name as ours in the
     /// player data and slot, so the lobby list shows it during the
-    /// countdown. Which driver: pool PIDs are allocated
-    /// consecutively, so our own `pid % picks` gives consecutive
-    /// stand-ins consecutive picked drivers (the host's own
-    /// assignment, if
-    /// the slot becomes a genuine AI slot, is separate). If our
-    /// objects already went out under the account name, resend
-    /// player data and slot with the new name (human byte as the
-    /// phase requires: set in the lobby, cleared from setup on).
+    /// countdown, and publish that driver's own car as our vehicle
+    /// data (see `vehicle_data_stream`). Which driver: pool PIDs
+    /// are allocated consecutively, so our own `pid % picks` gives
+    /// consecutive stand-ins consecutive picked drivers (the host's
+    /// own assignment, if the slot becomes a genuine AI slot, is
+    /// separate). Re-evaluated on every capture: a car change
+    /// re-rolls the pick, and name/car resend together (human byte
+    /// as the phase requires: set in the lobby, cleared from
+    /// setup on).
     fn maybe_predict_display_name(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        if !self.ai_slot || self.peers[&pid].display_name.is_some() {
+        if !self.ai_slot {
             return;
         }
-        let Some(drivers) = self.ai_pick(pid) else {
+        let Some(driver) = self.ai_driver(pid) else {
             return;
         };
-        if drivers.is_empty() {
-            return;
+        let vehicle = self.vehicle_data_stream(pid);
+        {
+            let peer = &self.peers[&pid];
+            if peer.display_name.as_deref() == Some(driver.name)
+                && peer.vehicle_sent.as_deref() == Some(&vehicle[..])
+            {
+                return;
+            }
         }
-        // Index by our own account PID, not the peer's: both
-        // stand-ins share the host as peer, so the peer's PID gave
-        // every stand-in the same driver (two HAYTONs, 2026-12-12).
-        let driver = &drivers[(self.pid as usize) % drivers.len()];
-        let name = driver.name.to_string();
         log_info!(
-            "Stand-in: lobby name for stand-in {} (to PID {pid}) will be {name} (#{}, {})",
+            "Stand-in: lobby name for stand-in {} (to PID {pid}) will be {} (#{}, {})",
             self.pid,
+            driver.name,
             driver.number,
             driver.car
         );
         let (creates_sent, gamemode, car, peer_state) = {
             let peer = self.peers.get_mut(&pid).expect("peer");
-            peer.display_name = Some(name);
+            peer.display_name = Some(driver.name.to_string());
+            if peer.creates_sent {
+                peer.vehicle_sent = Some(vehicle.clone());
+            }
             (
                 peer.creates_sent,
                 peer.own_gamemode,
@@ -2163,6 +2241,10 @@ impl FakeStation {
             )
         };
         if creates_sent {
+            // Name and car changed together (first prediction, or a
+            // re-pick after a car change): resend player data, the
+            // vehicle dataset and the slot so none of them can
+            // drift back to the host mirror or the account name.
             let station = self.station_of(pid);
             let setup = self.handle(station, 25);
             let slot = self.handle(station, 26);
@@ -2171,6 +2253,7 @@ impl FakeStation {
             let name = self.name_for(pid).to_string();
             let messages = vec![
                 self.update_message(setup, 1, &self.player_data_stream(pid)),
+                self.update_message(setup, 2, &vehicle),
                 self.update_message(
                     slot,
                     1,
@@ -2753,6 +2836,16 @@ mod tests {
             "the lobby name is the picked driver at the stand-in's own pid % picks"
         );
         assert_eq!(fake.name_for(1000), expected);
+        // The published vehicle is the same picked driver's own
+        // car, not the mirrored host car (Supercar_07 in the ds2).
+        let expected_driver = &picked[(1024usize) % picked.len()];
+        let vehicle = fake.vehicle_data_stream(1000);
+        assert_eq!(vehicle.len(), 36);
+        assert_eq!(model_string(&vehicle).as_deref(), Some(expected_driver.car));
+        assert_eq!(
+            model_string(&fake.vehicle_segment_stream(1000)).as_deref(),
+            Some(expected_driver.car)
+        );
         let stream = fake.player_data_stream(1000);
         assert_eq!(&stream[12..12 + expected.len()], expected.as_bytes());
         // Once set, a later call does not re-pick or resend.
