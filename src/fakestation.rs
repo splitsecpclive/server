@@ -413,6 +413,7 @@ impl FakeStation {
             if rest.starts_with(b"\x51\x51") {
                 if rest.len() >= 24 {
                     if let Some(reply) = self.probe_reply(&rest[..24]) {
+                        log_debug!("Stand-in: answering a probe from PID {from_pid}");
                         out.push((from_pid, reply));
                     }
                 }
@@ -451,10 +452,14 @@ impl FakeStation {
     }
 
     fn probe_request(&self) -> Vec<u8> {
+        // The captured form (24 bytes): magic, type 5, seven zero bytes, the
+        // direction byte (0 = request), our PID, two zero bytes, a token
+        // (the peer echoes it in its answer; as the initiator we choose it),
+        // four zero bytes, and the key-0 checksum.
         let mut out = vec![0x51, 0x51, 5, 0, 0, 0, 0, 0, 0, 0, 0];
         out.extend_from_slice(&((self.pid & 0xFFFF) as u16).to_le_bytes());
-        out.push(0);
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&[0; 2]);
+        out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&[0; 4]);
         let sum = checksum_with(0, &out);
         out.push(sum);

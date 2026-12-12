@@ -1034,25 +1034,27 @@ impl RaceTunnels for RaceTunnel {
 fn send_fake_outs(table: &mut Table, outs: Vec<crate::fakestation::Out>) {
     let fake_pid = table.fake_pid;
     for (dest, datagram) in outs {
-        let Some(port) = table.ports.get(&(fake_pid, dest)) else {
+        // Send from the port whose number the destination was given as the
+        // stand-in's address (as forwarded traffic between real players
+        // does): a probe reply from any other source port is not accepted
+        // as an answer to the probe that was sent to the stand-in's port.
+        // The destination is the peer socket the player sent its probes
+        // and SYNs from to that same port, not its secure-connection
+        // address (a different UDP port of the same game, which discards
+        // what arrives there).
+        let own = table.ports.get(&(dest, fake_pid));
+        let back = table.ports.get(&(fake_pid, dest));
+        let (Some(port), destination) = (own.or(back), {
+            let peer = own.and_then(|port| port.seen);
+            peer.or_else(|| back.and_then(|port| port.seen))
+                .or_else(|| table.players.get(&dest).copied())
+        }) else {
             log_debug!(
                 "Stand-in: no tunnel port to PID {dest}; dropping {} bytes",
                 datagram.len()
             );
             continue;
         };
-        // The game's peer socket, not its secure-connection address: the
-        // player sends its probes and SYNs to the stand-in's port, and
-        // replies must go back to that socket. (The stand-in's own port
-        // towards the player is never sent to, so its `seen` stays empty;
-        // the signed-in address is a different UDP port of the same game
-        // and its packets discard what arrives there.)
-        let destination = table
-            .ports
-            .get(&(dest, fake_pid))
-            .and_then(|peer| peer.seen)
-            .or(port.seen)
-            .or_else(|| table.players.get(&dest).copied());
         match destination {
             Some(address) => {
                 let result = port.socket.send_to(&datagram, address);
