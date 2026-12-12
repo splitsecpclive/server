@@ -1645,7 +1645,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // and the race tunnel answers its ports itself. Without it the stand-in
     // is the older lobby-only listing pointed at the host.
     let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
-    let mut fake_station: Option<(u32, String)> = None;
+    let mut fake_stations: Vec<(u32, String)> = Vec::new();
     // The stand-in's name: SPLITSECPC_STANDIN_NAME, else the value of
     // SPLITSECPC_STANDIN (a bare "1" there means the default name).
     let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
@@ -1659,30 +1659,54 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             name
         };
         if standin_peer {
-            let existing = accounts.by_name(&name).ok().flatten();
-            let pid = match existing {
-                Some(account) => Some(account.pid),
-                None => match accounts.create(&name, [0; 16]) {
-                    Ok(true) => accounts
-                        .by_name(&name)
-                        .ok()
-                        .flatten()
-                        .map(|account| account.pid),
-                    _ => None,
-                },
-            };
-            match pid {
-                Some(pid) if pid < 65536 => {
-                    matchmaking.set_standin_peer(&name, pid);
-                    fake_station = Some((pid, name.clone()));
-                    log_info!("Public lobby stand-in: {name} (PID {pid}) as a peer station");
+            // SPLITSECPC_STANDIN_COUNT stand-ins (default 1): a public
+            // lobby is filled with them up to its capacity, which also
+            // stress-tests the peer logic with a full lobby. Names after
+            // the first get a number suffix.
+            let count: usize = std::env::var("SPLITSECPC_STANDIN_COUNT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1)
+                .clamp(1, 16);
+            let mut peers: Vec<(u32, String)> = Vec::new();
+            for index in 0..count {
+                let standin_name: String = if index == 0 {
+                    name.clone()
+                } else {
+                    format!("{name} {}", index + 1).chars().take(16).collect()
+                };
+                let existing = accounts.by_name(&standin_name).ok().flatten();
+                let pid = match existing {
+                    Some(account) => Some(account.pid),
+                    None => match accounts.create(&standin_name, [0; 16]) {
+                        Ok(true) => accounts
+                            .by_name(&standin_name)
+                            .ok()
+                            .flatten()
+                            .map(|account| account.pid),
+                        _ => None,
+                    },
+                };
+                match pid {
+                    Some(pid) if pid < 65536 => {
+                        log_info!(
+                            "Public lobby stand-in: {standin_name} (PID {pid}) as a peer station"
+                        );
+                        peers.push((pid, standin_name));
+                    }
+                    _ => {
+                        log_error!(
+                            "Stand-in peer: no usable account for {standin_name:?}; \
+                             skipping it"
+                        );
+                    }
                 }
-                _ => {
-                    log_error!(
-                        "Stand-in peer: no usable account for {name:?}; using the lobby-only stand-in"
-                    );
-                    matchmaking.set_standin(&name);
-                }
+            }
+            if peers.is_empty() {
+                matchmaking.set_standin(&name);
+            } else {
+                matchmaking.set_standin_peers(&peers);
+                fake_stations = peers;
             }
         } else {
             matchmaking.set_standin(&name);
@@ -1707,7 +1731,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         match &remote {
             Some(address) => {
                 let token = tunnels_token()?;
-                if fake_station.is_some() {
+                if !fake_stations.is_empty() {
                     log_warn!(
                         "Stand-in peer: the separate tunnels process cannot answer for it; \
                          the lobby-only stand-in is used instead"
@@ -1722,7 +1746,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
                 let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
                 tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
-                if let Some((pid, name)) = &fake_station {
+                for (pid, name) in &fake_stations {
                     tunnel.enable_fake_station(*pid, name);
                 }
                 matchmaking.race_tunnel = Some(Box::new(tunnel));

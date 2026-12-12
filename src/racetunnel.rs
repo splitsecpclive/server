@@ -79,10 +79,10 @@ struct Table {
     /// before the launch is not lost.
     pending: HashMap<u32, PendingMatch>,
     accounts: Option<Arc<dyn Accounts>>,
-    /// The stand-in station, when `SPLITSECPC_STANDIN_PEER` is on: ports to
-    /// or from `fake_pid` are answered by it instead of forwarded.
-    fake: Option<crate::fakestation::FakeStation>,
-    fake_pid: u32,
+    /// The stand-in stations, when `SPLITSECPC_STANDIN_PEER` is on, by
+    /// their account PID: ports to or from one are answered by it instead
+    /// of forwarded.
+    fakes: HashMap<u32, crate::fakestation::FakeStation>,
 }
 
 #[derive(Default)]
@@ -653,8 +653,9 @@ impl RaceTunnel {
     /// forwarding them (`SPLITSECPC_STANDIN_PEER`).
     pub fn enable_fake_station(&mut self, pid: u32, name: &str) {
         let mut table = self.table.lock().expect("tunnel lock");
-        table.fake_pid = pid;
-        table.fake = Some(crate::fakestation::FakeStation::new(pid, name));
+        table
+            .fakes
+            .insert(pid, crate::fakestation::FakeStation::new(pid, name));
         log_info!("Race tunnel: stand-in station PID {pid} ({name}) answering its ports");
     }
 
@@ -799,7 +800,7 @@ impl RaceTunnel {
         table.active.remove(&pid);
         // Each port's thread then closes it.
         table.ports.retain(|key, _| key.0 != pid && key.1 != pid);
-        if let Some(fake) = &mut table.fake {
+        for fake in table.fakes.values_mut() {
             fake.forget_peer(pid);
         }
     }
@@ -855,19 +856,18 @@ impl RaceTunnel {
         // A port to the stand-in station: tell it whom it serves, with the
         // URL the real player was given for it.
         let mut table = self.table.lock().expect("tunnel lock");
-        if table.fake.is_some() && (viewer == table.fake_pid || target == table.fake_pid) {
-            let real = if viewer == table.fake_pid {
-                target
-            } else {
-                viewer
-            };
+        let fake_pid = [viewer, target]
+            .into_iter()
+            .find(|pid| table.fakes.contains_key(pid));
+        if let Some(fake_pid) = fake_pid {
+            let real = if viewer == fake_pid { target } else { viewer };
             let addr = table.players.get(&real).copied();
             let url = table
                 .ports
-                .get(&(real, table.fake_pid))
+                .get(&(real, fake_pid))
                 .map(|port| format!("prudp:/address={};port={}", self.ip, port.number))
                 .unwrap_or_default();
-            if let Some(fake) = &mut table.fake {
+            if let Some(fake) = table.fakes.get_mut(&fake_pid) {
                 fake.want_peer(real, addr, url);
             }
         }
@@ -889,9 +889,7 @@ impl RaceTunnel {
         if let Some(port) = table.ports.get(&(viewer, target)) {
             return Ok(port.number);
         }
-        let known = |pid: u32| {
-            table.players.contains_key(&pid) || (table.fake.is_some() && pid == table.fake_pid)
-        };
+        let known = |pid: u32| table.players.contains_key(&pid) || table.fakes.contains_key(&pid);
         if !known(viewer) || !known(target) {
             return Err(io::Error::other("a player is not signed in"));
         }
@@ -1031,8 +1029,7 @@ impl RaceTunnels for RaceTunnel {
 
 /// Sends what the stand-in station produced, each datagram through the
 /// port it shares with its destination player.
-fn send_fake_outs(table: &mut Table, outs: Vec<crate::fakestation::Out>) {
-    let fake_pid = table.fake_pid;
+fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation::Out>) {
     for (dest, datagram) in outs {
         // Send from the port whose number the destination was given as the
         // stand-in's address (as forwarded traffic between real players
@@ -1101,11 +1098,16 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
             {
-                // An idle port is also the stand-in station's chance to
-                // ping, resend and send its clock and car updates.
-                if table.fake.is_some() {
-                    let outs = table.fake.as_mut().expect("fake").tick(Instant::now());
-                    send_fake_outs(&mut table, outs);
+                // An idle port is also the stand-in stations' chance to
+                // ping, resend and send their clock and car updates.
+                let fake_pids: Vec<u32> = table.fakes.keys().copied().collect();
+                for fake_pid in fake_pids {
+                    let outs = table
+                        .fakes
+                        .get_mut(&fake_pid)
+                        .expect("fake")
+                        .tick(Instant::now());
+                    send_fake_outs(&mut table, fake_pid, outs);
                 }
                 continue;
             }
@@ -1115,7 +1117,7 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         // Datagrams arriving on a port whose viewer is the stand-in come
         // from the real peer it initiated a session to; its signed-in
         // address check does not apply (no such connection exists).
-        let from_fake_port = table.fake.is_some() && viewer == table.fake_pid;
+        let from_fake_port = table.fakes.contains_key(&viewer);
         if !from_fake_port && table.players.get(&viewer).map(SocketAddr::ip) != Some(from.ip()) {
             metrics::dropped("reason=\"unknown_source\"");
             continue;
@@ -1132,27 +1134,23 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         port.seen = Some(from);
         port.packets += 1;
         let packets = port.packets;
-        if viewer != table.fake_pid {
+        if !table.fakes.contains_key(&viewer) {
             table.watch(viewer, &buffer[..length], now);
         }
-        // Ports to or from the stand-in station are answered by it, not
+        // Ports to or from a stand-in station are answered by it, not
         // forwarded: the real peer sees a station on the other end.
-        if table.fake.is_some()
-            && table.fake_pid != 0
-            && (key.0 == table.fake_pid || key.1 == table.fake_pid)
-        {
-            let real = if key.0 == table.fake_pid {
-                key.1
-            } else {
-                key.0
-            };
+        let fake_pid = [key.0, key.1]
+            .into_iter()
+            .find(|pid| table.fakes.contains_key(pid));
+        if let Some(fake_pid) = fake_pid {
+            let real = if key.0 == fake_pid { key.1 } else { key.0 };
             let data = buffer[..length].to_vec();
             let outs = table
-                .fake
-                .as_mut()
+                .fakes
+                .get_mut(&fake_pid)
                 .expect("fake")
                 .on_datagram(real, from, &data, now);
-            send_fake_outs(&mut table, outs);
+            send_fake_outs(&mut table, fake_pid, outs);
             continue;
         }
         let fallback = table.players.get(&target).copied();

@@ -201,9 +201,11 @@ pub struct Matchmaking {
     pub accounts: Option<Arc<dyn Accounts>>,
     /// Lobby ID to the match row its last launch created.
     matches: HashMap<u32, i64>,
-    /// A fake third player for public lobbies, so their automatic countdown
-    /// starts with only two real players. It has no connection of its own.
-    standin: Option<Standin>,
+    /// Fake players for public lobbies, so their automatic countdown
+    /// starts with only two real players (or, with several configured,
+    /// a lone host already sees a full lobby). They have no connection
+    /// of their own.
+    standins: Vec<Standin>,
     /// The stand-in is a real station answered by the server itself
     /// (`SPLITSECPC_STANDIN_PEER`): its station URL is its own tunnel port
     /// instead of the host's.
@@ -224,31 +226,32 @@ impl Matchmaking {
     /// Enables the public-lobby stand-in with a display name and the station
     /// URL the game is given for it. Its own traffic never arrives.
     pub fn set_standin(&mut self, name: &str) {
-        self.standin = Some(Standin {
+        self.standins = vec![Standin {
             pid: STANDIN_PID,
             name: name.to_string(),
-        });
+        }];
     }
 
-    /// The stand-in as a real station (`SPLITSECPC_STANDIN_PEER`): a
-    /// dedicated account PID the race tunnel answers for.
-    pub fn set_standin_peer(&mut self, name: &str, pid: u32) {
-        self.standin = Some(Standin {
-            pid,
-            name: name.to_string(),
-        });
+    /// The stand-ins as real stations (`SPLITSECPC_STANDIN_PEER`): dedicated
+    /// account PIDs the race tunnel answers for.
+    pub fn set_standin_peers(&mut self, peers: &[(u32, String)]) {
+        self.standins = peers
+            .iter()
+            .map(|(pid, name)| Standin {
+                pid: *pid,
+                name: name.clone(),
+            })
+            .collect();
         self.standin_peer = true;
     }
 
-    /// Whether `pid` is the stand-in answering as a peer station.
+    /// Whether `pid` is a stand-in answering as a peer station.
     pub fn is_peer_standin(&self, pid: u32) -> bool {
         self.standin_peer && self.is_standin(pid)
     }
 
     fn is_standin(&self, pid: u32) -> bool {
-        self.standin
-            .as_ref()
-            .is_some_and(|standin| standin.pid == pid)
+        self.standins.iter().any(|standin| standin.pid == pid)
     }
 
     /// For `Register`: if one of the game's URLs is a virtual address, returns
@@ -446,18 +449,17 @@ impl Matchmaking {
         // stand-in itself on its own tunnel port instead.
         let station = if self.standin_peer && self.is_standin(target) {
             target
-        } else {
-            self.standin
-                .as_ref()
-                .filter(|standin| standin.pid == target)
-                .and_then(|_| {
-                    self.gatherings.values().find_map(|gathering| {
-                        (gathering.participants.contains(&viewer)
-                            && gathering.participants.contains(&target))
-                        .then_some(gathering.host)
-                    })
+        } else if self.is_standin(target) {
+            self.gatherings
+                .values()
+                .find_map(|gathering| {
+                    (gathering.participants.contains(&viewer)
+                        && gathering.participants.contains(&target))
+                    .then_some(gathering.host)
                 })
                 .unwrap_or(target)
+        } else {
+            target
         };
         let direct = self.stations_of(station)?;
         let ours = viewer != station && !self.tunnelled.contains_key(&station);
@@ -673,13 +675,23 @@ impl Matchmaking {
         if !self.same_pool(pid, owner) {
             return Err(ERROR_ACCESS_DENIED);
         }
-        // A real third player must be able to take the slot the stand-in holds.
-        if self.gatherings.get(&id).is_some_and(|gathering| {
-            self.standin
-                .as_ref()
-                .is_some_and(|standin| gathering.participants.contains(&standin.pid))
+        // A real player must be able to take a slot a stand-in holds: free
+        // slots (last stand-in first) until the lobby has room.
+        while self.gatherings.get(&id).is_some_and(|gathering| {
+            gathering.max != 0 && gathering.participants.len() >= usize::from(gathering.max)
         }) {
-            self.remove_standin(id, true);
+            let last = self.gatherings.get(&id).and_then(|gathering| {
+                gathering.participants.iter().rev().find_map(|p| {
+                    self.standins
+                        .iter()
+                        .find(|standin| standin.pid == *p)
+                        .cloned()
+                })
+            });
+            match last {
+                Some(standin) => self.remove_one_standin(id, &standin, true),
+                None => break,
+            }
         }
         let match_id = self.matches.get(&id).copied();
         let gathering = self.gatherings.get_mut(&id).ok_or(ERROR_INVALID_GID)?;
@@ -737,18 +749,21 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes the stand-in so a public lobby with one or two real
-    /// players presents another participant to the game's automatic
-    /// countdown (with two real players, a third). It joins as soon as the
-    /// lobby is created, so the host alone can already reach it as a peer
-    /// station and a failure there shows before a second game joins. It
-    /// leaves again when a third real player joins or when the lobby stops
+    /// Adds or removes stand-ins so a public lobby with one or two real
+    /// players presents more participants to the game's automatic
+    /// countdown (with two real players, a third; with several stand-ins
+    /// configured, up to the lobby's capacity). They join as soon as the
+    /// lobby is created, so the host alone can already reach them as peer
+    /// stations and a failure there shows before a second game joins. They
+    /// leave again when a third real player joins or when the lobby stops
     /// being public.
     fn refresh_standin(&mut self, id: u32) {
-        let Some(standin) = self.standin.clone() else {
+        if self.standins.is_empty() {
             return;
-        };
-        let (host, at, need, has, real) = {
+        }
+        let standins = self.standins.clone();
+        let is_standin = |p: u32| standins.iter().any(|s| s.pid == p);
+        let (host, at, desired, present, real) = {
             let Some(gathering) = self.gatherings.get(&id) else {
                 return;
             };
@@ -756,23 +771,40 @@ impl Matchmaking {
                 .participants
                 .iter()
                 .copied()
-                .filter(|&p| p != standin.pid)
+                .filter(|&p| !is_standin(p))
                 .collect();
-            let has = gathering.participants.len() != real.len();
-            let room = gathering.max == 0 || (real.len() as u16) < gathering.max;
-            let need = gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) && room;
+            let present: Vec<Standin> = gathering
+                .participants
+                .iter()
+                .filter_map(|p| standins.iter().find(|s| s.pid == *p).cloned())
+                .collect();
+            let slots = if gathering.max == 0 {
+                8
+            } else {
+                usize::from(gathering.max)
+            };
+            let desired = if gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) {
+                standins.len().min(slots.saturating_sub(real.len()))
+            } else {
+                0
+            };
             let at = gathering
                 .participants
                 .iter()
                 .position(|&p| p == gathering.host)
                 .map_or(0, |index| index + 1);
-            (gathering.host, at, need, has, real)
+            (gathering.host, at, desired, present, real)
         };
-        if need && !has {
+        // Add the missing stand-ins right after the host, in order.
+        for (inserted, standin) in standins
+            .iter()
+            .skip(present.len())
+            .take(desired.saturating_sub(present.len()))
+            .enumerate()
+        {
             if let Some(gathering) = self.gatherings.get_mut(&id) {
-                gathering
-                    .participants
-                    .insert(at.min(gathering.participants.len()), standin.pid);
+                let at = (at + inserted).min(gathering.participants.len());
+                gathering.participants.insert(at, standin.pid);
             }
             // Give it a real, answering address: the host's own. A synthetic
             // URL here made the game ask the stand-in to probe and, with no
@@ -783,10 +815,9 @@ impl Matchmaking {
             // The game resolves a participant's name through the player list;
             // a PID with no name is not counted as a player.
             self.names.insert(standin.pid, standin.name.clone());
-            let players = real.len();
-            for other in real {
+            for other in &real {
                 self.notify(
-                    other,
+                    *other,
                     standin.pid,
                     NOTIFY_JOIN,
                     [id, standin.pid],
@@ -794,21 +825,39 @@ impl Matchmaking {
                 );
             }
             log_info!(
-                "Lobby {id}: added the stand-in {} (PID {}) for {players} real players",
+                "Lobby {id}: added the stand-in {} (PID {}) for {} real players",
                 standin.name,
-                standin.pid
+                standin.pid,
+                real.len()
             );
-        } else if !need && has {
-            self.remove_standin(id, true);
+        }
+        // Remove any beyond the desired count, last added first.
+        for standin in present.iter().skip(desired).rev() {
+            self.remove_one_standin(id, standin, true);
         }
     }
 
-    /// Removes the stand-in from one lobby and, if no lobby has it any more,
-    /// its station and name.
+    /// Removes every stand-in from one lobby, telling the others if asked.
     fn remove_standin(&mut self, id: u32, announce: bool) {
-        let Some(standin) = self.standin.clone() else {
-            return;
-        };
+        let present: Vec<Standin> = self
+            .gatherings
+            .get(&id)
+            .map(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .filter_map(|p| self.standins.iter().find(|s| s.pid == *p).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for standin in present.iter().rev() {
+            self.remove_one_standin(id, standin, announce);
+        }
+    }
+
+    /// Removes one stand-in from one lobby and, if no lobby has it any more,
+    /// its station and name.
+    fn remove_one_standin(&mut self, id: u32, standin: &Standin, announce: bool) {
         let removed = self
             .gatherings
             .get_mut(&id)
@@ -827,7 +876,9 @@ impl Matchmaking {
                 .map(|gathering| gathering.participants.clone())
                 .unwrap_or_default();
             for other in others {
-                self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
+                if !self.is_standin(other) {
+                    self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
+                }
             }
         }
         if removed {
@@ -837,10 +888,11 @@ impl Matchmaking {
                 standin.pid
             );
         }
-        if self
-            .gatherings
-            .values()
-            .all(|gathering| !gathering.participants.contains(&standin.pid))
+        if removed
+            && self
+                .gatherings
+                .values()
+                .all(|gathering| !gathering.participants.contains(&standin.pid))
         {
             self.stations.remove(&standin.pid);
             self.names.remove(&standin.pid);
@@ -1495,6 +1547,35 @@ mod tests {
         assert_eq!(notices[0].to, 1000);
         assert_eq!(notices[0].kind, NOTIFY_JOIN);
         assert_eq!(notices[0].source, STANDIN_PID);
+    }
+
+    #[test]
+    fn several_standins_fill_a_public_lobby_to_capacity() {
+        let mut lobby = Matchmaking::default();
+        let peers: Vec<(u32, String)> = (0..7)
+            .map(|i| (1024 + i, format!("Stand-in {}", i + 1)))
+            .collect();
+        lobby.set_standin_peers(&peers);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        for (pid, _) in &peers {
+            lobby.register_stations(*pid, vec!["prudp:/address=10.0.0.9;port=9".into()]);
+        }
+
+        lobby.refresh_standin(1);
+        let mut expected = vec![1000];
+        expected.extend(1024..=1030);
+        assert_eq!(lobby.gatherings[&1].participants, expected);
+        assert_eq!(lobby.take_notices().len(), 7);
+
+        // A second real player takes the last stand-in's slot; the lobby
+        // stays full with six stand-ins.
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.join(1001, 1, "").unwrap();
+        let mut expected = vec![1000];
+        expected.extend(1024..=1029);
+        expected.push(1001);
+        assert_eq!(lobby.gatherings[&1].participants, expected);
     }
 
     #[test]
