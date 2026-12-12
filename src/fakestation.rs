@@ -1414,8 +1414,16 @@ impl FakeStation {
         gamemode_stream.resize(16, 0);
         let clock = self.peers[&pid].clock(now);
         gamemode_stream[0..4].copy_from_slice(&clock.to_le_bytes());
-        let mut messages = Vec::new();
-        messages.push(self.create_message(pid, car, &state));
+        // A real guest answers peer state 3 by refreshing its player and
+        // vehicle data (observed on the ThinkPad in match 210, immediately
+        // after the host's step to 3); only then does the host create its
+        // car and game-mode objects. Without the refresh the host cycles
+        // 3 -> 4 -> 2 every ~20 s (the "exchanging player data" loop).
+        let mut messages = vec![
+            self.update_message(setup, 1, &self.player_data_stream()),
+            self.update_message(setup, 2, &self.vehicle_data_stream()),
+            self.create_message(pid, car, &state),
+        ];
         messages.push(self.create_message(pid, gamemode, &gamemode_stream));
         let slot_stream = self.slot_stream(gamemode, 1, peergame, setup, car, true);
         messages.push(self.update_message(slot, 1, &slot_stream));
