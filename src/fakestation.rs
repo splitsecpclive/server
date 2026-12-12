@@ -2124,8 +2124,9 @@ impl FakeStation {
     /// only), publish a picked AI driver's name as ours in the
     /// player data and slot, so the lobby list shows it during the
     /// countdown. Which driver: pool PIDs are allocated
-    /// consecutively, so `pid % picks` gives consecutive stand-ins
-    /// consecutive picked drivers (the host's own assignment, if
+    /// consecutively, so our own `pid % picks` gives consecutive
+    /// stand-ins consecutive picked drivers (the host's own
+    /// assignment, if
     /// the slot becomes a genuine AI slot, is separate). If our
     /// objects already went out under the account name, resend
     /// player data and slot with the new name (human byte as the
@@ -2140,10 +2141,14 @@ impl FakeStation {
         if drivers.is_empty() {
             return;
         }
-        let driver = &drivers[(pid as usize) % drivers.len()];
+        // Index by our own account PID, not the peer's: both
+        // stand-ins share the host as peer, so the peer's PID gave
+        // every stand-in the same driver (two HAYTONs, 2026-12-12).
+        let driver = &drivers[(self.pid as usize) % drivers.len()];
         let name = driver.name.to_string();
         log_info!(
-            "Stand-in: lobby name for PID {pid} will be {name} (#{}, {})",
+            "Stand-in: lobby name for stand-in {} (to PID {pid}) will be {name} (#{}, {})",
+            self.pid,
             driver.number,
             driver.car
         );
@@ -2741,11 +2746,11 @@ mod tests {
         let mut out = Vec::new();
         fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
         let picked = crate::aidrivers::pick(&["Supercar_07"], 0, 330).expect("pick");
-        let expected = picked[(1000usize) % picked.len()].name;
+        let expected = picked[(1024usize) % picked.len()].name;
         assert_eq!(
             fake.peers[&1000].display_name.as_deref(),
             Some(expected),
-            "the lobby name is the picked driver at pid % picks"
+            "the lobby name is the picked driver at the stand-in's own pid % picks"
         );
         assert_eq!(fake.name_for(1000), expected);
         let stream = fake.player_data_stream(1000);
