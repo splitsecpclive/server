@@ -1110,9 +1110,9 @@ impl FakeStation {
         // those captures, the credits byte shown in the lobby (captures
         // show 0 to 10, the following three bytes always zero), and
         // padding. The number and credits are chosen unlike a real
-        // player's (42 and 234) so the stand-in is recognisable in the
+        // player's (255 and 0) so the stand-in is recognisable in the
         // lobby list; both fields are single bytes, 0 to 255.
-        stream.extend_from_slice(&[0, 42, 2, 234, 0, 0, 0]);
+        stream.extend_from_slice(&[0, 255, 2, 0, 0, 0, 0]);
         stream.truncate(35);
         stream.resize(35, 0);
         stream
