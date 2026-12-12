@@ -749,14 +749,15 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes stand-ins so a public lobby with one or two real
-    /// players presents more participants to the game's automatic
-    /// countdown (with two real players, a third; with several stand-ins
-    /// configured, up to the lobby's capacity). They join as soon as the
-    /// lobby is created, so the host alone can already reach them as peer
-    /// stations and a failure there shows before a second game joins. They
-    /// leave again when a third real player joins or when the lobby stops
-    /// being public.
+    /// Adds or removes stand-ins so a public lobby with two real players
+    /// presents more participants to the game's automatic countdown (a
+    /// third; with several stand-ins configured, up to the lobby's
+    /// capacity). They wait until both real players are in, so the two
+    /// real games sync cleanly first; a stand-in joining a lone host's
+    /// lobby (the earlier behaviour, tried 2026-12-12) left the host
+    /// stalled at race start in ways a real third player does not. They
+    /// leave again when a third real player joins, one of the two real
+    /// players leaves, or the lobby stops being public.
     fn refresh_standin(&mut self, id: u32) {
         if self.standins.is_empty() {
             return;
@@ -783,7 +784,7 @@ impl Matchmaking {
             } else {
                 usize::from(gathering.max)
             };
-            let desired = if gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) {
+            let desired = if gathering.is_public() == Some(true) && real.len() == 2 {
                 standins.len().min(slots.saturating_sub(real.len()))
             } else {
                 0
@@ -1534,19 +1535,28 @@ mod tests {
     }
 
     #[test]
-    fn the_standin_joins_a_public_lobby_as_soon_as_it_is_created() {
+    fn the_standin_waits_for_two_real_players() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
 
+        // Alone in the lobby, the host gets no stand-in yet.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert!(lobby.take_notices().is_empty());
+
+        // Once a second real player is in, the stand-in joins between them.
+        lobby.join(1001, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
         let notices = lobby.take_notices();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].to, 1000);
-        assert_eq!(notices[0].kind, NOTIFY_JOIN);
-        assert_eq!(notices[0].source, STANDIN_PID);
+        assert!(notices.iter().any(|notice| notice.to == 1000
+            && notice.kind == NOTIFY_JOIN
+            && notice.source == STANDIN_PID));
+        assert!(notices.iter().any(|notice| notice.to == 1001
+            && notice.kind == NOTIFY_JOIN
+            && notice.source == STANDIN_PID));
     }
 
     #[test]
@@ -1562,14 +1572,13 @@ mod tests {
             lobby.register_stations(*pid, vec!["prudp:/address=10.0.0.9;port=9".into()]);
         }
 
+        // With only the host in, no stand-ins yet.
         lobby.refresh_standin(1);
-        let mut expected = vec![1000];
-        expected.extend(1024..=1030);
-        assert_eq!(lobby.gatherings[&1].participants, expected);
-        assert_eq!(lobby.take_notices().len(), 7);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert!(lobby.take_notices().is_empty());
 
-        // A second real player takes the last stand-in's slot; the lobby
-        // stays full with six stand-ins.
+        // The second real player brings in six stand-ins (seven configured
+        // minus the two real slots), filling the lobby.
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
         lobby.join(1001, 1, "").unwrap();
         let mut expected = vec![1000];
