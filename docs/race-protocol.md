@@ -88,21 +88,30 @@ tunnel). The server's client connections resend after 1.5 s, eight times.
 | 1 | checksum, as in bundles above |
 
 Types seen between games (bundle messages carry the same type byte as their
-first byte, without the size or checksum):
+first byte, without the size or checksum). The names and the dispatch are
+**Read** from the retail executable: `ObjDupProtocol`'s receiver switch
+(`0x5a70a0`) on the wire type byte, with one handler function per type
+(addresses in the last column; handler arguments are the parsed packet, a
+process flag, a trace flag and a trace context). Types not listed (3, 6, 7,
+9, 0xc, 0xe, 0x11–0x13, 0x16–0xfd) fall through the switch and the packet is
+rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 
-| Type | Where | Meaning |
-|---|---|---|
-| `0x00` | alone, reliable | A constant 40-byte packet sent once by the joining station right after the host's `0x15` answer (the reliable sequence after its announce): `23 000000 00 02 02 0c0100 1100 9600 1007 6804 000000000000 02 0030 00 01000000 000000000000 ...` — byte-identical in matches 160, 162, 169, 170 and 171, whichever station joins; meaning not decoded. The host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) |
-| `0x01` | bundle, reliable | Station/session mapping, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes) |
-| `0x02` | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates |
-| `0x08` | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further |
-| `0x0a` | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join |
-| `0x0b` | bundle, reliable | A reply per duplicated object after the join-time updates: `0b <counter u16> 01 00 06 00 <state bytes>` (15 bytes) |
-| `0x0d` | bundle, reliable | Answer to `0x01`: `0d 01 00 <station A> <station B>` (11 bytes) |
-| `0x0f` | alone, reliable | A bundle (above) |
-| `0x10` | bundle, reliable | Create a duplicated object (below) |
-| `0x14` | alone, reliable | Station URL announce (below) |
-| `0x15` | alone, reliable | Answer to `0x14`: `15 <u32 1> <u8 0>` |
+| Type | Name | Where | Meaning | Handler |
+|---|---|---|---|---|
+| `0x00` | JOIN_REQUEST | alone, reliable | Join request carrying one AuthenticationInfo (below), sent once by the joining station right after the host's `0x15` answer; the host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) | `0x5a6110` |
+| `0x01` | JOIN_RESPONSE | bundle, reliable | Station/session mapping with a response byte, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes; the second byte is the response code the handler logs) | `0x5a6330` |
+| `0x02` | UPDATE | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates | `0x5a4db0` |
+| `0x04` | DELETE | bundle, reliable | Object deletion (not seen between games in our captures) | `0x5a6690` |
+| `0x05` | ACTION | bundle, reliable | Object action/method call (not seen between games in our captures) | `0x5a6700` |
+| `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further | `0x5a6e80` |
+| `0x0a` | EVENT (library name RMC_CALL) | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join | `0x5a6480` |
+| `0x0b` | RMC_RESPONSE | bundle, reliable | A reply per duplicated object after the join-time updates: `0b <counter u16> 01 00 06 00 <state bytes>` (15 bytes) | `0x5a6e10` |
+| `0x0d` | FETCH | bundle, reliable | Answer to `0x01`: `0d 01 00 <station A> <station B>` (11 bytes) | `0x5a67c0` |
+| `0x0f` | BUNDLE | alone, reliable | A bundle (above) | `0x5a6f20` |
+| `0x10` | DOPROTOCOL | bundle, reliable | Create a duplicated object (below) | `0x5a5470` |
+| `0x14` | GET_PARTICIPANTS_REQUEST | alone, reliable | Station URL announce (below) | `0x5a60d0` |
+| `0x15` | GET_PARTICIPANTS_RESPONSE | alone, reliable | Answer to `0x14`: `15 <u32 1> <u8 0>`; on receiving it the joining station sends its JOIN_REQUEST | `0x5a55d0` |
+| `0xff` | EOS | alone, reliable | End of session for a station | `0x5a6860` |
 
 ### The station clock packet (`0x0a` alone)
 
@@ -132,6 +141,34 @@ whether or not the race tunnel rewrites them for the peer — through the
 tunnel the peer still connects to the tunnel port it was given by the
 server, and treats these as the station's other addresses. The host answers
 `0x15` and then initiates its own session back.
+
+### Join request (`0x00`, AuthenticationInfo)
+
+**Read** from the retail executable (receiver `0x5a6110`; the info is
+parsed/printed by `0x5a7990` as "Authentication info: %d,%d,%d,%d,%d,%d" and
+built for a response by `0x5a7a70`). The 34-byte body is one
+AuthenticationInfo serialized packed (the in-memory struct has a padding
+byte after the third byte, which the packed form drops):
+
+| Wire bytes | In-memory offset | Field | Value in captures |
+|---|---|---|---|
+| 0 | 0 | byte | 2 (builder constant) |
+| 1 | 1 | byte | 2 (builder constant) |
+| 2 | 2 | byte | 12 (`0x0c`, builder constant) |
+| 3–6 | 4 | u32 | `0x00110001` — a session-object field (getter `*(session+0xc)`) |
+| 7–10 | 8 | u32 | `0x07100096` — a session-object field (getter `*(session+0x10)`) |
+| 11–14 | 12 | u32 | `0x00000468` — a global session field (response builder reads `*(session+0x40)`) |
+| 15–18 | 16 | u32 | 0 (the response builder zeroes it) |
+| 19–22 | 20 | u32 | `0x00300002` (**Likely**, by the same packing; not in the parse list) |
+| 23 | 24 | byte | 1 (builder constant) |
+| 24–33 | 25–34 | bytes | all zero in captures |
+
+The whole packet is byte-identical in matches 160, 162, 169, 170 and 171
+(from both machines): no station handle, session id, PID or address field
+appears in it — the fields are library/session configuration constants, so
+a third station sends the same bytes. Sent reliably alone, the reliable
+sequence right after the announce. The host answers with a JOIN_RESPONSE
+(type `0x01`) and its own session initiation.
 
 ### Creating an object (`0x10`)
 

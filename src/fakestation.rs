@@ -42,13 +42,16 @@ const CARS_EVERY: Duration = Duration::from_millis(233);
 /// The station handle a third station is given, in join order.
 const MY_STATION: u32 = 0x00C0_0003;
 
-/// Body of the constant type-`0x00` packet a joining station sends
-/// reliably right after the host's `0x15` answer to its announce (the next
-/// reliable sequence after the announce). Byte-identical in every capture
-/// (matches 160, 162, 169, 170, 171), whichever station joins; the host
-/// reciprocates with its own SYN about 12 ms after receiving it, and not
-/// before (match 199: without it, the host answered the announce and then
-/// only pinged). Meaning not decoded.
+/// Body of the JOIN_REQUEST (type `0x00`): one AuthenticationInfo, sent
+/// reliably right after the host's GET_PARTICIPANTS_RESPONSE (`0x15`) to
+/// our announce (the next reliable sequence after the announce). Decoded
+/// from the retail executable (dispatch `0x5a70a0` case 0, parser
+/// `0x5a7990`, builder `0x5a7a70`; see docs/race-protocol.md): leading
+/// builder constants 2, 2, 12, session-configuration words and zeroes - no
+/// station/session field, byte-identical in every capture (matches 160,
+/// 162, 169, 170, 171). The host reciprocates with its own SYN about 12 ms
+/// after receiving it, and not before (match 199: without it, the host
+/// answered the announce and then only pinged).
 const REGISTER_BODY: [u8; 34] = [
     0x02, 0x02, 0x0c, 0x01, 0x00, 0x11, 0x00, 0x96, 0x00, 0x10, 0x07, 0x68, 0x04, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -975,7 +978,7 @@ impl FakeStation {
                     send
                 };
                 if send {
-                    log_info!("Stand-in: registering with PID {pid}");
+                    log_info!("Stand-in: sending JOIN_REQUEST to PID {pid}");
                     let packet = netz_packet(0x00, &REGISTER_BODY);
                     self.send_reliable(pid, &packet, now, out);
                 }
