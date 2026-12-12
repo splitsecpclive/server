@@ -33,6 +33,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0006_match_ai",
         include_str!("../migrations/0006_match_ai.sql"),
     ),
+    (
+        "0007_match_uuid",
+        include_str!("../migrations/0007_match_uuid.sql"),
+    ),
 ];
 
 /// The lock both a deploy hook and a manual run take, so that two of them

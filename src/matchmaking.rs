@@ -16,6 +16,7 @@ use crate::racetunnel::RaceTunnels;
 use crate::rmc::{Reader, Writer};
 use crate::stats::ModeCounts;
 use crate::tunnel::{virtual_address, VirtualAddress};
+use uuid::Uuid;
 
 /// RendezVous::InvalidGID and RendezVous::SessionFull
 const ERROR_ACCESS_DENIED: u32 = 0x8001_0006;
@@ -200,7 +201,7 @@ pub struct Matchmaking {
     /// The accounts store, for recording the matches that are started.
     pub accounts: Option<Arc<dyn Accounts>>,
     /// Lobby ID to the match row its last launch created.
-    matches: HashMap<u32, i64>,
+    matches: HashMap<u32, Uuid>,
     /// A fake third player for public lobbies, so their automatic countdown
     /// starts with only two real players. It has no connection of its own.
     standin: Option<Standin>,
@@ -1205,16 +1206,16 @@ mod tests {
             mode: Option<u8>,
             visibility: Option<u8>,
             players: &[u32],
-        ) -> Result<i64, String> {
+        ) -> Result<Uuid, String> {
             self.0.lock().unwrap().push(format!(
                 "start {lobby} {host} {mode:?} {visibility:?} {players:?}"
             ));
-            Ok(7)
+            Ok(Uuid::from_u128(7))
         }
 
         fn match_ended(
             &self,
-            id: i64,
+            id: Uuid,
             replay: Option<(&str, i64, [u8; 32])>,
         ) -> Result<(), String> {
             self.0.lock().unwrap().push(format!(
@@ -1240,7 +1241,7 @@ mod tests {
             *accounts.0.lock().unwrap(),
             [
                 "start 1 1000 Some(0) Some(1) [1000, 1001]".to_string(),
-                "end 7 none".to_string()
+                format!("end {} none", Uuid::from_u128(7))
             ]
         );
     }
@@ -1505,7 +1506,7 @@ mod tests {
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
         // A previous launch left a match record, e.g. the first, failed attempt.
-        lobby.matches.insert(1, 1);
+        lobby.matches.insert(1, Uuid::from_u128(1));
 
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);

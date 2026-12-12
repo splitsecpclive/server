@@ -1703,6 +1703,10 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let remote = std::env::var("SPLITSECPC_TUNNELS")
         .ok()
         .filter(|address| !address.is_empty());
+    // Where the API's live polls read their batches from: this process's
+    // hub, or the tunnels process over its control connection.
+    let mut live_source: Arc<dyn crate::live::LiveSource> =
+        Arc::new(crate::live::LiveHub::default());
     if let Some(ip) = race_tunnel_ip()? {
         match &remote {
             Some(address) => {
@@ -1715,7 +1719,11 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                     matchmaking.standin_peer = false;
                 }
                 log_info!("Race tunnel on {ip}, in the tunnels process at {address}");
-                let tunnels = RemoteTunnels::new(address.clone(), token, ip);
+                let tunnels = RemoteTunnels::new(address.clone(), token.clone(), ip);
+                live_source = Arc::new(crate::tunnelcontrol::LiveClient::new(
+                    address.clone(),
+                    token,
+                ));
                 matchmaking.race_tunnel = Some(Box::new(tunnels));
             }
             None => {
@@ -1725,6 +1733,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 if let Some((pid, name)) = &fake_station {
                     tunnel.enable_fake_station(*pid, name);
                 }
+                live_source = tunnel.live_hub();
                 matchmaking.race_tunnel = Some(Box::new(tunnel));
             }
         }
@@ -1761,6 +1770,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 let state = api::State {
                     database: Arc::clone(&accounts),
                     config: Arc::clone(&config),
+                    live: Arc::clone(&live_source),
                 };
                 let address = api::serve(listen.as_str(), token, state)?;
                 log_info!("API on http://{address}");
@@ -1883,7 +1893,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     Ok(())
 }
 
-const STATE_VERSION: u8 = 4;
+const STATE_VERSION: u8 = 5;
 
 /// What is kept in the database between two runs.
 struct SavedState {

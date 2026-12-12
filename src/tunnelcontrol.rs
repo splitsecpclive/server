@@ -23,10 +23,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::live::{LiveListEntry, LivePoll, LiveSource};
 use crate::racetunnel::{MatchInfo, RaceTunnel, RaceTunnels};
 use crate::rmc::{Reader, Writer};
+use uuid::Uuid;
 
-const GREETING: &[u8] = b"SSTC\x01";
+const GREETING: &[u8] = b"SSTC\x02";
 const MAX_FRAME: usize = 1 << 20;
 /// The lobby holds its lock while it asks, so it never waits long.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -43,6 +45,14 @@ const START_MATCH: u8 = 6;
 const ADD_PLAYER: u8 = 7;
 const END_MATCH: u8 = 8;
 const SHUTDOWN: u8 = 9;
+/// Ask for a live match's batches after a sequence number, waiting at most
+/// the given milliseconds for new ones. Answered without holding the
+/// tunnel's lock (see `answer`), on its own short-lived connection: the
+/// lobby's shared connection and the tunnel's forwarding must never wait
+/// on a viewer.
+const LIVE_POLL: u8 = 10;
+/// The matches under way with car traffic.
+const LIST_LIVE: u8 = 11;
 
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -66,12 +76,12 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "malformed control frame")
 }
 
-fn write_i64(w: Writer, value: i64) -> Writer {
-    w.bytes(&value.to_le_bytes())
+fn write_uuid(w: Writer, value: Uuid) -> Writer {
+    w.bytes(value.as_bytes())
 }
 
-fn read_i64(r: &mut Reader) -> Option<i64> {
-    Some(i64::from_le_bytes(r.bytes(8)?.try_into().ok()?))
+fn read_uuid(r: &mut Reader) -> Option<Uuid> {
+    Some(Uuid::from_bytes(r.bytes(16)?.try_into().ok()?))
 }
 
 fn write_info(w: Writer, info: &MatchInfo) -> Writer {
@@ -105,7 +115,7 @@ fn read_pids(r: &mut Reader) -> Option<Vec<u32>> {
 struct Snapshot {
     players: BTreeMap<u32, SocketAddr>,
     /// Sessions being recorded, with their players and lobby.
-    sessions: BTreeMap<i64, (Vec<u32>, MatchInfo)>,
+    sessions: BTreeMap<Uuid, (Vec<u32>, MatchInfo)>,
 }
 
 impl Snapshot {
@@ -116,7 +126,7 @@ impl Snapshot {
         }
         w = w.u32(self.sessions.len() as u32);
         for (&id, (pids, info)) in &self.sessions {
-            w = write_info(write_pids(write_i64(w, id), pids), info);
+            w = write_info(write_pids(write_uuid(w, id), pids), info);
         }
         w
     }
@@ -128,7 +138,7 @@ impl Snapshot {
             snapshot.players.insert(pid, r.string()?.parse().ok()?);
         }
         for _ in 0..r.u32()? {
-            let id = read_i64(r)?;
+            let id = read_uuid(r)?;
             let pids = read_pids(r)?;
             snapshot.sessions.insert(id, (pids, read_info(r)?));
         }
@@ -279,30 +289,30 @@ impl RaceTunnels for RemoteTunnels {
         (r.u8()? == 1).then(|| r.u32())?
     }
 
-    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo) {
+    fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo) {
         self.snapshot
             .sessions
             .insert(id, (participants.to_vec(), info));
-        let w = write_i64(Writer::default().u8(START_MATCH), id);
+        let w = write_uuid(Writer::default().u8(START_MATCH), id);
         self.call(&write_info(write_pids(w, participants), &info).0);
     }
 
-    fn add_player(&mut self, session: i64, pid: u32) {
+    fn add_player(&mut self, session: Uuid, pid: u32) {
         if let Some((pids, _)) = self.snapshot.sessions.get_mut(&session) {
             if !pids.contains(&pid) {
                 pids.push(pid);
             }
         }
         self.call(
-            &write_i64(Writer::default().u8(ADD_PLAYER), session)
+            &write_uuid(Writer::default().u8(ADD_PLAYER), session)
                 .u32(pid)
                 .0,
         );
     }
 
-    fn end_match(&mut self, session: i64) {
+    fn end_match(&mut self, session: Uuid) {
         self.snapshot.sessions.remove(&session);
-        self.call(&write_i64(Writer::default().u8(END_MATCH), session).0);
+        self.call(&write_uuid(Writer::default().u8(END_MATCH), session).0);
     }
 
     fn ports(&self) -> Option<usize> {
@@ -322,6 +332,63 @@ impl RaceTunnels for RemoteTunnels {
 
     fn connect(&mut self) {
         self.connect_now();
+    }
+}
+
+/// The lobby's live-feed client: one short-lived connection per poll, so
+/// several polls can wait on the hub in parallel and none of them ever
+/// holds the shared control connection (or the matchmaking lock behind it).
+pub struct LiveClient {
+    address: String,
+    token: String,
+}
+
+impl LiveClient {
+    pub fn new(address: String, token: String) -> Self {
+        LiveClient { address, token }
+    }
+
+    fn call(&self, request: &[u8], wait: Duration) -> io::Result<Vec<u8>> {
+        let address = self
+            .address
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::other("the tunnels address does not resolve"))?;
+        let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+        stream.set_write_timeout(Some(ANSWER_TIMEOUT))?;
+        let greeting = Writer::default().bytes(GREETING).string(&self.token).0;
+        write_frame(&mut stream, &greeting)?;
+        if read_frame(&mut stream)? != [1] {
+            return Err(io::Error::other("the tunnels refused the token"));
+        }
+        stream.set_read_timeout(Some(wait + ANSWER_TIMEOUT))?;
+        write_frame(&mut stream, request)?;
+        read_frame(&mut stream)
+    }
+}
+
+impl LiveSource for LiveClient {
+    fn live_poll(&self, id: Uuid, since: u64, wait: Duration) -> LivePoll {
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+        let request = Writer::default()
+            .u8(LIVE_POLL)
+            .bytes(id.as_bytes())
+            .bytes(&since.to_le_bytes())
+            .u32(wait_ms)
+            .0;
+        match self.call(&request, wait) {
+            Ok(frame) => crate::live::decode_poll(&frame).unwrap_or(LivePoll::Unknown),
+            Err(_) => LivePoll::Unknown,
+        }
+    }
+
+    fn live_list(&self) -> Vec<LiveListEntry> {
+        match self.call(&[LIST_LIVE], Duration::ZERO) {
+            Ok(frame) => crate::live::decode_list(&frame).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     }
 }
 
@@ -392,6 +459,32 @@ fn answer(
             stop();
             return write_frame(&mut stream, &[]);
         }
+        // Live polls wait on the hub, which must happen without the tunnel
+        // locked: holding it would stop race traffic being forwarded.
+        if op == LIVE_POLL {
+            let id = read_uuid(&mut r).ok_or_else(invalid)?;
+            let since = u64::from_le_bytes(
+                r.bytes(8)
+                    .ok_or_else(invalid)?
+                    .try_into()
+                    .ok()
+                    .ok_or_else(invalid)?,
+            );
+            let wait_ms = r.u32().ok_or_else(invalid)?;
+            let hub = tunnel.lock().expect("tunnels lock").live_hub();
+            let poll = hub.live_poll(
+                id,
+                since,
+                Duration::from_millis(u64::from(wait_ms).min(30_000)),
+            );
+            write_frame(&mut stream, &crate::live::encode_poll(&poll))?;
+            continue;
+        }
+        if op == LIST_LIVE {
+            let hub = tunnel.lock().expect("tunnels lock").live_hub();
+            write_frame(&mut stream, &crate::live::encode_list(&hub.live_list()))?;
+            continue;
+        }
         let reply = {
             let mut tunnel = tunnel.lock().expect("tunnels lock");
             handle(op, &mut r, &mut tunnel).ok_or_else(invalid)?
@@ -436,18 +529,18 @@ fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
             })
         }
         START_MATCH => {
-            let id = read_i64(r)?;
+            let id = read_uuid(r)?;
             let pids = read_pids(r)?;
             tunnel.start_match(id, &pids, read_info(r)?);
             Some(done)
         }
         ADD_PLAYER => {
-            let session = read_i64(r)?;
+            let session = read_uuid(r)?;
             tunnel.add_player(session, r.u32()?);
             Some(done)
         }
         END_MATCH => {
-            tunnel.end_match(read_i64(r)?);
+            tunnel.end_match(read_uuid(r)?);
             Some(done)
         }
         _ => None,
@@ -507,6 +600,10 @@ fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
 mod tests {
     use super::*;
 
+    fn mid(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
     fn info() -> MatchInfo {
         MatchInfo {
             lobby: 3,
@@ -539,9 +636,9 @@ mod tests {
         let port = remote.port(1000, 1001).unwrap();
         assert_eq!(remote.target(1000, port), Some(1001));
         assert_eq!(remote.target(1001, port), None);
-        remote.start_match(7, &[1000, 1001], info());
-        assert_eq!(tunnel.lock().unwrap().sessions(), [7]);
-        remote.end_match(7);
+        remote.start_match(mid(7), &[1000, 1001], info());
+        assert_eq!(tunnel.lock().unwrap().sessions(), [mid(7)]);
+        remote.end_match(mid(7));
         assert!(tunnel.lock().unwrap().sessions().is_empty());
         remote.forget(1001);
         assert_eq!(
@@ -557,7 +654,7 @@ mod tests {
         before.connect_now();
         before.set_player(1000, "127.0.0.1:5000".parse().unwrap());
         before.set_player(1001, "127.0.0.1:5001".parse().unwrap());
-        before.start_match(8, &[1000, 1001], info());
+        before.start_match(mid(8), &[1000, 1001], info());
         let saved = before.save();
         drop(before);
         // While the lobby was down, nothing changed: the tunnels keep it all.
@@ -565,7 +662,7 @@ mod tests {
         after.restore(&saved).unwrap();
         after.connect_now();
         assert_eq!(tunnel.lock().unwrap().players().len(), 2);
-        assert_eq!(tunnel.lock().unwrap().sessions(), [8]);
+        assert_eq!(tunnel.lock().unwrap().sessions(), [mid(8)]);
         // A lobby that lost its state takes the tunnels' along with it.
         let mut fresh = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
         fresh.connect_now();
@@ -590,6 +687,82 @@ mod tests {
         after.set_player(1001, "127.0.0.1:5001".parse().unwrap());
         after.connect_now();
         assert_eq!(after.port(1000, 1001).unwrap(), port);
+    }
+
+    #[test]
+    fn a_live_poll_reads_the_hub_in_the_tunnels_process() {
+        use crate::live::{LiveFrame, LivePoll, LiveSource};
+
+        let (tunnel, address) = tunnels();
+        let waiting_address = address.clone();
+        let client = LiveClient::new(address, "secret".into());
+        assert!(matches!(
+            client.live_poll(mid(7), 0, Duration::ZERO),
+            LivePoll::Unknown
+        ));
+        {
+            let mut guard = tunnel.lock().unwrap();
+            guard.start_match(mid(7), &[1000, 1001], info());
+            guard.live_hub().append(
+                mid(7),
+                vec![LiveFrame {
+                    t: 0,
+                    sender: 1000,
+                    car: 7,
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                    steering: 127,
+                    place: 2,
+                    extra: 0,
+                }],
+                Vec::new(),
+                None,
+                None,
+            );
+        }
+        let LivePoll::Reset(snapshot) = client.live_poll(mid(7), 0, Duration::ZERO) else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(snapshot.frames.len(), 1);
+        assert_eq!(
+            client.live_list(),
+            [LiveListEntry {
+                id: mid(7),
+                track: None,
+                mode: Some(0),
+                visibility: None,
+            }]
+        );
+        // A poll already waiting is released by the next batch.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = LiveClient::new(waiting_address, "secret".into());
+        let seen = std::thread::spawn(move || {
+            let _ = tx.send(waiting.live_poll(mid(7), snapshot.seq, Duration::from_secs(10)));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        tunnel.lock().unwrap().live_hub().append(
+            mid(7),
+            vec![LiveFrame {
+                t: 250,
+                sender: 1000,
+                car: 7,
+                x: 2.0,
+                y: 2.0,
+                z: 3.0,
+                steering: 127,
+                place: 2,
+                extra: 0,
+            }],
+            Vec::new(),
+            None,
+            None,
+        );
+        let LivePoll::Batches { batches, .. } = rx.recv().unwrap() else {
+            panic!("expected the published batch");
+        };
+        assert_eq!(batches[0].frames[0].t, 250);
+        seen.join().unwrap();
     }
 
     #[test]

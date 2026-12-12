@@ -10,9 +10,24 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use crate::raceprotocol::{self, RaceEvent};
+use uuid::Uuid;
 
 const MAGIC: &[u8; 8] = b"SSRACE1\0";
-const VERSION: u32 = 1;
+/// Version 2 stores the match's UUID in the header.
+pub(crate) const VERSION: u32 = 2;
+/// Version 1 stored the match's old sequential ID as a u32.
+const VERSION_V1: u32 = 1;
+
+/// The UUID a pre-UUID sequential match ID converts to, in the migration
+/// (`migrations/0007_match_uuid.sql`) and in v1 replay headers alike:
+/// `00000000-0000-4000-8000-<id as 12 hex digits>`.
+pub fn legacy_uuid(value: u64) -> Uuid {
+    let mut bytes = [0u8; 16];
+    bytes[6] = 0x40;
+    bytes[8] = 0x80;
+    bytes[10..16].copy_from_slice(&(value & 0x0000_ffff_ffff_ffff).to_be_bytes()[2..]);
+    Uuid::from_bytes(bytes)
+}
 /// A sanity limit: a 64 MB file is far more than a real race.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A sanity limit for the API: several races' worth of updates.
@@ -62,7 +77,7 @@ pub struct Car {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replay {
-    pub match_id: u32,
+    pub match_id: Uuid,
     pub players: Vec<u32>,
     /// The cell size used to unwrap the half-float positions; 0 means raw.
     pub cell: f32,
@@ -95,6 +110,28 @@ fn take_u16(data: &mut &[u8]) -> io::Result<u16> {
     Ok(u16::from_le_bytes(head.try_into().unwrap()))
 }
 
+/// The header after the magic: the match's UUID and its players. Version 1
+/// files carry a sequential ID, widened with `legacy_uuid`.
+fn header(data: &mut &[u8]) -> io::Result<(Uuid, Vec<u32>)> {
+    let match_id = match take_u32(data)? {
+        VERSION_V1 => legacy_uuid(u64::from(take_u32(data)?)),
+        VERSION => {
+            let (head, tail) = data
+                .split_at_checked(16)
+                .ok_or_else(|| invalid("truncated replay"))?;
+            *data = tail;
+            Uuid::from_bytes(head.try_into().unwrap())
+        }
+        _ => return Err(invalid("unsupported replay version")),
+    };
+    let player_count = take_u32(data)?.min(64);
+    let mut players = Vec::with_capacity(player_count as usize);
+    for _ in 0..player_count {
+        players.push(take_u32(data)?);
+    }
+    Ok((match_id, players))
+}
+
 /// Reads a replay file. The caller is responsible for keeping the path private;
 /// what this returns has no raw packets and no addresses.
 pub fn read(path: &Path) -> io::Result<Replay> {
@@ -115,14 +152,7 @@ pub fn setup(path: &Path) -> io::Result<Option<(u8, u8)>> {
         return Err(invalid("not a replay file"));
     }
     data = &data[MAGIC.len()..];
-    if take_u32(&mut data)? != VERSION {
-        return Err(invalid("unsupported replay version"));
-    }
-    take_u32(&mut data)?;
-    let players = take_u32(&mut data)?.min(64);
-    for _ in 0..players {
-        take_u32(&mut data)?;
-    }
+    header(&mut data)?;
     let mut found = None;
     while data.len() >= 10 {
         take_u32(&mut data)?;
@@ -158,15 +188,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         return Err(invalid("not a replay file"));
     }
     data = &data[MAGIC.len()..];
-    if take_u32(&mut data)? != VERSION {
-        return Err(invalid("unsupported replay version"));
-    }
-    let match_id = take_u32(&mut data)?;
-    let player_count = take_u32(&mut data)?.min(64);
-    let mut players = Vec::with_capacity(player_count as usize);
-    for _ in 0..player_count {
-        players.push(take_u32(&mut data)?);
-    }
+    let (match_id, players) = header(&mut data)?;
 
     let mut frames = Vec::new();
     // Retransmissions repeat the same car state; keep only the first copy.
@@ -276,7 +298,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
 
 /// The cars of a race, numbered from the room state's slots where it allows
 /// and from the senders' order otherwise.
-fn cars_in_race(
+pub(crate) fn cars_in_race(
     senders: &[u32],
     parity: &HashMap<u32, [u32; 2]>,
     order: &HashMap<u32, Vec<u32>>,
@@ -613,7 +635,7 @@ mod tests {
     fn replay_of(name: &str, records: &[(u32, Vec<u8>)]) -> Replay {
         let mut file = MAGIC.to_vec();
         file.extend_from_slice(&VERSION.to_le_bytes());
-        file.extend_from_slice(&7u32.to_le_bytes());
+        file.extend_from_slice(Uuid::from_u128(7).as_bytes());
         file.extend_from_slice(&2u32.to_le_bytes());
         file.extend_from_slice(&1000u32.to_le_bytes());
         file.extend_from_slice(&1005u32.to_le_bytes());
@@ -768,7 +790,7 @@ mod tests {
     fn reads_a_car_frame_without_the_datagram() {
         let datagram = car_datagram();
         let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
         file.extend_from_slice(&7u32.to_le_bytes());
         file.extend_from_slice(&1u32.to_le_bytes());
         file.extend_from_slice(&1000u32.to_le_bytes());
@@ -779,7 +801,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ssr-replay-read-{}", std::process::id()));
         fs::write(&path, &file).unwrap();
         let replay = read(&path).unwrap();
-        assert_eq!(replay.match_id, 7);
+        assert_eq!(replay.match_id, legacy_uuid(7));
         assert_eq!(replay.players, [1000]);
         assert_eq!(replay.frames.len(), 1);
         assert_eq!(replay.frames[0].object, 7);
@@ -793,7 +815,7 @@ mod tests {
         let host = car_datagram_of(7);
         let guest = car_datagram_of(9);
         let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
         file.extend_from_slice(&7u32.to_le_bytes());
         // The header only knows the host: the guest joined the lobby afterwards.
         file.extend_from_slice(&1u32.to_le_bytes());
@@ -859,7 +881,7 @@ mod tests {
         // guest first. The host's power play for car 0 shows the even cars are
         // the host's.
         let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
         file.extend_from_slice(&7u32.to_le_bytes());
         file.extend_from_slice(&2u32.to_le_bytes());
         file.extend_from_slice(&1005u32.to_le_bytes());
@@ -906,7 +928,7 @@ mod tests {
         let first = car_datagram_of(7);
         let second = car_datagram_of(9);
         let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&VERSION.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
         file.extend_from_slice(&7u32.to_le_bytes());
         file.extend_from_slice(&2u32.to_le_bytes());
         file.extend_from_slice(&1000u32.to_le_bytes());

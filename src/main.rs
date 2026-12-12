@@ -7,6 +7,7 @@ mod api;
 mod fakestation;
 mod health;
 mod limits;
+mod live;
 mod matchmaking;
 mod metrics;
 mod migrate;

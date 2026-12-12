@@ -14,11 +14,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::accounts::{AccountError, Accounts, Database, MatchRow, NowRow};
+use crate::accounts::{AccountError, Accounts, Database, LiveRow, MatchRow, NowRow};
+use crate::live::{LiveBatch, LiveCar, LiveFrame, LiveMeta, LivePoll, LiveSource, PHASE_ENDED};
 use crate::replay;
 use crate::server::Config;
 use crate::stats::ModeCounts;
 use crate::tunnel::{virtual_address, VirtualAddress};
+use uuid::Uuid;
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
@@ -27,6 +29,9 @@ const MAX_BODY: usize = 64 * 1024;
 pub struct State {
     pub database: Arc<Database>,
     pub config: Arc<Config>,
+    /// Where live batches come from: this process's hub, or the tunnels
+    /// process over its control connection (`tunnelcontrol::LiveClient`).
+    pub live: Arc<dyn LiveSource>,
 }
 
 struct Request {
@@ -181,7 +186,7 @@ struct MatchPlayerView {
 
 #[derive(Serialize)]
 struct MatchView {
-    id: i64,
+    id: Uuid,
     lobby: u32,
     host: String,
     mode: Option<i16>,
@@ -279,33 +284,45 @@ fn ai_names(
     row: &crate::accounts::ReplayRow,
     cars: &[replay::Car],
 ) -> std::collections::HashMap<u8, &'static str> {
-    let mut names = std::collections::HashMap::new();
-    let (Some(seed), Some(difficulty)) = (row.ai_seed, row.difficulty) else {
-        return names;
-    };
     let Some(models) = row
         .players
         .iter()
         .map(|player| player.car.as_deref())
         .collect::<Option<Vec<&str>>>()
     else {
+        return std::collections::HashMap::new();
+    };
+    let numbered: Vec<(u8, bool)> = cars.iter().map(|car| (car.number, car.ai)).collect();
+    ai_names_for(row.ai_seed, row.difficulty, &models, &numbered)
+}
+
+/// The names behind `ai_names`, for a live match's cars as they are answered
+/// mid-race: `numbered` is each car's (number, is-AI).
+fn ai_names_for(
+    seed: Option<u32>,
+    difficulty: Option<u8>,
+    models: &[&str],
+    numbered: &[(u8, bool)],
+) -> std::collections::HashMap<u8, &'static str> {
+    let mut names = std::collections::HashMap::new();
+    let (Some(seed), Some(difficulty)) = (seed, difficulty) else {
         return names;
     };
-    let Some(picks) = crate::aidrivers::pick(&models, difficulty, seed) else {
+    let Some(picks) = crate::aidrivers::pick(models, difficulty, seed) else {
         return names;
     };
-    let players = cars.iter().filter(|car| !car.ai).count();
+    let players = numbered.iter().filter(|&&(_, ai)| !ai).count();
     // Only when the numbering came from the slots: the players' cars first.
     if players != models.len()
-        || cars
+        || numbered
             .iter()
-            .any(|car| car.ai != (usize::from(car.number) >= players))
+            .any(|&(number, ai)| ai != (usize::from(number) >= players))
     {
         return names;
     }
-    for car in cars.iter().filter(|car| car.ai) {
-        if let Some(driver) = picks.get(usize::from(car.number) - players) {
-            names.insert(car.number, driver.name);
+    for &(number, _) in numbered.iter().filter(|&&(_, ai)| ai) {
+        if let Some(driver) = picks.get(usize::from(number) - players) {
+            names.insert(number, driver.name);
         }
     }
     names
@@ -313,7 +330,7 @@ fn ai_names(
 
 #[derive(Serialize)]
 struct ReplayView {
-    id: i64,
+    id: Uuid,
     cell: f32,
     /// The track byte from the tunnel, 0 to 14, or unknown.
     track: Option<i16>,
@@ -321,6 +338,208 @@ struct ReplayView {
     frames: Vec<ReplayFrameView>,
     events: Vec<ReplayEventView>,
     cars: Vec<ReplayCarView>,
+}
+
+#[derive(Serialize)]
+struct LiveFrameView {
+    t: u32,
+    sender: u32,
+    car: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    steering: u8,
+    place: u8,
+    extra: u8,
+}
+
+impl From<&LiveFrame> for LiveFrameView {
+    fn from(frame: &LiveFrame) -> Self {
+        LiveFrameView {
+            t: frame.t,
+            sender: frame.sender,
+            car: frame.car,
+            x: frame.x,
+            y: frame.y,
+            z: frame.z,
+            steering: frame.steering,
+            place: frame.place,
+            extra: frame.extra,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LiveEventView {
+    t: u32,
+    kind: &'static str,
+    car: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<u8>,
+}
+
+fn live_event_kind(kind: u8) -> &'static str {
+    match kind {
+        crate::live::EVENT_POWERPLAY => "powerplay",
+        crate::live::EVENT_WRECK => "wreck",
+        crate::live::EVENT_TAKEDOWN => "takedown",
+        _ => "reset",
+    }
+}
+
+#[derive(Serialize)]
+struct LiveCarView {
+    number: u8,
+    object: u32,
+    sender: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<u32>,
+    ai: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'static str>,
+}
+
+/// The live cars with their AI drivers' names when the race recorded what
+/// they were picked from, as in a replay.
+fn live_car_views(row: Option<&LiveRow>, cars: &[LiveCar]) -> Vec<LiveCarView> {
+    let names = match row {
+        Some(row) => match row
+            .players
+            .iter()
+            .map(|player| player.car.as_deref())
+            .collect::<Option<Vec<&str>>>()
+        {
+            Some(models) => {
+                let numbered: Vec<(u8, bool)> =
+                    cars.iter().map(|car| (car.number, car.ai)).collect();
+                ai_names_for(row.ai_seed, row.difficulty, &models, &numbered)
+            }
+            None => std::collections::HashMap::new(),
+        },
+        None => std::collections::HashMap::new(),
+    };
+    cars.iter()
+        .map(|car| LiveCarView {
+            number: car.number,
+            object: car.object,
+            sender: car.sender,
+            driver: car.driver,
+            ai: car.ai,
+            name: names.get(&car.number).copied(),
+        })
+        .collect()
+}
+
+fn live_phase(phase: u8) -> &'static str {
+    if phase == PHASE_ENDED {
+        "ended"
+    } else {
+        "racing"
+    }
+}
+
+#[derive(Serialize)]
+struct LiveMetaView {
+    track: Option<i16>,
+    mode: Option<i16>,
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roads: Option<serde_json::Value>,
+}
+
+fn live_meta_view(meta: &LiveMeta) -> LiveMetaView {
+    LiveMetaView {
+        track: meta.track.map(i16::from),
+        mode: meta.mode.map(i16::from),
+        phase: live_phase(meta.phase),
+        next: meta.next,
+        roads: meta
+            .roads
+            .as_deref()
+            .and_then(|roads| serde_json::from_str(roads).ok()),
+    }
+}
+
+#[derive(Serialize)]
+struct LiveBatchView {
+    seq: u64,
+    frames: Vec<LiveFrameView>,
+    events: Vec<LiveEventView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cars: Option<Vec<LiveCarView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<LiveMetaView>,
+}
+
+fn live_batch_view(row: Option<&LiveRow>, batch: &LiveBatch) -> LiveBatchView {
+    LiveBatchView {
+        seq: batch.seq,
+        frames: batch.frames.iter().map(LiveFrameView::from).collect(),
+        events: batch
+            .events
+            .iter()
+            .map(|event| LiveEventView {
+                t: event.t,
+                kind: live_event_kind(event.kind),
+                car: event.car,
+                by: event.by,
+            })
+            .collect(),
+        cars: batch.cars.as_ref().map(|cars| live_car_views(row, cars)),
+        meta: batch.meta.as_ref().map(live_meta_view),
+    }
+}
+
+#[derive(Serialize)]
+struct LiveSnapshotView {
+    id: Uuid,
+    track: Option<i16>,
+    mode: Option<i16>,
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<Uuid>,
+    frames: Vec<LiveFrameView>,
+    events: Vec<LiveEventView>,
+    cars: Vec<LiveCarView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roads: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct LivePollView {
+    seq: u64,
+    ended: bool,
+    reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<LiveSnapshotView>,
+    batches: Vec<LiveBatchView>,
+    players: Vec<MatchPlayerView>,
+    track: Option<i16>,
+    mode: Option<i16>,
+}
+
+fn live_players_view(row: &LiveRow) -> Vec<MatchPlayerView> {
+    row.players
+        .iter()
+        .map(|player| MatchPlayerView {
+            pid: player.pid,
+            name: player.name.clone(),
+            car: player.car.clone(),
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct LiveListView {
+    id: Uuid,
+    track: Option<i16>,
+    mode: Option<i16>,
+    visibility: Option<i16>,
+    #[serde(rename = "startedAt")]
+    started_at: String,
+    players: Vec<MatchPlayerView>,
 }
 
 fn json<T: Serialize>(status: u16, value: &T) -> (u16, String) {
@@ -614,6 +833,34 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 Err(message) => account_error(AccountError::Database(message)),
             }
         }
+        ("GET", ["api", "v1", "matches", "live"]) => {
+            if crate::server::switched_on("SPLITSECPC_NO_LIVE") {
+                return error(404, "not_live", "Live viewing is off.");
+            }
+            // Only public races are listed. A private race's UUID is its
+            // capability: watchable by link, advertised nowhere while it
+            // runs (it joins the public history once it has ended, like
+            // replays do).
+            let mut listed = Vec::new();
+            for entry in state.live.live_list() {
+                if entry.visibility != Some(1) {
+                    continue;
+                }
+                match state.database.match_live(entry.id) {
+                    Ok(Some(row)) => listed.push(LiveListView {
+                        id: entry.id,
+                        track: row.track,
+                        mode: row.mode,
+                        visibility: row.visibility,
+                        started_at: row.started_at.clone(),
+                        players: live_players_view(&row),
+                    }),
+                    Ok(None) => continue,
+                    Err(message) => return account_error(AccountError::Database(message)),
+                }
+            }
+            json(200, &serde_json::json!({ "matches": listed }))
+        }
         ("GET", ["api", "v1", "matches"]) => {
             let number = |name: &str| {
                 request.query.split('&').find_map(|pair| {
@@ -640,7 +887,7 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
             }
         }
         ("GET", ["api", "v1", "matches", id, "replay"]) => {
-            let Ok(id) = id.parse::<i64>() else {
+            let Ok(id) = id.parse::<Uuid>() else {
                 return error(400, "invalid", "invalid match ID");
             };
             let row = match state.database.match_replay(id) {
@@ -860,12 +1107,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
 }
 
 /// Reads the request line and headers, then the body. One request per
-/// connection.
-fn answer(stream: &mut TcpStream, state: &State, token: &str) -> io::Result<()> {
-    let Some(request) = read_request(stream)? else {
-        return Ok(());
-    };
-    let (status, body) = handle(&request, state, token);
+fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -880,6 +1122,144 @@ fn answer(stream: &mut TcpStream, state: &State, token: &str) -> io::Result<()> 
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// `GET /api/v1/matches/{id}/live?since=N&wait_ms=M`: one held poll for the
+/// batches after `since`, released by the next published batch or after
+/// `wait_ms`. The website chains these (one per watched match, shared by
+/// its viewers) and relays them over SSE; holding a poll here holds only
+/// this connection's thread, never a lock: the hub wait is on its own
+/// condition variable, and the database row is read after it.
+fn handle_live(
+    stream: &mut TcpStream,
+    state: &State,
+    token: &str,
+    request: &Request,
+    id_text: &str,
+) -> io::Result<()> {
+    let expected = format!("Bearer {token}");
+    if request.header("authorization") != Some(expected.as_str()) {
+        let (status, body) = error(401, "unauthorized", "unauthorized");
+        return write_response(stream, status, &body);
+    }
+    if crate::server::switched_on("SPLITSECPC_NO_LIVE") {
+        let (status, body) = error(404, "not_live", "Live viewing is off.");
+        return write_response(stream, status, &body);
+    }
+    let Ok(id) = id_text.parse::<Uuid>() else {
+        let (status, body) = error(400, "invalid", "invalid match ID");
+        return write_response(stream, status, &body);
+    };
+    let number = |name: &str| {
+        request.query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| value.parse().ok()).flatten()
+        })
+    };
+    let since: u64 = number("since").unwrap_or(0);
+    let wait_ms = number("wait_ms").unwrap_or(900).min(5000);
+    let poll = state
+        .live
+        .live_poll(id, since, Duration::from_millis(wait_ms));
+    let (status, body) = match poll {
+        LivePoll::Unknown => {
+            crate::metrics::count("splitsecpc_live_polls_total", "result=\"unknown\"");
+            error(404, "not_live", "That match is not live.")
+        }
+        LivePoll::Reset(snapshot) => match state.database.match_live(id) {
+            Ok(Some(row)) => {
+                crate::metrics::count("splitsecpc_live_polls_total", "result=\"reset\"");
+                json(
+                    200,
+                    &LivePollView {
+                        seq: snapshot.seq,
+                        ended: snapshot.phase == PHASE_ENDED,
+                        reset: true,
+                        snapshot: Some(LiveSnapshotView {
+                            id,
+                            track: row.track.or(snapshot.track.map(i16::from)),
+                            mode: row.mode.or(snapshot.mode.map(i16::from)),
+                            phase: live_phase(snapshot.phase),
+                            next: snapshot.next,
+                            frames: snapshot.frames.iter().map(LiveFrameView::from).collect(),
+                            events: snapshot
+                                .events
+                                .iter()
+                                .map(|event| LiveEventView {
+                                    t: event.t,
+                                    kind: live_event_kind(event.kind),
+                                    car: event.car,
+                                    by: event.by,
+                                })
+                                .collect(),
+                            cars: live_car_views(Some(&row), &snapshot.cars),
+                            roads: snapshot
+                                .roads
+                                .as_deref()
+                                .and_then(|roads| serde_json::from_str(roads).ok()),
+                        }),
+                        batches: Vec::new(),
+                        players: live_players_view(&row),
+                        track: row.track,
+                        mode: row.mode,
+                    },
+                )
+            }
+            Ok(None) => error(404, "not_live", "That match is not live."),
+            Err(message) => account_error(AccountError::Database(message)),
+        },
+        LivePoll::Batches {
+            seq,
+            ended,
+            batches,
+        } => match state.database.match_live(id) {
+            Ok(row) => {
+                crate::metrics::count(
+                    "splitsecpc_live_polls_total",
+                    if batches.is_empty() {
+                        "result=\"wait\""
+                    } else {
+                        "result=\"frames\""
+                    },
+                );
+                json(
+                    200,
+                    &LivePollView {
+                        seq,
+                        ended,
+                        reset: false,
+                        snapshot: None,
+                        batches: batches
+                            .iter()
+                            .map(|batch| live_batch_view(row.as_ref(), batch))
+                            .collect(),
+                        players: row.as_ref().map(live_players_view).unwrap_or_default(),
+                        track: row.as_ref().and_then(|row| row.track),
+                        mode: row.as_ref().and_then(|row| row.mode),
+                    },
+                )
+            }
+            Err(message) => account_error(AccountError::Database(message)),
+        },
+    };
+    write_response(stream, status, &body)
+}
+
+/// connection.
+fn answer(stream: &mut TcpStream, state: &State, token: &str) -> io::Result<()> {
+    let Some(request) = read_request(stream)? else {
+        return Ok(());
+    };
+    // The live poll waits on the hub before it can answer, so it is served
+    // here rather than through `handle`'s buffered reply.
+    if request.method == "GET" {
+        let parts: Vec<&str> = request.path.trim_matches('/').split('/').collect();
+        if matches!(parts.as_slice(), ["api", "v1", "matches", _id, "live"]) {
+            return handle_live(stream, state, token, &request, parts[3]);
+        }
+    }
+    let (status, body) = handle(&request, state, token);
+    write_response(stream, status, &body)
 }
 
 /// Serves the API. There is no public listener: the token and the
@@ -927,5 +1307,133 @@ mod tests {
         assert_eq!(replay_in(&dir, ""), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A live source with one canned snapshot, for the endpoint test.
+    struct FakeLive(Uuid, u32);
+
+    impl LiveSource for FakeLive {
+        fn live_poll(&self, id: Uuid, _since: u64, _wait: Duration) -> LivePoll {
+            if id != self.0 {
+                return LivePoll::Unknown;
+            }
+            LivePoll::Reset(Box::new(crate::live::LiveSnapshot {
+                seq: 1,
+                track: Some(4),
+                mode: Some(0),
+                visibility: Some(1),
+                phase: crate::live::PHASE_RACING,
+                next: None,
+                frames: vec![LiveFrame {
+                    t: 0,
+                    sender: 1000,
+                    car: 7,
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                    steering: 127,
+                    place: 2,
+                    extra: 0,
+                }],
+                events: Vec::new(),
+                cars: vec![LiveCar {
+                    number: 0,
+                    object: 7,
+                    sender: 1000,
+                    driver: Some(self.1),
+                    ai: false,
+                }],
+                roads: Some("{\"nodes\":[]}".into()),
+                last_t: 0,
+            }))
+        }
+
+        fn live_list(&self) -> Vec<crate::live::LiveListEntry> {
+            vec![crate::live::LiveListEntry {
+                id: self.0,
+                track: Some(4),
+                mode: Some(0),
+                visibility: Some(1),
+            }]
+        }
+    }
+
+    fn get_json(address: std::net::SocketAddr, path: &str) -> serde_json::Value {
+        use std::io::Read as _;
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        let body = reply.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+    }
+
+    /// Needs a migrated database: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_live_poll_enriches_the_snapshot_with_the_match_row() {
+        let url = std::env::var("SPLITSECPC_DATABASE")
+            .unwrap_or_else(|_| crate::accounts::DEFAULT_DATABASE.to_string());
+        let database = Arc::new(Database::connect(&url).unwrap());
+        let user_id = 990_000_003;
+        let (account, _) = database
+            .create_for_user(user_id, "zz liveapi-Q7Z", Some("secret"))
+            .unwrap();
+        let id = database
+            .match_started(9_000_004, account.pid, Some(0), Some(1), &[account.pid])
+            .unwrap();
+        database.match_car(id, account.pid, "Musclecar_01").unwrap();
+        database.match_track(id, 0, 4).unwrap();
+
+        let config = Arc::new(Config {
+            accounts: Arc::clone(&database) as Arc<dyn Accounts>,
+            secure_address: "127.0.0.1".into(),
+            secure_port: 31121,
+            ticket_key: [0; 16],
+            matchmaking: std::sync::Mutex::new(crate::matchmaking::Matchmaking::default()),
+            signed_out: std::sync::Mutex::new(Vec::new()),
+            notifications: false,
+            open_registration: false,
+            capacity: 0,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let state = State {
+            database: Arc::clone(&database),
+            config,
+            live: Arc::new(FakeLive(id, account.pid)),
+        };
+        let address = serve("127.0.0.1:0", "test-token".into(), state).unwrap();
+
+        let poll = get_json(
+            address,
+            &format!("/api/v1/matches/{id}/live?since=0&wait_ms=0"),
+        );
+        assert_eq!(poll["reset"], true);
+        assert_eq!(poll["seq"], 1);
+        assert_eq!(poll["snapshot"]["track"], 4);
+        assert_eq!(poll["snapshot"]["phase"], "racing");
+        assert_eq!(poll["snapshot"]["frames"][0]["car"], 7);
+        assert_eq!(poll["snapshot"]["cars"][0]["driver"], account.pid);
+        assert_eq!(poll["players"][0]["name"], "zz liveapi-Q7Z");
+        assert_eq!(poll["players"][0]["car"], "Musclecar_01");
+
+        let listed = get_json(address, "/api/v1/matches/live");
+        assert_eq!(listed["matches"][0]["id"], id.to_string());
+        assert_eq!(listed["matches"][0]["players"][0]["name"], "zz liveapi-Q7Z");
+
+        let missing = get_json(
+            address,
+            &format!("/api/v1/matches/{}/live?since=0&wait_ms=0", Uuid::nil()),
+        );
+        assert_eq!(missing["code"], "not_live");
+
+        database.match_discarded(id).unwrap();
+        database
+            .anonymize(user_id, Some(account.pid as i32))
+            .unwrap();
     }
 }

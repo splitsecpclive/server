@@ -21,6 +21,7 @@ use crate::roads;
 use postgres::error::SqlState;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::{Client, NoTls};
+use uuid::Uuid;
 
 use crate::crypto::{self, derive_key, principal_key};
 use crate::stats::ModeCounts;
@@ -78,7 +79,7 @@ pub struct MatchPlayerRow {
 /// One started match, for the public history page.
 #[derive(Debug, Clone)]
 pub struct MatchRow {
-    pub id: i64,
+    pub id: Uuid,
     pub lobby: u32,
     pub host: String,
     pub mode: Option<i16>,
@@ -89,6 +90,20 @@ pub struct MatchRow {
     pub players: Vec<MatchPlayerRow>,
     /// The private replay file's name, if one was stored (it may since have been removed).
     pub replay_file: Option<String>,
+}
+
+/// A match still being recorded, as the live view shows it: its players and
+/// what the API needs to name the cars (`ai_seed`, `difficulty`), whether or
+/// not it has ended or has a replay file yet.
+pub struct LiveRow {
+    pub track: Option<i16>,
+    pub mode: Option<i16>,
+    pub visibility: Option<i16>,
+    /// ISO 8601 in UTC, as PostgreSQL formats it.
+    pub started_at: String,
+    pub ai_seed: Option<u32>,
+    pub difficulty: Option<u8>,
+    pub players: Vec<MatchPlayerRow>,
 }
 
 /// A match's private replay file and the players it belongs to.
@@ -194,34 +209,34 @@ pub trait Accounts: Send + Sync {
         _mode: Option<u8>,
         _visibility: Option<u8>,
         _participants: &[u32],
-    ) -> Result<i64, String> {
-        Ok(0)
+    ) -> Result<Uuid, String> {
+        Ok(Uuid::nil())
     }
 
     /// The track and mode the tunnel saw, once the host sends them.
-    fn match_track(&self, _id: i64, _mode: u8, _track: u8) -> Result<(), String> {
+    fn match_track(&self, _id: Uuid, _mode: u8, _track: u8) -> Result<(), String> {
         Ok(())
     }
 
     /// A player's car, once the tunnel sees their player-data message.
-    fn match_car(&self, _id: i64, _pid: u32, _car: &str) -> Result<(), String> {
+    fn match_car(&self, _id: Uuid, _pid: u32, _car: &str) -> Result<(), String> {
         Ok(())
     }
 
     /// The room-state stamp and difficulty a race's AI drivers were picked
     /// from, recorded at its first car update.
-    fn match_ai(&self, _id: i64, _seed: u32, _difficulty: Option<u8>) -> Result<(), String> {
+    fn match_ai(&self, _id: Uuid, _seed: u32, _difficulty: Option<u8>) -> Result<(), String> {
         Ok(())
     }
 
     /// Marks the match as over and records the private replay file.
-    fn match_ended(&self, _id: i64, _replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
+    fn match_ended(&self, _id: Uuid, _replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
         Ok(())
     }
 
     /// Drops a match row that never carried a race, so opening a lobby does not
     /// leave an empty entry in the history.
-    fn match_discarded(&self, _id: i64) -> Result<(), String> {
+    fn match_discarded(&self, _id: Uuid) -> Result<(), String> {
         Ok(())
     }
 
@@ -237,12 +252,17 @@ pub trait Accounts: Send + Sync {
     }
 
     /// A player who joined the lobby after the launch.
-    fn match_player(&self, _id: i64, _pid: u32) -> Result<(), String> {
+    fn match_player(&self, _id: Uuid, _pid: u32) -> Result<(), String> {
         Ok(())
     }
 
     /// A match's private replay file and its players, if it has one.
-    fn match_replay(&self, _id: i64) -> Result<Option<ReplayRow>, String> {
+    fn match_replay(&self, _id: Uuid) -> Result<Option<ReplayRow>, String> {
+        Ok(None)
+    }
+
+    /// A match's row for the live view, ended or not, replay or not.
+    fn match_live(&self, _id: Uuid) -> Result<Option<LiveRow>, String> {
         Ok(None)
     }
 
@@ -250,7 +270,7 @@ pub trait Accounts: Send + Sync {
     /// added, if that match was folded in before.
     fn road_fold(
         &self,
-        _match_id: i64,
+        _match_id: Uuid,
         _track: i16,
         _totals: &roads::Totals,
     ) -> Result<bool, String> {
@@ -273,12 +293,12 @@ pub trait Accounts: Send + Sync {
 
     /// Ended matches with a replay and a known track, not yet folded into the
     /// road totals, oldest first: (match, track).
-    fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
+    fn road_unfolded(&self) -> Result<Vec<(Uuid, i16)>, String> {
         Ok(Vec::new())
     }
 
     /// Ended matches with a replay but no track, oldest first: (match, file).
-    fn untracked_replays(&self) -> Result<Vec<(i64, String)>, String> {
+    fn untracked_replays(&self) -> Result<Vec<(Uuid, String)>, String> {
         Ok(Vec::new())
     }
 }
@@ -771,7 +791,7 @@ impl Database {
                 "createdAt": row.get::<_, String>(2),
             })).collect::<Vec<_>>(),
             "matches": matches.iter().map(|row| serde_json::json!({
-                "id": row.get::<_, i64>(0),
+                "id": row.get::<_, Uuid>(0),
                 "account": row.get::<_, String>(1),
                 "car": row.get::<_, Option<String>>(2),
                 "mode": row.get::<_, Option<i16>>(3),
@@ -942,7 +962,12 @@ pub fn watch_passwords(url: &str, mut changed: impl FnMut(u32)) -> Result<(), St
 const NAME_TAKEN: &str = "SELECT 1 FROM accounts WHERE lower(username) = lower($1) AND pid <> $2";
 
 impl Accounts for Database {
-    fn road_fold(&self, match_id: i64, track: i16, totals: &roads::Totals) -> Result<bool, String> {
+    fn road_fold(
+        &self,
+        match_id: Uuid,
+        track: i16,
+        totals: &roads::Totals,
+    ) -> Result<bool, String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
@@ -1077,7 +1102,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn untracked_replays(&self) -> Result<Vec<(i64, String)>, String> {
+    fn untracked_replays(&self) -> Result<Vec<(Uuid, String)>, String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1091,7 +1116,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn road_unfolded(&self) -> Result<Vec<(i64, i16)>, String> {
+    fn road_unfolded(&self) -> Result<Vec<(Uuid, i16)>, String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1148,7 +1173,7 @@ impl Accounts for Database {
         mode: Option<u8>,
         visibility: Option<u8>,
         participants: &[u32],
-    ) -> Result<i64, String> {
+    ) -> Result<Uuid, String> {
         let _timer = query_timer();
         let error = |e: postgres::Error| e.to_string();
         let lobby = i32::try_from(lobby).map_err(|e| e.to_string())?;
@@ -1157,7 +1182,7 @@ impl Accounts for Database {
         let visibility = visibility.map(i16::from);
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut transaction = client.transaction().map_err(error)?;
-        let id: i64 = transaction
+        let id: Uuid = transaction
             .query_one(
                 "INSERT INTO matches (lobby_id, host_pid, mode, visibility)
                  VALUES ($1, $2, $3, $4) RETURNING id",
@@ -1179,7 +1204,7 @@ impl Accounts for Database {
         Ok(id)
     }
 
-    fn match_track(&self, id: i64, mode: u8, track: u8) -> Result<(), String> {
+    fn match_track(&self, id: Uuid, mode: u8, track: u8) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1191,7 +1216,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn match_ai(&self, id: i64, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
+    fn match_ai(&self, id: Uuid, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1203,7 +1228,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn match_car(&self, id: i64, pid: u32, car: &str) -> Result<(), String> {
+    fn match_car(&self, id: Uuid, pid: u32, car: &str) -> Result<(), String> {
         let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
@@ -1216,7 +1241,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn match_ended(&self, id: i64, replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
+    fn match_ended(&self, id: Uuid, replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         match replay {
@@ -1232,7 +1257,7 @@ impl Accounts for Database {
         .map_err(|e| e.to_string())
     }
 
-    fn match_discarded(&self, id: i64) -> Result<(), String> {
+    fn match_discarded(&self, id: Uuid) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         client
@@ -1263,7 +1288,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())?;
         let mut out: Vec<MatchRow> = Vec::new();
         for row in rows {
-            let id: i64 = row.get(0);
+            let id: Uuid = row.get(0);
             if out.last().map(|match_row| match_row.id) != Some(id) {
                 out.push(MatchRow {
                     id,
@@ -1301,7 +1326,7 @@ impl Accounts for Database {
         Ok(row.get(0))
     }
 
-    fn match_player(&self, id: i64, pid: u32) -> Result<(), String> {
+    fn match_player(&self, id: Uuid, pid: u32) -> Result<(), String> {
         let _timer = query_timer();
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
@@ -1315,7 +1340,7 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
-    fn match_replay(&self, id: i64) -> Result<Option<ReplayRow>, String> {
+    fn match_replay(&self, id: Uuid) -> Result<Option<ReplayRow>, String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let rows = client
@@ -1348,6 +1373,49 @@ impl Accounts for Database {
                     pid: row.get::<_, i32>(4).unsigned_abs(),
                     name: row.get(5),
                     car: row.get(6),
+                })
+                .collect(),
+        }))
+    }
+
+    fn match_live(&self, id: Uuid) -> Result<Option<LiveRow>, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let rows = client
+            .query(
+                "SELECT m.track, m.mode, m.visibility,
+                        to_char(m.started_at AT TIME ZONE 'UTC',
+                                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                        m.ai_seed, m.difficulty,
+                        p.pid, COALESCE(a.username, p.pid::text), p.car
+                 FROM matches m
+                 JOIN match_players p ON p.match_id = m.id
+                 LEFT JOIN accounts a ON a.pid = p.pid
+                 WHERE m.id = $1
+                 ORDER BY p.pid",
+                &[&id],
+            )
+            .map_err(|e| e.to_string())?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(LiveRow {
+            track: first.get(0),
+            mode: first.get(1),
+            visibility: first.get(2),
+            started_at: first.get(3),
+            ai_seed: first
+                .get::<_, Option<i64>>(4)
+                .and_then(|seed| u32::try_from(seed).ok()),
+            difficulty: first
+                .get::<_, Option<i16>>(5)
+                .and_then(|difficulty| u8::try_from(difficulty).ok()),
+            players: rows
+                .iter()
+                .map(|row| MatchPlayerRow {
+                    pid: row.get::<_, i32>(6).unsigned_abs(),
+                    name: row.get(7),
+                    car: row.get(8),
                 })
                 .collect(),
         }))
@@ -1499,7 +1567,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["id"] == id));
+            .any(|m| m["id"] == id.to_string()));
 
         // One account of the user, then all of them.
         let (spare, _) = database
@@ -1540,6 +1608,46 @@ mod tests {
             .execute(
                 "DELETE FROM accounts WHERE pid = ANY($1)",
                 &[&vec![pid, spare]],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_match_under_way_has_a_live_row() {
+        let database = Database::connect(&test_database()).unwrap();
+        let user = 990_000_002;
+        let (account, _) = database
+            .create_for_user(user, "zz live-Q7Z", Some("secret"))
+            .unwrap();
+        let id = database
+            .match_started(9_000_003, account.pid, Some(0), Some(1), &[account.pid])
+            .unwrap();
+        assert_ne!(id, Uuid::nil());
+        database.match_car(id, account.pid, "Musclecar_01").unwrap();
+        database.match_track(id, 0, 4).unwrap();
+        database.match_ai(id, 331, Some(2)).unwrap();
+
+        let row = database.match_live(id).unwrap().expect("the live row");
+        assert_eq!(row.track, Some(4));
+        assert_eq!(row.mode, Some(0));
+        assert_eq!(row.visibility, Some(1));
+        assert_eq!(row.ai_seed, Some(331));
+        assert_eq!(row.difficulty, Some(2));
+        assert_eq!(row.players.len(), 1);
+        assert_eq!(row.players[0].pid, account.pid);
+        assert_eq!(row.players[0].name, "zz live-Q7Z");
+        assert_eq!(row.players[0].car.as_deref(), Some("Musclecar_01"));
+        assert!(database.match_live(Uuid::nil()).unwrap().is_none());
+
+        let mut client = database.client.lock().unwrap();
+        client
+            .execute("DELETE FROM matches WHERE id = $1", &[&id])
+            .unwrap();
+        client
+            .execute(
+                "DELETE FROM accounts WHERE pid = $1",
+                &[&(account.pid as i32)],
             )
             .unwrap();
     }

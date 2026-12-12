@@ -104,6 +104,14 @@ Endpoints (implemented in `src/api.rs`):
 | `GET /api/v1/statistics/now` | only the current numbers, for the page's live updates |
 | `GET /api/v1/matches?limit=N&offset=M` | ended matches, newest first, skipping `M` (at most 100 a page), with host, mode, map, players and cars; `total` counts them all, for paging |
 | `GET /api/v1/matches/{id}/replay` | decoded car frames for the viewer: time, sender, car, position, steering and place; no packets, addresses or station URLs |
+| `GET /api/v1/matches/live` | public matches under way, with host, mode, map and players, for the history page's live section (private matches are watchable by link, listed nowhere) |
+| `GET /api/v1/matches/{id}/live?since=N&wait_ms=M` | one held poll for a match under way: the batches after sequence `N` (decoded frames, race events, car numbering, and the road map built so far), or a snapshot when `reset` is set; waits up to `M` ms for the next batch, so the website chains these and relays them over SSE. 404 `not_live` when the match is not being raced (or live viewing is off, `SPLITSECPC_NO_LIVE=1`) |
+
+Match IDs are UUIDs (`migrations/0007_match_uuid.sql`): a match's URL is
+unguessable, which is what makes a private race watchable by link while it
+runs. Matches recorded before the conversion carry the deterministic UUID
+derived from their old sequential number, and the website resolves a legacy
+numeric `/matches/123` link to it.
 
 `now` holds `players`, `lobbies`, `lobby_players`, `modes` (`race`,
 `elimination` and `survival`, each with `public` and `private` player counts)
@@ -120,7 +128,7 @@ own testing out of the public charts; the live `now` values are not filtered.
 
 Responses are JSON. Errors are `{ "error": "...", "code": "..." }` with `400`,
 `401`, `404`, `409` (name taken, too many accounts) or `500`. `code` is one of
-`invalid`, `taken`, `too_many`, `not_found`, `unauthorized` or `unavailable`, so
+`invalid`, `taken`, `too_many`, `not_found`, `not_live`, `unauthorized` or `unavailable`, so
 the website can branch without matching a message. A key is never logged or
 returned. The API uses the game server's existing name rules, password
 generator and key derivation; the web app no longer needs its own copy for its

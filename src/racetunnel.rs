@@ -29,6 +29,7 @@ use crate::limits::Buckets;
 use crate::metrics;
 use crate::raceprotocol::{Anomaly, Event, Inspector};
 use crate::rmc::{Reader, Writer};
+use uuid::Uuid;
 
 /// Ports from the first one up (31200 to 32767, the top of the default
 /// Kubernetes nodePort range). A full lobby of eight takes 56, so this holds
@@ -72,9 +73,9 @@ struct Table {
     capture: Option<File>,
     /// The private replay files, and the matches in progress.
     replay_dir: Option<PathBuf>,
-    matches: HashMap<i64, ActiveMatch>,
+    matches: HashMap<Uuid, ActiveMatch>,
     /// Which match a signed-in player is racing in.
-    active: HashMap<u32, i64>,
+    active: HashMap<u32, Uuid>,
     /// The last setup and car seen from a player, so a lobby choice made just
     /// before the launch is not lost.
     pending: HashMap<u32, PendingMatch>,
@@ -83,6 +84,8 @@ struct Table {
     /// or from `fake_pid` are answered by it instead of forwarded.
     fake: Option<crate::fakestation::FakeStation>,
     fake_pid: u32,
+    /// Decoded races under way, for whoever watches them live (`live.rs`).
+    live: Arc<crate::live::LiveHub>,
 }
 
 #[derive(Default)]
@@ -147,7 +150,7 @@ pub struct MatchInfo {
 struct ActiveMatch {
     /// The match row the lobby launched. Rematches get new rows, but they all
     /// belong to this session, which is what the lobby later ends.
-    session: i64,
+    session: Uuid,
     info: Option<MatchInfo>,
     /// PIDs in the race, and the car each was seen in.
     players: HashMap<u32, Option<String>>,
@@ -174,6 +177,23 @@ struct ActiveMatch {
     /// Whether any car update was recorded; an empty "match" is not a race.
     cars: u64,
     replay: Option<ReplayFile>,
+    /// Live decode of this race (`live.rs`): the frames and events so far,
+    /// deduplicated and unwrapped as they arrive, and the state
+    /// `replay::cars_in_race` answers from at the end of a recording.
+    live_seen: std::collections::HashSet<(u32, u16, u32, u32, u32)>,
+    live_last: HashMap<u32, [f32; 3]>,
+    live_last_node: HashMap<u32, u16>,
+    live_anchor: Option<u16>,
+    frames_buf: Vec<crate::replay::Frame>,
+    events_buf: Vec<crate::replay::Event>,
+    event_keys: std::collections::HashSet<Vec<u8>>,
+    senders: Vec<u32>,
+    parity: HashMap<u32, [u32; 2]>,
+    order: HashMap<u32, Vec<u32>>,
+    local: HashMap<u32, u32>,
+    room: Option<[u32; 8]>,
+    slot_cars: HashMap<u32, (u32, bool)>,
+    cars_cache: Vec<crate::replay::Car>,
 }
 
 /// A private, append-only file of the datagrams a race carried.
@@ -205,7 +225,7 @@ struct ReplayFile {
 }
 
 impl ReplayFile {
-    fn create(dir: &Path, match_id: i64, players: &[u32]) -> io::Result<Self> {
+    fn create(dir: &Path, match_id: Uuid, players: &[u32]) -> io::Result<Self> {
         create_dir_all(dir)?;
         let name = format!("match-{match_id}.race");
         // A file of the same name is overwritten: it no longer counts.
@@ -224,8 +244,8 @@ impl ReplayFile {
             name,
         };
         replay.write(b"SSRACE1\0")?;
-        replay.write(&1u32.to_le_bytes())?;
-        replay.write(&(match_id as u32).to_le_bytes())?;
+        replay.write(&crate::replay::VERSION.to_le_bytes())?;
+        replay.write(match_id.as_bytes())?;
         replay.write(&(players.len() as u32).to_le_bytes())?;
         for pid in players {
             replay.write(&pid.to_le_bytes())?;
@@ -273,9 +293,9 @@ impl ReplayFile {
 
 /// One change the tunnel found that the database should know about.
 enum MatchUpdate {
-    Track(i64, u8, u8),
-    Car(i64, u32, String),
-    Ai(i64, u32, Option<u8>),
+    Track(Uuid, u8, u8),
+    Car(Uuid, u32, String),
+    Ai(Uuid, u32, Option<u8>),
 }
 
 impl Table {
@@ -406,6 +426,178 @@ impl Table {
                     log_warn!("Match history: writing the replay file failed");
                     active.replay = None;
                 }
+                // The live feed: decode this datagram's car updates and
+                // events once, deduplicated and unwrapped as they arrive,
+                // for whoever is watching (`live.rs`). It rides on the
+                // samples already decoded above and must never hold traffic
+                // back: publishing is a vec append and a notify, and the
+                // road build runs on its own thread when one is due.
+                let time_ms = now.duration_since(active.started).as_millis() as u32;
+                if !active.senders.contains(&sender) {
+                    active.senders.push(sender);
+                }
+                let mut live_frames = Vec::new();
+                for sample in &cars {
+                    if active.live_seen.len() > 50_000 {
+                        active.live_seen.clear();
+                    }
+                    let key = (
+                        sample.object,
+                        sample.clock & 0x7fff,
+                        sample.position[0].to_bits(),
+                        sample.position[1].to_bits(),
+                        sample.position[2].to_bits(),
+                    );
+                    if !active.live_seen.insert(key) {
+                        continue;
+                    }
+                    let mut position = sample.position;
+                    if let Some(previous) = active.live_last.get(&sample.object).copied() {
+                        for (axis, previous) in position.iter_mut().zip(previous) {
+                            let turns = ((previous - *axis) / crate::replay::DEFAULT_CELL).round();
+                            *axis += turns * crate::replay::DEFAULT_CELL;
+                        }
+                    }
+                    active.live_last.insert(sample.object, position);
+                    let node = u16::from(sample.place) | u16::from(sample.extra) << 8;
+                    if let Some(previous) = active.live_last_node.insert(sample.object, node) {
+                        if previous != node && active.live_anchor.is_none() {
+                            active.live_anchor = Some(previous);
+                        }
+                    }
+                    if active.frames_buf.len() < 200_000 {
+                        active.frames_buf.push(crate::replay::Frame {
+                            time_ms,
+                            sender,
+                            object: sample.object,
+                            position,
+                            velocity: sample.velocity,
+                            clock: sample.clock & 0x7fff,
+                            steering: sample.steering,
+                            place: sample.place,
+                            extra: sample.extra,
+                        });
+                    }
+                    let objects = active.order.entry(sender).or_default();
+                    if objects.len() < 4 && !objects.contains(&sample.object) {
+                        objects.push(sample.object);
+                    }
+                    live_frames.push(crate::live::LiveFrame {
+                        t: time_ms,
+                        sender,
+                        car: sample.object,
+                        x: position[0],
+                        y: position[1],
+                        z: position[2],
+                        steering: sample.steering,
+                        place: sample.place,
+                        extra: sample.extra,
+                    });
+                }
+                let mut live_events = Vec::new();
+                for (event, key) in crate::raceprotocol::race_events(datagram) {
+                    if let crate::raceprotocol::RaceEvent::PowerPlay { car }
+                    | crate::raceprotocol::RaceEvent::Wreck { car }
+                    | crate::raceprotocol::RaceEvent::Reset { car } = event
+                    {
+                        active.parity.entry(sender).or_default()[usize::from(car % 2)] += 1;
+                    }
+                    if active.event_keys.insert(key) {
+                        active
+                            .events_buf
+                            .push(crate::replay::Event { time_ms, event });
+                        let (kind, car, by) = match event {
+                            crate::raceprotocol::RaceEvent::PowerPlay { car } => {
+                                (crate::live::EVENT_POWERPLAY, car, None)
+                            }
+                            crate::raceprotocol::RaceEvent::Wreck { car } => {
+                                (crate::live::EVENT_WRECK, car, None)
+                            }
+                            crate::raceprotocol::RaceEvent::Reset { car } => {
+                                (crate::live::EVENT_RESET, car, None)
+                            }
+                            crate::raceprotocol::RaceEvent::Takedown { by, car } => {
+                                (crate::live::EVENT_TAKEDOWN, car, Some(by))
+                            }
+                        };
+                        live_events.push(crate::live::LiveEvent {
+                            t: time_ms,
+                            kind,
+                            car,
+                            by,
+                        });
+                    }
+                }
+                for slot in crate::raceprotocol::player_slots(datagram) {
+                    if slot.local {
+                        active.local.entry(slot.car).or_insert(sender);
+                    }
+                    active.slot_cars.insert(slot.slot, (slot.car, slot.human));
+                }
+                for state in crate::raceprotocol::room_states(datagram) {
+                    if state.slots.iter().any(|&slot| slot != 0) {
+                        active.room = Some(state.slots);
+                    }
+                }
+                let cars_now = crate::replay::cars_in_race(
+                    &active.senders,
+                    &active.parity,
+                    &active.order,
+                    &active.local,
+                    active.room,
+                    &active.slot_cars,
+                );
+                let cars_changed = cars_now != active.cars_cache;
+                if cars_changed {
+                    active.cars_cache = cars_now.clone();
+                }
+                let (live_track, live_mode) = (
+                    active.setup.map(|(_, track)| track),
+                    active
+                        .setup
+                        .map(|(mode, _)| mode)
+                        .or(active.info.and_then(|info| info.mode)),
+                );
+                if cars_changed {
+                    self.live.set_cars(
+                        match_id,
+                        cars_now
+                            .iter()
+                            .map(|car| crate::live::LiveCar {
+                                number: car.number,
+                                object: car.object,
+                                sender: car.sender,
+                                driver: car.driver,
+                                ai: car.ai,
+                            })
+                            .collect(),
+                    );
+                }
+                if !live_frames.is_empty() || !live_events.is_empty() {
+                    self.live
+                        .append(match_id, live_frames, live_events, live_track, live_mode);
+                    if let (Some(accounts), Some((_, track))) = (&self.accounts, active.setup) {
+                        if let Some(at_seq) = self.live.take_roads_job(match_id) {
+                            let partial = crate::replay::Replay {
+                                match_id,
+                                players: active.players.keys().copied().collect(),
+                                cell: crate::replay::DEFAULT_CELL,
+                                frames: active.frames_buf.clone(),
+                                events: active.events_buf.clone(),
+                                cars: active.cars_cache.clone(),
+                            };
+                            crate::roads::live_after_frames(
+                                Arc::clone(accounts),
+                                Arc::clone(&self.live),
+                                match_id,
+                                i16::from(track),
+                                partial,
+                                active.live_anchor,
+                                at_seq,
+                            );
+                        }
+                    }
+                }
             }
         }
         for update in updates {
@@ -454,7 +646,7 @@ impl Table {
 
 impl Table {
     /// Ends one race row, or discards it when nothing was raced.
-    fn end_race(&mut self, id: i64) {
+    fn end_race(&mut self, id: Uuid) {
         self.finish_race(id);
         self.matches.remove(&id);
         self.active.retain(|_, match_id| *match_id != id);
@@ -464,7 +656,7 @@ impl Table {
     /// row gets its name, size and hash, without waiting for the lobby to close.
     /// The match is kept so a rematch can start a new row from the same session;
     /// ending it again does nothing.
-    fn finish_race(&mut self, id: i64) {
+    fn finish_race(&mut self, id: Uuid) {
         let Some(active) = self.matches.get_mut(&id) else {
             return;
         };
@@ -504,6 +696,7 @@ impl Table {
                 }
             }
             log_info!("Match history: dropped match {id}: no race was played");
+            self.live.finish(id);
             return;
         }
         log_info!(
@@ -513,12 +706,15 @@ impl Table {
                 .map(|(name, bytes, _)| format!(", replay {name} ({bytes} bytes)"))
                 .unwrap_or_default()
         );
+        // The replay file is closed and the row ended above, so a viewer
+        // following live can switch to the replay from here.
+        self.live.finish(id);
     }
 
     /// Starts the next race of the same session. The game begins a rematch from
     /// the lobby without launching a new session, so the tunnel ends the last
     /// row and opens a new one when car traffic resumes after a long gap.
-    fn next_race(&mut self, old_id: i64, now: Instant) {
+    fn next_race(&mut self, old_id: Uuid, now: Instant) {
         let Some(active) = self.matches.get(&old_id) else {
             return;
         };
@@ -548,7 +744,7 @@ impl Table {
             info.visibility,
             &participants,
         ) {
-            Ok(id) if id != 0 => id,
+            Ok(id) if id != Uuid::nil() => id,
             Ok(_) => return,
             Err(error) => {
                 log_error!("Match history: starting the next race failed: {error}");
@@ -585,8 +781,29 @@ impl Table {
                 ended: false,
                 cars: 0,
                 replay,
+                live_seen: Default::default(),
+                live_last: Default::default(),
+                live_last_node: Default::default(),
+                live_anchor: None,
+                frames_buf: Vec::new(),
+                events_buf: Vec::new(),
+                event_keys: Default::default(),
+                senders: participants.clone(),
+                parity: Default::default(),
+                order: Default::default(),
+                local: Default::default(),
+                room: None,
+                slot_cars: Default::default(),
+                cars_cache: Vec::new(),
             },
         );
+        self.live.begin(
+            id,
+            setup.map(|(_, track)| track),
+            info.mode.or(setup.map(|(mode, _)| mode)),
+            info.visibility,
+        );
+        self.live.set_next(old_id, id);
         if let Some((mode, track)) = setup {
             if let Err(error) = accounts.match_track(id, mode, track) {
                 log_warn!("Match history: {error}");
@@ -644,6 +861,11 @@ impl RaceTunnel {
         }
     }
 
+    /// The live hub this tunnel publishes decoded races into.
+    pub fn live_hub(&self) -> Arc<crate::live::LiveHub> {
+        Arc::clone(&self.table.lock().expect("tunnel lock").live)
+    }
+
     /// The accounts store, for recording matches and their replay files.
     pub fn set_accounts(&mut self, accounts: Arc<dyn Accounts>) {
         self.table.lock().expect("tunnel lock").accounts = Some(accounts);
@@ -659,7 +881,7 @@ impl RaceTunnel {
     }
 
     /// Starts recording a race whose DB row was just created.
-    pub fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo) {
+    pub fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo) {
         let accounts = self.table.lock().expect("tunnel lock").accounts.clone();
         let mut table = self.table.lock().expect("tunnel lock");
         let replay = table.replay_dir.as_deref().and_then(|dir| {
@@ -711,7 +933,27 @@ impl RaceTunnel {
                 ended: false,
                 cars: 0,
                 replay,
+                live_seen: Default::default(),
+                live_last: Default::default(),
+                live_last_node: Default::default(),
+                live_anchor: None,
+                frames_buf: Vec::new(),
+                events_buf: Vec::new(),
+                event_keys: Default::default(),
+                senders: participants.to_vec(),
+                parity: Default::default(),
+                order: Default::default(),
+                local: Default::default(),
+                room: None,
+                slot_cars: Default::default(),
+                cars_cache: Vec::new(),
             },
+        );
+        table.live.begin(
+            id,
+            setup.map(|(_, track)| track),
+            info.mode.or(setup.map(|(mode, _)| mode)),
+            info.visibility,
         );
         drop(table);
         if let Some(accounts) = accounts {
@@ -738,7 +980,7 @@ impl RaceTunnel {
     }
 
     /// Adds a player who joined the lobby after the launch.
-    pub fn add_player(&mut self, session: i64, pid: u32) {
+    pub fn add_player(&mut self, session: Uuid, pid: u32) {
         let mut table = self.table.lock().expect("tunnel lock");
         let id = table
             .matches
@@ -756,9 +998,9 @@ impl RaceTunnel {
     /// Ends a session: flushes every race it started and stores its hash. A
     /// race that never carried a car update is dropped instead of being kept
     /// as an empty match; opening a lobby is not a race.
-    pub fn end_match(&mut self, session: i64) {
+    pub fn end_match(&mut self, session: Uuid) {
         let mut table = self.table.lock().expect("tunnel lock");
-        let ids: Vec<i64> = table
+        let ids: Vec<Uuid> = table
             .matches
             .iter()
             .filter(|(_, active)| active.session == session)
@@ -808,7 +1050,7 @@ impl RaceTunnel {
     /// replay files and records their hashes.
     pub fn finish_matches(&mut self) {
         let mut table = self.table.lock().expect("tunnel lock");
-        let ids: Vec<i64> = table.matches.keys().copied().collect();
+        let ids: Vec<Uuid> = table.matches.keys().copied().collect();
         for id in ids {
             table.end_race(id);
         }
@@ -942,9 +1184,9 @@ impl RaceTunnel {
     }
 
     /// The sessions (lobby launches) it is recording.
-    pub fn sessions(&self) -> Vec<i64> {
+    pub fn sessions(&self) -> Vec<Uuid> {
         let table = self.table.lock().expect("tunnel lock");
-        let mut sessions: Vec<i64> = table.matches.values().map(|m| m.session).collect();
+        let mut sessions: Vec<Uuid> = table.matches.values().map(|m| m.session).collect();
         sessions.sort_unstable();
         sessions.dedup();
         sessions
@@ -974,9 +1216,9 @@ pub trait RaceTunnels: Send {
     fn forget(&mut self, pid: u32);
     fn port(&mut self, viewer: u32, target: u32) -> io::Result<u16>;
     fn target(&mut self, viewer: u32, number: u16) -> Option<u32>;
-    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo);
-    fn add_player(&mut self, session: i64, pid: u32);
-    fn end_match(&mut self, session: i64);
+    fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo);
+    fn add_player(&mut self, session: Uuid, pid: u32);
+    fn end_match(&mut self, session: Uuid);
     /// Ports in use, when this process can count them.
     fn ports(&self) -> Option<usize>;
     /// What to keep in the lobby's saved state across its restart.
@@ -1006,13 +1248,13 @@ impl RaceTunnels for RaceTunnel {
     fn target(&mut self, viewer: u32, number: u16) -> Option<u32> {
         RaceTunnel::target(self, viewer, number)
     }
-    fn start_match(&mut self, id: i64, participants: &[u32], info: MatchInfo) {
+    fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo) {
         RaceTunnel::start_match(self, id, participants, info);
     }
-    fn add_player(&mut self, session: i64, pid: u32) {
+    fn add_player(&mut self, session: Uuid, pid: u32) {
         RaceTunnel::add_player(self, session, pid);
     }
-    fn end_match(&mut self, session: i64) {
+    fn end_match(&mut self, session: Uuid) {
         RaceTunnel::end_match(self, session);
     }
     fn ports(&self) -> Option<usize> {
@@ -1197,7 +1439,7 @@ mod tests {
             Ok(None)
         }
 
-        fn match_track(&self, id: i64, mode: u8, track: u8) -> Result<(), String> {
+        fn match_track(&self, id: Uuid, mode: u8, track: u8) -> Result<(), String> {
             self.0
                 .lock()
                 .unwrap()
@@ -1205,12 +1447,12 @@ mod tests {
             Ok(())
         }
 
-        fn match_car(&self, id: i64, pid: u32, car: &str) -> Result<(), String> {
+        fn match_car(&self, id: Uuid, pid: u32, car: &str) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("car {id} {pid} {car}"));
             Ok(())
         }
 
-        fn match_ai(&self, id: i64, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
+        fn match_ai(&self, id: Uuid, seed: u32, difficulty: Option<u8>) -> Result<(), String> {
             self.0
                 .lock()
                 .unwrap()
@@ -1220,7 +1462,7 @@ mod tests {
 
         fn match_ended(
             &self,
-            id: i64,
+            id: Uuid,
             replay: Option<(&str, i64, [u8; 32])>,
         ) -> Result<(), String> {
             self.0.lock().unwrap().push(format!(
@@ -1237,16 +1479,20 @@ mod tests {
             _mode: Option<u8>,
             _visibility: Option<u8>,
             _participants: &[u32],
-        ) -> Result<i64, String> {
+        ) -> Result<Uuid, String> {
             let mut log = self.0.lock().unwrap();
             log.push(format!("start {lobby} {host}"));
-            Ok(200 + log.len() as i64)
+            Ok(Uuid::from_u128(200 + log.len() as u128))
         }
 
-        fn match_discarded(&self, id: i64) -> Result<(), String> {
+        fn match_discarded(&self, id: Uuid) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("discard {id}"));
             Ok(())
         }
+    }
+
+    fn mid(n: u128) -> Uuid {
+        Uuid::from_u128(n)
     }
 
     /// A data packet shaped like the games', with a good zero-key checksum.
@@ -1303,7 +1549,7 @@ mod tests {
             .unwrap()
             .watch(1, &datagram, Instant::now());
         tunnel.start_match(
-            7,
+            mid(7),
             &[1, 2],
             MatchInfo {
                 lobby: 1,
@@ -1328,17 +1574,17 @@ mod tests {
         assert_eq!(
             *accounts.0.lock().unwrap(),
             [
-                "track 7 0 4".to_string(),
-                "car 7 1 Musclecar_01".to_string()
+                format!("track {} 0 4", mid(7)),
+                format!("car {} 1 Musclecar_01", mid(7))
             ]
         );
-        tunnel.end_match(7);
-        assert!(dir.join("match-7.race").exists());
-        assert!(accounts
-            .0
-            .lock()
-            .unwrap()
-            .contains(&"end 7 match-7.race".to_string()));
+        tunnel.end_match(mid(7));
+        assert!(dir.join(format!("match-{}.race", mid(7))).exists());
+        assert!(accounts.0.lock().unwrap().contains(&format!(
+            "end {} match-{}.race",
+            mid(7),
+            mid(7)
+        )));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1355,7 +1601,7 @@ mod tests {
             mode: Some(0),
             visibility: Some(2),
         };
-        tunnel.start_match(8, &[1], info);
+        tunnel.start_match(mid(8), &[1], info);
         assert!(accounts.0.lock().unwrap().is_empty());
 
         // The guest joins; the host sends it the event reliably (match 155's
@@ -1370,7 +1616,10 @@ mod tests {
             .lock()
             .unwrap()
             .watch(1, &packet(&bundle(&[&joined])), Instant::now());
-        assert_eq!(*accounts.0.lock().unwrap(), ["track 8 0 4".to_string()]);
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            [format!("track {} 0 4", mid(8))]
+        );
     }
 
     #[test]
@@ -1388,7 +1637,7 @@ mod tests {
         tunnel.table.lock().unwrap().watch(1, &setup(4), now);
         tunnel.table.lock().unwrap().watch(1, &setup(0), now);
         tunnel.start_match(
-            9,
+            mid(9),
             &[1, 2],
             MatchInfo {
                 lobby: 1,
@@ -1397,7 +1646,10 @@ mod tests {
                 visibility: Some(2),
             },
         );
-        assert_eq!(*accounts.0.lock().unwrap(), ["track 9 0 0".to_string()]);
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            [format!("track {} 0 0", mid(9))]
+        );
     }
 
     #[test]
@@ -1409,7 +1661,7 @@ mod tests {
         tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
 
         tunnel.start_match(
-            7,
+            mid(7),
             &[1, 2],
             MatchInfo {
                 lobby: 1,
@@ -1436,12 +1688,12 @@ mod tests {
             .lock()
             .unwrap()
             .watch(1, &talk, now + Duration::from_secs(21));
-        assert!(accounts
-            .0
-            .lock()
-            .unwrap()
-            .contains(&"end 7 match-7.race".to_string()));
-        assert!(dir.join("match-7.race").exists());
+        assert!(accounts.0.lock().unwrap().contains(&format!(
+            "end {} match-{}.race",
+            mid(7),
+            mid(7)
+        )));
+        assert!(dir.join(format!("match-{}.race", mid(7))).exists());
 
         // A rematch in the same lobby starts its own row. The lobby is talking
         // right up to the first car update, which must not stop the split: it
@@ -1458,11 +1710,13 @@ mod tests {
             .watch(1, &car_update, now + Duration::from_secs(45));
         let log = accounts.0.lock().unwrap().clone();
         assert_eq!(
-            log.iter().filter(|line| line.starts_with("end 7")).count(),
+            log.iter()
+                .filter(|line| line.starts_with(&format!("end {}", mid(7))))
+                .count(),
             1
         );
         assert!(log.iter().any(|line| line.starts_with("start 1 1")));
-        tunnel.end_match(7);
+        tunnel.end_match(mid(7));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1497,7 +1751,7 @@ mod tests {
                 .watch(1, datagram, now + Duration::from_millis(ms));
         };
         tunnel.start_match(
-            7,
+            mid(7),
             &[1, 2],
             MatchInfo {
                 lobby: 1,
@@ -1522,16 +1776,19 @@ mod tests {
         watch(&tunnel, &car_update, 90_040);
         let log = accounts.0.lock().unwrap().clone();
         let ai: Vec<&String> = log.iter().filter(|line| line.starts_with("ai")).collect();
-        let rematch = log
+        let rematch = mid(log
             .iter()
             .position(|line| line.starts_with("start"))
-            .unwrap() as i64
-            + 201;
+            .unwrap() as u128
+            + 201);
         assert_eq!(
             ai,
-            ["ai 7 331 Some(2)", &format!("ai {rematch} 134192 Some(0)")]
+            [
+                &format!("ai {} 331 Some(2)", mid(7)),
+                &format!("ai {rematch} 134192 Some(0)")
+            ]
         );
-        tunnel.end_match(7);
+        tunnel.end_match(mid(7));
     }
 
     #[test]
@@ -1554,7 +1811,7 @@ mod tests {
         };
         watch(&tunnel, &setup(4), 0);
         tunnel.start_match(
-            7,
+            mid(7),
             &[1, 2],
             MatchInfo {
                 lobby: 1,
@@ -1580,18 +1837,19 @@ mod tests {
                 .filter(|line| line.starts_with("track"))
                 .collect::<Vec<_>>(),
             [
-                "track 7 0 4",
+                &format!("track {} 0 4", mid(7)),
                 &format!(
                     "track {} 0 0",
-                    200 + log
-                        .iter()
-                        .position(|line| line.starts_with("start"))
-                        .unwrap() as i64
-                        + 1
+                    mid(200
+                        + log
+                            .iter()
+                            .position(|line| line.starts_with("start"))
+                            .unwrap() as u128
+                        + 1)
                 )
             ]
         );
-        tunnel.end_match(7);
+        tunnel.end_match(mid(7));
     }
 
     #[test]
@@ -1635,15 +1893,15 @@ mod tests {
     #[test]
     fn a_replay_file_keeps_the_packets_and_hashes_them() {
         let dir = std::env::temp_dir().join(format!("ssr-replay-{}", std::process::id()));
-        let mut file = ReplayFile::create(&dir, 7, &[1, 2]).unwrap();
+        let mut file = ReplayFile::create(&dir, mid(7), &[1, 2]).unwrap();
         let now = Instant::now();
         file.packet(now, now, 1, b"hello").unwrap();
         // The packet is on disk before the match ends, so an interrupted
         // recording is still readable.
-        let partial = std::fs::read(dir.join("match-7.race")).unwrap();
+        let partial = std::fs::read(dir.join(format!("match-{}.race", mid(7)))).unwrap();
         assert!(partial.ends_with(b"hello"), "packet was not flushed");
         let (name, bytes, hash) = file.finish().unwrap();
-        assert_eq!(name, "match-7.race");
+        assert_eq!(name, format!("match-{}.race", mid(7)));
         let data = std::fs::read(dir.join(&name)).unwrap();
         assert_eq!(bytes, data.len() as i64);
         assert!(data.starts_with(b"SSRACE1\0"));
@@ -1651,6 +1909,62 @@ mod tests {
         // No address in the file, only the PID and the datagram.
         assert!(!data.windows(9).any(|window| window == b"127.0.0.1"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_race_appears_in_the_live_hub_as_its_datagrams_arrive() {
+        use crate::live::{LivePoll, LiveSource};
+
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41350);
+        let accounts = Arc::new(MockAccounts::default());
+        tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
+        tunnel.start_match(
+            mid(7),
+            &[1, 2],
+            MatchInfo {
+                lobby: 1,
+                host: 1,
+                mode: Some(0),
+                visibility: Some(1),
+            },
+        );
+        let mut update = vec![0u8; 29];
+        update[0] = 0x02;
+        update[1..5].copy_from_slice(&7u32.to_le_bytes());
+        update[5] = 0x01;
+        update[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+        update[8..10].copy_from_slice(&0x4000u16.to_le_bytes());
+        update[10..12].copy_from_slice(&0x4200u16.to_le_bytes());
+        let datagram = packet(&bundle(&[&update]));
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(1, &datagram, Instant::now());
+        let hub = tunnel.live_hub();
+        let LivePoll::Reset(snapshot) = hub.live_poll(mid(7), 0, Duration::ZERO) else {
+            panic!("expected a live snapshot");
+        };
+        assert_eq!(snapshot.frames.len(), 1);
+        assert_eq!(snapshot.frames[0].car, 7);
+        assert_eq!(snapshot.frames[0].sender, 1);
+        assert_eq!(snapshot.frames[0].x, 1.0);
+        assert_eq!(snapshot.cars.len(), 1);
+        assert_eq!(snapshot.cars[0].object, 7);
+        assert_eq!(snapshot.cars[0].number, 0);
+        assert_eq!(hub.live_list().len(), 1);
+        // The same update again (a retransmission, or relayed by the other
+        // game) is not published twice.
+        tunnel
+            .table
+            .lock()
+            .unwrap()
+            .watch(2, &datagram, Instant::now());
+        let LivePoll::Batches { batches, .. } = hub.live_poll(mid(7), snapshot.seq, Duration::ZERO)
+        else {
+            panic!("expected batches");
+        };
+        assert!(batches.iter().all(|batch| batch.frames.is_empty()));
     }
 
     #[test]

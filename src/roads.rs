@@ -30,6 +30,7 @@ use serde::Serialize;
 use crate::accounts::Accounts;
 use crate::raceprotocol::RaceEvent;
 use crate::replay::{Frame, Replay};
+use uuid::Uuid;
 
 /// Metres per cell of a node's position grid.
 pub const CELL: f32 = 0.5;
@@ -509,6 +510,18 @@ fn extend(origin: &mut HashMap<u16, [f32; 3]>, pairs: &[(u16, u16, [f32; 3], u64
 
 /// The map from a track's totals.
 pub fn build(track: i16, totals: &Totals) -> RoadMap {
+    build_with_anchor(track, totals, None)
+}
+
+/// As `build`, with the frame's anchor node chosen by the caller when the
+/// track has none of its own: the live build of a match on a track nobody
+/// has raced before pins the first node its cars crossed, so the growing
+/// map does not jump around as the most-crossed fallback would.
+pub fn build_with_anchor(
+    track: i16,
+    totals: &Totals,
+    override_anchor: Option<(u16, [f32; 3])>,
+) -> RoadMap {
     let (top, bottom) = totals.calibration;
     let k = if bottom > 1.0 {
         (top / bottom) as f32
@@ -520,6 +533,9 @@ pub fn build(track: i16, totals: &Totals) -> RoadMap {
     report.pairs_seen = pairs.len();
     let anchor = anchor(track)
         .filter(|(node, _)| pairs.iter().any(|p| p.0 == *node || p.1 == *node))
+        .or_else(|| {
+            override_anchor.filter(|(node, _)| pairs.iter().any(|p| p.0 == *node || p.1 == *node))
+        })
         .or_else(|| {
             // Otherwise the most crossed node, at the frame's origin.
             let mut count: HashMap<u16, u64> = HashMap::new();
@@ -832,6 +848,77 @@ pub fn rebuild(accounts: &dyn Accounts, track: i16) -> Result<RoadMap, String> {
     Ok(map)
 }
 
+/// Where a live build pins its frame: the track's own anchor when it has one
+/// (`None` here, `build_with_anchor` uses it), else the most-crossed node of
+/// the already-folded totals, else the first node this race crossed. The
+/// middle case is stable because the folded totals only change when a match
+/// ends, never during this one.
+pub fn live_anchor(
+    track: i16,
+    persisted: &Totals,
+    race_anchor: Option<u16>,
+) -> Option<(u16, [f32; 3])> {
+    if anchor(track).is_some() {
+        return None;
+    }
+    if !persisted.crossings.is_empty() {
+        let mut count: HashMap<u16, u64> = HashMap::new();
+        for (&(a, b), (total, _)) in &persisted.crossings {
+            *count.entry(a).or_default() += total;
+            *count.entry(b).or_default() += total;
+        }
+        if let Some((node, _)) = count
+            .into_iter()
+            .max_by_key(|&(node, n)| (n, std::cmp::Reverse(node)))
+        {
+            return Some((node, [0.0; 3]));
+        }
+    }
+    race_anchor.map(|node| (node, [0.0; 3]))
+}
+
+/// Builds the road map of a match still under way, from the folded totals
+/// plus this race so far, on its own thread, and publishes it to the live
+/// hub. The race's own totals are never folded into the database: when the
+/// match ends, the usual `after_match` fold takes over. Partial maps are
+/// provisional in exactly the way a one-match map is (`extend`, per-node
+/// confidence), so an unknown track grows its first map during its first
+/// race.
+pub fn live_after_frames(
+    accounts: Arc<dyn Accounts>,
+    hub: Arc<crate::live::LiveHub>,
+    match_id: Uuid,
+    track: i16,
+    partial: Replay,
+    race_anchor: Option<u16>,
+    at_seq: u64,
+) {
+    let hub_thread = Arc::clone(&hub);
+    let spawned = std::thread::Builder::new()
+        .name("live-roads".into())
+        .spawn(move || {
+            let hub = hub_thread;
+            let built = (|| -> Result<(), String> {
+                let persisted = accounts.road_totals(track)?;
+                let anchor = live_anchor(track, &persisted, race_anchor);
+                let mut totals = persisted;
+                totals.add(&fold(&partial));
+                let map = build_with_anchor(track, &totals, anchor);
+                let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+                hub.set_roads(match_id, json, at_seq);
+                Ok(())
+            })();
+            if let Err(error) = built {
+                log_warn!("Live road map: match {match_id}: {error}");
+                hub.clear_roads_building(match_id);
+            }
+        });
+    if let Err(error) = spawned {
+        log_warn!("Live road map: could not start the job: {error}");
+        hub.clear_roads_building(match_id);
+    }
+}
+
 /// Car updates from a race CSV (`splitsecpclive replay`, or the overlay's
 /// telemetry log through `log_to_csv.py`), for building a map from files.
 pub fn read_csv(text: &str) -> Result<Replay, String> {
@@ -885,7 +972,7 @@ pub fn read_csv(text: &str) -> Result<Replay, String> {
         });
     }
     Ok(Replay {
-        match_id: 0,
+        match_id: Uuid::nil(),
         players: Vec::new(),
         cell: 0.0,
         frames,
@@ -947,7 +1034,7 @@ mod tests {
             }
         }
         Replay {
-            match_id: 1,
+            match_id: Uuid::from_u128(1),
             players: Vec::new(),
             cell: 0.0,
             frames,

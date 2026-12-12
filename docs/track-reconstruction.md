@@ -270,11 +270,13 @@ a hung match or a race that never "ends" can no longer hide or lose the
 recording. `start_match` also logs the replay file name so it is obvious where
 the data is going.
 
-The replay header and records are unchanged:
+The replay header and records (the match ID in the header became a UUID in
+version 2, with `migrations/0007_match_uuid.sql`; the reader still takes
+version 1, whose u32 sequential ID widens to the same legacy UUID):
 
 ```
-"SSRACE1\0", u32 version, u32 match_id, u32 player_count,
-player_count * u32 pid,
+"SSRACE1\0", u32 version, match_id (u32 in v1, 16-byte UUID in v2),
+u32 player_count, player_count * u32 pid,
 then records of u32 time_ms, u32 sender, u16 length, bytes
 ```
 
