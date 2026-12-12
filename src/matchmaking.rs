@@ -253,6 +253,23 @@ fn suffixed(base: &str, index: usize) -> String {
     format!("{base} {}", index + 1).chars().take(16).collect()
 }
 
+/// The display name for pool stand-in `index`: in AI mode the
+/// literal `AI` for every stand-in (one server-published name in
+/// participant lists, join notifications and the stand-in's own
+/// player data/slot alike, so the lobby name cannot desync from
+/// the name the host caches at join - e.g. for its "player left"
+/// toast); otherwise the configured base, suffixed per stand-in
+/// (empty stays empty).
+fn standin_display_name(index: usize, ai_names: bool, display_base: &str) -> String {
+    if ai_names {
+        "AI".to_string()
+    } else if display_base.is_empty() {
+        String::new()
+    } else {
+        suffixed(display_base, index)
+    }
+}
+
 /// Characters that render as nothing (or as a blank) but are not a
 /// space: they cannot be typed in the game's name field, yet a name made
 /// of them is non-empty.
@@ -320,23 +337,17 @@ impl Matchmaking {
         let accounts = self.accounts.as_ref()?;
         let index = self.standins.len();
         let account_name = suffixed(&self.standin_account_base, index);
-        // In AI mode (`SPLITSECPC_STANDIN_AI`) the display name shown
-        // to games at allocation is a static AI surname by pool
-        // order, not the configured base: the participant name is
-        // cached by the host at join and is what its "player left"
-        // toast shows, so only a name fixed here can ever appear
-        // there. The per-race picked name still goes out in the
-        // stand-in's player data (see `fakestation`), so the lobby
-        // list and records show the picked driver.
-        let display_name = if crate::server::switched_on("SPLITSECPC_STANDIN_AI") {
-            crate::aidrivers::pool_driver_name(index)
-                .map(str::to_string)
-                .unwrap_or_else(|| suffixed(&self.standin_display_base, index))
-        } else if self.standin_display_base.is_empty() {
-            String::new()
-        } else {
-            suffixed(&self.standin_display_base, index)
-        };
+        // In AI mode (`SPLITSECPC_STANDIN_AI`) every stand-in's
+        // display name is the literal `AI` from allocation (see
+        // `standin_display_name`): the one name the server
+        // publishes in participant lists, join notifications and
+        // the stand-in's player data/slot, so lobby, records and
+        // the host's "player left" toast cannot desync.
+        let display_name = standin_display_name(
+            index,
+            crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
+            &self.standin_display_base,
+        );
         let existing = accounts.by_name(&account_name).ok().flatten();
         let pid = match existing {
             Some(account) => Some(account.pid),
@@ -1389,6 +1400,15 @@ impl Matchmaking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standin_display_names() {
+        assert_eq!(standin_display_name(0, true, "Stand-in"), "AI");
+        assert_eq!(standin_display_name(5, true, "Stand-in"), "AI");
+        assert_eq!(standin_display_name(0, false, "Stand-in"), "Stand-in");
+        assert_eq!(standin_display_name(1, false, "Stand-in"), "Stand-in 2");
+        assert_eq!(standin_display_name(0, false, ""), "");
+    }
 
     /// The game's own RegisterGathering parameters.
     const REGISTER: &str = "0f0041545647616d6553657373696f6e00590000005500000000000000000000000000000002000800010000000000000000000000000000000b0057656e74546865466f780001000000000000000000000000000000000000000000000001000000000000000000000000000000";

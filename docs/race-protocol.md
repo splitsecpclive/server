@@ -696,19 +696,19 @@ listing), it must, per real station:
   logs its prediction from the room-state seed, difficulty and
   the latest captured car models). Whether the host then
   replaces the slot that way (vs. keeping a flipped human slot)
-  is being verified live. It also publishes its predicted
-  driver's name in its player data and slot during the lobby —
-  seed, difficulty and car model are captured from the host's
-  join-time creates (room-state stamp at create-stream offset
-  0) — so the lobby list shows a picked AI candidate name
-  instead of the account name, and in this mode the pool display
-  name itself (participant lists, join notifications — the name
-  the host's "player left" toast shows, cached at join) is a
-  static AI surname by pool order from `data/ai-drivers.tsv`,
-  so no surface shows the account base name. Its published vehicle data is
-  likewise the picked driver's own car (the captured host
-  stream with the model token swapped; all table models are
-  11 chars), recomputed — with the name — whenever a car
+  is being verified live. Its name is the literal `AI` in this
+  mode, published by the server everywhere at once — pool
+  display name (participant lists, join notifications, the
+  host's "player left" toast, cached at join), player data and
+  slot — so lobby list, records and toast cannot desync (two
+  server names for one stand-in, account vs. picked, desynced
+  exactly there). Seed, difficulty and car model are captured
+  from the host's join-time creates (room-state stamp at
+  create-stream offset 0) only to predict the pick for the
+  car; the predicted surname itself is logged, not published.
+  Its published vehicle data is the picked driver's own car
+  (the captured host stream with the model token swapped; all
+  table models are 11 chars), recomputed whenever a car
   change re-rolls the pick, so host mirroring cannot override
   the AI selection in this mode. Its racing number byte is
   always 99 — not 255, which plates as 55 (mod 100) on the
