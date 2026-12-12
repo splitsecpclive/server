@@ -1057,6 +1057,13 @@ fn send_fake_outs(table: &mut Table, outs: Vec<crate::fakestation::Out>) {
         };
         match destination {
             Some(address) => {
+                // Byte-level record of what the stand-in sends (debug log
+                // only), for diffing against a real joiner's packets.
+                log_debug!(
+                    "Stand-in out to PID {dest} via port {}: {}",
+                    port.number,
+                    datagram.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                );
                 let result = port.socket.send_to(&datagram, address);
                 metrics::sent(metrics::RACE_TUNNEL, &result);
                 if let Err(error) = result {
