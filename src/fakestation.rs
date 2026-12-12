@@ -303,7 +303,23 @@ struct Peer {
     /// step (observed: race 2 in a lobby never triggered setup).
     host_slot_objects: bool,
     slot_objects_at: Option<Instant>,
+    /// When peer state 4 was reached in this attempt: the rematch
+    /// bundle (no host finalize step to trigger on) waits a second
+    /// past it, so the host has finished its setup batch first.
+    /// Sending it at the echo itself crashed the host (2026-12-12:
+    /// incremented handles, bundle 1 ms after the echo, host died;
+    /// a real guest bundles after the host's finalize step).
+    setup4_at: Option<Instant>,
     own_setup_sent: bool,
+    /// Next handle indices for our own game-mode and car creates.
+    /// A real owner's allocator increments per race in a lobby
+    /// (match 279 and this capture: race 1 idx 1, race 2 idx 2, in
+    /// both classes together; the slot/peergame/setup handles stay
+    /// index 1). Reusing race 1's handles at a rematch registers
+    /// nothing: the host then creates subtype-2 duplicates of our
+    /// car/game-mode at peer state 6 and times out.
+    own_idx33: u32,
+    own_idx29: u32,
     own_gamemode: u32,
     /// Our car handle from the last bundle sent. Kept across races
     /// in one lobby: a non-zero value at the next peer state 4
@@ -366,7 +382,10 @@ impl Peer {
             slot_finalized: false,
             host_slot_objects: false,
             slot_objects_at: None,
+            setup4_at: None,
             own_setup_sent: false,
+            own_idx33: 1,
+            own_idx29: 1,
             own_gamemode: 0,
             own_car: 0,
             grid_state: None,
@@ -487,6 +506,17 @@ impl FakeStation {
     pub fn forget_peer(&mut self, pid: u32) {
         self.peers.remove(&pid);
         self.order.retain(|&p| p != pid);
+    }
+
+    /// Drop every peer session this station holds. Used when the
+    /// stand-in leaves its last lobby: its ports stay open answering
+    /// probes, but the next lobby it joins must start a fresh
+    /// session (keeping the old handshake state made it believe a
+    /// session was live, so it never re-initiated and the new host
+    /// waited forever).
+    pub fn clear_peers(&mut self) {
+        self.peers.clear();
+        self.order.clear();
     }
 
     fn peer_mut(&mut self, pid: u32, now: Instant) -> &mut Peer {
@@ -1033,6 +1063,48 @@ impl FakeStation {
     }
 
     fn on_message(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        // Diagnostic: during race setup, log what the host sends us.
+        {
+            let peer = &self.peers[&pid];
+            if peer.peer_state >= 2 {
+                match message.first().copied().unwrap_or(0) {
+                    0x10 if message.len() >= 13 => {
+                        let sub = u32_at(message, 5).unwrap_or(0);
+                        let h = u32_at(message, 9).unwrap_or(0);
+                        log_debug!(
+                            "Stand-in: in CREATE sub={sub} h={h:#x} cls={} len={} (PID {pid})",
+                            h >> 22,
+                            message.len()
+                        );
+                    }
+                    0x02 if message.len() >= 6 => {
+                        let h = u32_at(message, 1).unwrap_or(0);
+                        let cls = h >> 22;
+                        if cls == 26 && message.len() >= 41 {
+                            let st = &message[6..];
+                            log_debug!(
+                                "Stand-in: in UPD26 h={h:#x} gm={:#x} car={:#x} pg={:#x} su={:#x} b4={} b34={} (PID {pid})",
+                                u32_at(st, 0).unwrap_or(0),
+                                u32_at(st, 30).unwrap_or(0),
+                                u32_at(st, 22).unwrap_or(0),
+                                u32_at(st, 26).unwrap_or(0),
+                                st[4],
+                                st[34],
+                            );
+                        } else if cls == 28 {
+                            log_debug!("Stand-in: in UPD28 value={} (PID {pid})", message[6]);
+                        }
+                    }
+                    ty => {
+                        log_debug!(
+                            "Stand-in: in type{ty:#x} len={} {} (PID {pid})",
+                            message.len(),
+                            crate::hex(&message[..message.len().min(24)])
+                        );
+                    }
+                }
+            }
+        }
         match message.first().copied().unwrap_or(0) {
             0x01 if message.len() == 12 => {
                 let (a, b) = (
@@ -1101,7 +1173,6 @@ impl FakeStation {
         let class = handle >> 22;
         let master_at = if subtype == 2 { 13 } else { 15 };
         let master = u32_at(message, master_at).unwrap_or(0);
-        let create_counter = (u32_at(message, 1).unwrap_or(0) & 0xFFFF) as u16;
         let host_batch: bool;
         let mut ack_counter: Option<u16> = None;
         let mut finalized_now = false;
@@ -1122,19 +1193,20 @@ impl FakeStation {
                 // echoing those (matches 220-262) changed nothing,
                 // and the real owner's bundle carries no 0x08.
                 ack_counter = Some((handle & 0xFF) as u16);
+                log_debug!(
+                    "Stand-in: subtype-1 registration handle={handle:#x} idx={} master={master:#x} peer_state={}",
+                    handle & 0xFF,
+                    peer.peer_state,
+                );
             }
-            if subtype == 2 && matches!(class, 29 | 33) && peer.peer_state >= 6 {
-                // At a rematch (second race in a lobby) the host
-                // instead creates game-mode/car pairs one per tick
-                // at peer state 6, migrating AI updaters round
-                // robin, and loops forever without CALL_OUTCOME
-                // answers (observed live: thousands of creates with
-                // incrementing handles, peer state stuck at 6).
-                // Answer each duplication with the created object's
-                // handle index, as for the subtype-1 registrations.
-                let _ = create_counter;
-                ack_counter = Some((handle & 0xFF) as u16);
-            }
+            // Subtype-2 creates of our car/game-mode at peer state 6
+            // are NOT answered: a real owner never receives them in
+            // a working setup (matches 268/279: peer state 6 brings
+            // subtype-1 registrations instead), and answering them
+            // (by message counter, then by handle index) only
+            // changed the host's retry pattern. They appear only
+            // when the owner's bundle did not register, which the
+            // fresh handle indices in `send_own_setup` address.
             match class {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
@@ -1434,23 +1506,36 @@ impl FakeStation {
     /// never did. Sent once per setup attempt.
     fn send_own_setup(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
-        let gamemode = self.handle(station, 33);
-        let car = self.handle(station, 29);
+        // The slot object is our own join-time create (index 1): a
+        // real guest publishes its rematch bundle there too (match
+        // 279 race 2: UPD on its own cls26 idx 1 while the host's
+        // recreated slot object is idx 8).
         let slot = self.handle(station, 26);
         let peergame = self.handle(station, 28);
         let setup = self.handle(station, 25);
-        {
+        let (gamemode, car) = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if peer.own_setup_sent || !(4..=5).contains(&peer.peer_state) {
                 return;
             }
+            // Fresh handle indices per attempt, as a real owner's
+            // allocator increments (race 1 idx 1, race 2 idx 2).
+            let mid = ((station & 0xFF) - 1) << 8;
+            let gamemode = (33 << 22) | mid | peer.own_idx33;
+            let car = (29 << 22) | mid | peer.own_idx29;
+            peer.own_idx33 = peer.own_idx33.wrapping_add(1);
+            peer.own_idx29 = peer.own_idx29.wrapping_add(1);
             peer.own_setup_sent = true;
             peer.own_gamemode = gamemode;
             peer.own_car = car;
+            log_debug!(
+                "Stand-in: sending owner setup bundle to PID {pid} gamemode={gamemode:#x} car={car:#x}"
+            );
             // Our own step to 6: the host's following 6 is then not
             // echoed again, as at a guest (match 268).
             peer.peer_state = 6;
-        }
+            (gamemode, car)
+        };
         // The car's create stream, byte for byte as captured: the
         // parked grid state (compare `car_updates`).
         let car_create_stream: [u8; 23] = [
@@ -1474,22 +1559,21 @@ impl FakeStation {
     /// the host finalized our slot; or this is a rematch (our car
     /// handle from a previous race is still recorded — at race 2
     /// the host may skip its finalize step entirely, which left
-    /// setup looping at 3/4 in the same lobby after a first race);
+    /// setup looping at 3/4 in the same lobby after a first race),
+    /// 1 s after peer state 4 so the host's batch has finished;
     /// or the host created our slot objects a little while ago
     /// (200 ms grace so a finalize step, when it comes, still goes
     /// first). `tick` calls this too, for the delayed trigger.
-    /// Known limitation: a rematch still does not complete — a
-    /// real owner's handle indices increment per race (match 279:
-    /// race 2 car 0x7400002), reusing race 1's handles does not
-    /// register, and incrementing ours crashed the host. The host
-    /// resets to its countdown each attempt, so a lobby survives.
     fn maybe_send_own_setup(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let ready = {
             let peer = &self.peers[&pid];
             !peer.own_setup_sent
                 && (4..=5).contains(&peer.peer_state)
                 && (peer.slot_finalized
-                    || peer.own_car != 0
+                    || (peer.own_car != 0
+                        && peer
+                            .setup4_at
+                            .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1)))
                     || (peer.host_slot_objects
                         && peer.slot_objects_at.is_some_and(|at| {
                             now.duration_since(at) >= Duration::from_millis(200)
@@ -1567,9 +1651,13 @@ impl FakeStation {
                     if value == 9 {
                         peer.racing = true;
                     }
+                    if value == 4 && previous < 4 {
+                        peer.setup4_at = Some(now);
+                    }
                     previous
                 };
                 if value != previous {
+                    log_debug!("Stand-in: host peer state {previous} -> {value} (PID {pid})");
                     if value == 3 && previous != 3 {
                         // A new setup attempt (first race, a retry
                         // after peer state 2, or a rematch straight
@@ -1579,6 +1667,7 @@ impl FakeStation {
                         peer.slot_finalized = false;
                         peer.host_slot_objects = false;
                         peer.slot_objects_at = None;
+                        peer.setup4_at = None;
                         peer.own_setup_sent = false;
                         peer.racing = false;
                     }
@@ -1607,6 +1696,23 @@ impl FakeStation {
                 }
             }
             26 if dataset == 1 && stream.len() >= 35 => {
+                if self.peers[&pid].peer_state >= 9 {
+                    // Race end (peer state 9 -> 11): a real guest
+                    // echoes each host slot update twice with the
+                    // local byte cleared, on top of acking the
+                    // subtype-1 migrations that arrive with it
+                    // (match 279, race-1 end). The fake acked the
+                    // migrations but never echoed, and the public
+                    // rematch then never passed the host's gather:
+                    // a slot updater stayed flagged migrating.
+                    let mut echo = stream.to_vec();
+                    echo[4] = 0;
+                    let messages = vec![
+                        self.update_message(handle, 1, &echo),
+                        self.update_message(handle, 1, &echo),
+                    ];
+                    self.send_bundle(pid, &messages, now, out);
+                }
                 let gamemode = u32_at(stream, 0).unwrap_or(0);
                 let car = u32_at(stream, 30).unwrap_or(0);
                 // The host broadcasts this update on its own

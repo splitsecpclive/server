@@ -1049,6 +1049,14 @@ impl Matchmaking {
             // at once made that probe time out and the joiner abandon the
             // lobby. The fake station clears its session state when the
             // peer disconnects, which is what keeps lobby leave fast.
+            // Its peer sessions go too, though: keeping the old
+            // handshake state made a returning stand-in believe a
+            // session was live, so it never initiated a fresh one in
+            // the next lobby (2026-12-12: a recreated lobby waited
+            // forever with the stand-ins allocated but silent).
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.forget_standin(standin.pid);
+            }
         }
     }
 

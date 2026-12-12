@@ -793,6 +793,15 @@ impl RaceTunnel {
         }
     }
 
+    /// Drops a stand-in station's peer sessions (its ports stay
+    /// open, answering probes: see `matchmaking`).
+    pub fn forget_standin(&mut self, pid: u32) {
+        let mut table = self.table.lock().expect("tunnel lock");
+        if let Some(fake) = table.fakes.get_mut(&pid) {
+            fake.clear_peers();
+        }
+    }
+
     /// Frees every port to or from a player who has gone.
     pub fn forget(&mut self, pid: u32) {
         let mut table = self.table.lock().expect("tunnel lock");
@@ -977,6 +986,9 @@ pub trait RaceTunnels: Send {
     /// Answers ports to and from `pid` with a stand-in station instead of
     /// forwarding them. Only the in-process tunnel can do this.
     fn enable_fake_station(&mut self, _pid: u32, _name: &str) {}
+    /// Drops a stand-in station's peer sessions, for when it leaves
+    /// its last lobby. Only the in-process tunnel can do this.
+    fn forget_standin(&mut self, _pid: u32) {}
     fn end_match(&mut self, session: i64);
     /// Ports in use, when this process can count them.
     fn ports(&self) -> Option<usize>;
@@ -1015,6 +1027,9 @@ impl RaceTunnels for RaceTunnel {
     }
     fn enable_fake_station(&mut self, pid: u32, name: &str) {
         RaceTunnel::enable_fake_station(self, pid, name);
+    }
+    fn forget_standin(&mut self, pid: u32) {
+        RaceTunnel::forget_standin(self, pid);
     }
     fn end_match(&mut self, session: i64) {
         RaceTunnel::end_match(self, session);

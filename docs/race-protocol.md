@@ -583,7 +583,10 @@ Race setup (peer state byte 3 on both, host first):
    own handle allocator, updates its own slot (26, dataset 1) naming
    those handles, and steps its peer state straight to 6 (match 268,
    both directions recorded; at a rematch the same steps use the
-   next indices, match 279). Publishing the host's handle copies
+   next indices, match 279). At a rematch the host has recreated its
+   own slot object under a new index (public lobby: index 2;
+   match 279: index 8), but the owner still publishes on its own
+   join-time slot object (index 1). Publishing the host's handle copies
    instead does not register the slot: the host then loops
    3 -> 4 -> 2 until its timeout (the stand-in failures of matches
    220-262, fixed by sending the owner's bundle).
@@ -609,9 +612,16 @@ Start (peer state 8, then 9):
 Finish (peer state 10, then 11, then 2):
 
 12. Slot updates and class-0 registrations are sent again as the DOs are
-    reset for the lobby; car updates stop. No destroy message type was
-    seen: objects are abandoned and recreated for the next race. Back in
-    the lobby the clock packet and pings continue.
+    reset for the lobby; car updates stop. A guest answers the slot
+    updates by echoing each twice with the local byte clear, and the
+    class-0 registrations with `0x08` (counter = handle index, as in
+    step 10): **Confirmed** (match 279 race-1 end; a stand-in that
+    acked but never echoed left the host's next setup timing out every
+    attempt, 2026-12-12). No destroy message type was seen: objects
+    are abandoned and recreated for the next race (the host recreates
+    its own slot object at the step back to peer state 2; the owner's
+    stays index 1, step 8). Back in the lobby the clock packet and
+    pings continue.
 
 Leaving the lobby tears both sessions down with `DISCONNECT` (above); no
 NetZ farewell message was seen.
@@ -641,12 +651,17 @@ listing), it must, per real station:
 - at race setup, first refresh its player data at peer state 3; then,
   once the host has finalized its slot (the long car create and the
   host's slot broadcast) and peer state 4 has been echoed, send the
-  owner's bundle of step 8 in its own handles. Echoing the host's
-  handles back loops the host's setup until its timeout. A second
-  race in the same lobby does not complete yet: a real owner's
-  handle indices increment per race (match 279) and reusing the
-  first race's handles does not register (incrementing ours crashed
-  the host); the host resets to its countdown each attempt.
+  owner's bundle of step 8 in its own handles, with fresh handle
+  indices each race in the lobby. Echoing the host's handles back
+  loops the host's setup until its timeout. At race end echo each
+  host slot update twice with the local byte clear (step 12) as well
+  as acking the migrations: without the echoes the next race's setup
+  times out every attempt. Second and third races in a stand-in's
+  lobby verified with the game (2026-12-12).
+- when it leaves its last lobby, drop its peer sessions (the ports
+  stay open answering probes), so the next lobby starts a fresh
+  handshake; keeping the old state made a returning stand-in believe
+  a session was live and stay silent in the new lobby (2026-12-12).
 - at peer state 9 send its cars' parked updates on its own car
   handle (a parked grid car is enough for the race to run; the host
   sends the placed event) and follow the peer-state steps back to
