@@ -42,6 +42,9 @@ const SYN_RESEND: Duration = Duration::from_secs(1);
 const PING_EVERY: Duration = Duration::from_secs(1);
 const CLOCK_EVERY: Duration = Duration::from_secs(2);
 const CARS_EVERY: Duration = Duration::from_millis(233);
+/// How long to wait for a non-host peer to open its session to us
+/// before initiating anyway (see the `host_pid` gate in `tick`).
+const INITIATE_AFTER: Duration = Duration::from_secs(2);
 
 /// The station handle a third station is given, in join order.
 const MY_STATION: u32 = 0x00C0_0003;
@@ -439,12 +442,15 @@ pub struct FakeStation {
     peers: HashMap<u32, Peer>,
     order: Vec<u32>,
     /// The lobby host: the first peer the tunnel paired us with in
-    /// this gathering. We initiate sessions only toward the host;
-    /// a late-joining non-host guest drops a session we initiate
-    /// (invented session IDs, zero station handles in CONNECT) and
-    /// never ACKs the reliable announce/JOIN — it only accepts
-    /// sessions it opens itself with host-assigned IDs (lobby 97,
-    /// 2026-12-12). Reset by `clear_peers`.
+    /// this gathering. We initiate sessions immediately only
+    /// toward the host; a late-joining non-host guest drops a
+    /// session we initiate (invented session IDs, zero station
+    /// handles in CONNECT) and never ACKs the reliable
+    /// announce/JOIN — it only accepts sessions it opens itself
+    /// with host-assigned IDs (lobby 97, 2026-12-12). Toward
+    /// other peers we wait INITIATE_AFTER for their SYN, then
+    /// initiate anyway (a pooled stand-in's recorded host may be
+    /// another lobby's). Reset by `clear_peers`.
     host_pid: Option<u32>,
 }
 
@@ -1895,14 +1901,21 @@ impl FakeStation {
                 !peer.my_syn_sent
                     && peer.addr.is_some()
                     && (peer.syn_at.is_some_and(|at| now >= at)
-                        // Initiate only toward the lobby host: a
-                        // non-host guest drops sessions we open (see
-                        // `host_pid`). Toward anyone else we answer
-                        // their SYN instead; the reciprocal session
-                        // after their CONNECT (`peer_connected`)
-                        // still goes out, now with their station
-                        // handles learned from that CONNECT.
-                        || (peer.want && !peer.peer_syn && self.host_pid == Some(pid))
+                        // Initiate immediately only toward the lobby
+                        // host: a non-host guest drops sessions we
+                        // open (see `host_pid`), so toward anyone
+                        // else wait briefly for theirs first — if
+                        // no SYN arrives within INITIATE_AFTER,
+                        // initiate anyway (the recorded host may be
+                        // another lobby's, for a pooled stand-in
+                        // serving two lobbies at once). The
+                        // reciprocal session after their CONNECT
+                        // (`peer_connected`) still goes out, now
+                        // with their station handles learned from
+                        // that CONNECT.
+                        || (peer.want && !peer.peer_syn
+                            && (self.host_pid == Some(pid)
+                                || now.duration_since(peer.created) >= INITIATE_AFTER))
                         || peer.peer_connected)
             };
             if due {
