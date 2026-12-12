@@ -182,6 +182,10 @@ if ($StandinPeer) {
     if (Test-Path $log) { Copy-Item $log (Join-Path $logs 'tunnels.prev.log') -Force }
     $env:SPLITSECPC_TUNNELS_CONTROL = '127.0.0.1:9466'
     $env:SPLITSECPC_REPLAY_DIR = Join-Path $logs 'replays'
+    # Lobby traffic capture, per run: kept even when no race is
+    # played (match replays are dropped then), so failed joins
+    # and syncs stay diagnosable.
+    $env:SPLITSECPC_CAPTURE_RACE = Join-Path $logs ("capture-{0}.log" -f (Get-Date -Format 'yyyyMMddHHmmss'))
     $env:SPLITSECPC_LOBBY_API = '127.0.0.1:9470'
     $env:SPLITSECPC_API_TOKEN = 'test'
     $env:SPLITSECPC_METRICS = '127.0.0.1:9467'
@@ -191,7 +195,7 @@ if ($StandinPeer) {
         -RedirectStandardOutput (Join-Path $logs 'tunnels.log') `
         -RedirectStandardError (Join-Path $logs 'tunnels.err.log')
     # The lobby server, started from this session, must not inherit them.
-    'SPLITSECPC_TUNNELS_CONTROL', 'SPLITSECPC_REPLAY_DIR', 'SPLITSECPC_LOBBY_API', 'SPLITSECPC_METRICS' |
+    'SPLITSECPC_TUNNELS_CONTROL', 'SPLITSECPC_REPLAY_DIR', 'SPLITSECPC_CAPTURE_RACE', 'SPLITSECPC_LOBBY_API', 'SPLITSECPC_METRICS' |
         ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
     'Started the tunnels (metrics on 127.0.0.1:9467).'
 }
@@ -201,15 +205,22 @@ $env:SPLITSECPC_API = '127.0.0.1:9470'
 $env:SPLITSECPC_API_TOKEN = 'test'
 # Read-only here (the tunnels write it): the API serves replays and folds them into road maps.
 $env:SPLITSECPC_REPLAY_DIR = Join-Path $logs 'replays'
+# In stand-in peer mode the lobby server carries the tunnel (and
+# its capture); with a separate tunnels process it removed the
+# variable above so only the tunnels capture. Per-run file.
+if (-not (Test-Path Env:SPLITSECPC_CAPTURE_RACE)) {
+    $env:SPLITSECPC_CAPTURE_RACE = Join-Path $logs ("capture-{0}.log" -f (Get-Date -Format 'yyyyMMddHHmmss'))
+}
 $env:SPLITSECPC_ADDRESS = '192.168.3.30'
 $env:SPLITSECPC_NOTIFICATIONS = '1'
 if ($NoStandin) {
     Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
     Remove-Item Env:SPLITSECPC_STANDIN_NAME -ErrorAction SilentlyContinue
-} elseif (-not $env:SPLITSECPC_STANDIN -and -not $env:SPLITSECPC_STANDIN_NAME) {
+} elseif (-not (Test-Path Env:SPLITSECPC_STANDIN) -and -not (Test-Path Env:SPLITSECPC_STANDIN_NAME)) {
     # A name set in the environment (SPLITSECPC_STANDIN or
-    # SPLITSECPC_STANDIN_NAME) is kept; this is only the default.
-    $env:SPLITSECPC_STANDIN = 'Stand-in'
+    # SPLITSECPC_STANDIN_NAME, even an empty one) is kept; this is only
+    # the default ("1" = the server's default invisible name).
+    $env:SPLITSECPC_STANDIN = '1'
 }
 if ($StandinPeer -and -not $NoStandin) {
     $env:SPLITSECPC_STANDIN_PEER = '1'

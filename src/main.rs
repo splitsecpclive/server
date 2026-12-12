@@ -73,11 +73,17 @@ Environment:
                        server then leaves both tunnels to it (default: off)
   SPLITSECPC_TUNNELS_TOKEN
                        the token both sides share for that
-  SPLITSECPC_STANDIN   name for a fake third player in public lobbies;
+  SPLITSECPC_STANDIN   name for a fake third player in public lobbies
+                       (default: an invisible zero-width space);
                        with SPLITSECPC_STANDIN_PEER=1 it is a real station
                        the server answers for (needs its own account)
   SPLITSECPC_STANDIN_NAME
                        the stand-in's name, overriding SPLITSECPC_STANDIN
+                       (may be empty: the stand-in then shows with no name)
+  SPLITSECPC_MAX_STANDIN_COUNT
+                       maximum stand-in stations that may exist on the
+                       server in total; unset is unlimited. At most two
+                       join any one public lobby, allocated as needed
   SPLITSECPC_STANDIN_PEER
                        answer the stand-in as a peer station (needs
                        SPLITSECPC_STANDIN and the in-process race tunnel)";

@@ -677,6 +677,9 @@ impl Server {
     }
 
     fn send_notices(&mut self) {
+        // Delayed stand-in top-ups whose time has come (they
+        // generate JOIN notices, flushed just below).
+        self.lobbies().refresh_due_standins(Instant::now());
         let notices = self.lobbies().take_notices();
         if !self.config.notifications {
             return;
@@ -1645,44 +1648,49 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // and the race tunnel answers its ports itself. Without it the stand-in
     // is the older lobby-only listing pointed at the host.
     let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
-    let mut fake_station: Option<(u32, String)> = None;
-    // The stand-in's name: SPLITSECPC_STANDIN_NAME, else the value of
-    // SPLITSECPC_STANDIN (a bare "1" there means the default name).
+    // The stand-in's display name: SPLITSECPC_STANDIN_NAME, else the value
+    // of SPLITSECPC_STANDIN (a bare "1" there means the default name). An
+    // explicitly empty SPLITSECPC_STANDIN_NAME is kept: the stand-in then
+    // shows with an empty name (its account still uses the default name).
+    // The default name is a single zero-width space: invisible in the
+    // lobby and impossible to type in the game, but non-empty, so other
+    // games still count the slot (an empty name is not counted by guests).
     let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
         .ok()
-        .filter(|name| !name.is_empty())
         .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
     if let Some(name) = standin_name {
         let name = if name == "1" {
-            "Stand-in".to_string()
+            "\u{200B}".to_string()
         } else {
             name
         };
         if standin_peer {
-            let existing = accounts.by_name(&name).ok().flatten();
-            let pid = match existing {
-                Some(account) => Some(account.pid),
-                None => match accounts.create(&name, [0; 16]) {
-                    Ok(true) => accounts
-                        .by_name(&name)
-                        .ok()
-                        .flatten()
-                        .map(|account| account.pid),
-                    _ => None,
-                },
+            // The stand-in pool: SPLITSECPC_MAX_STANDIN_COUNT caps how
+            // many stand-in stations may exist on the server in total;
+            // unset is unlimited. They are allocated lazily, topping
+            // public lobbies up to three participants. The account name
+            // (the database key) and
+            // the display name sent to the games are the same unless the
+            // display name is empty, in which case the account keeps the
+            // default name.
+            let limit = std::env::var("SPLITSECPC_MAX_STANDIN_COUNT")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|count| count.max(1));
+            let account_base = if name.is_empty() {
+                "\u{200B}".to_string()
+            } else {
+                name.clone()
             };
-            match pid {
-                Some(pid) if pid < 65536 => {
-                    matchmaking.set_standin_peer(&name, pid);
-                    fake_station = Some((pid, name.clone()));
-                    log_info!("Public lobby stand-in: {name} (PID {pid}) as a peer station");
-                }
-                _ => {
-                    log_error!(
-                        "Stand-in peer: no usable account for {name:?}; using the lobby-only stand-in"
-                    );
-                    matchmaking.set_standin(&name);
-                }
+            matchmaking.set_standin_pool(limit, &account_base, &name);
+            match limit {
+                Some(limit) => log_info!(
+                    "Public lobby stand-in pool: up to {limit} peer station(s), \
+                     display name {name:?}"
+                ),
+                None => log_info!(
+                    "Public lobby stand-in pool: unlimited peer stations, display name {name:?}"
+                ),
             }
         } else {
             matchmaking.set_standin(&name);
@@ -1711,7 +1719,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         match &remote {
             Some(address) => {
                 let token = tunnels_token()?;
-                if fake_station.is_some() {
+                if matchmaking.standin_peer {
                     log_warn!(
                         "Stand-in peer: the separate tunnels process cannot answer for it; \
                          the lobby-only stand-in is used instead"
@@ -1730,9 +1738,8 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
                 let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
                 tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
-                if let Some((pid, name)) = &fake_station {
-                    tunnel.enable_fake_station(*pid, name);
-                }
+                // Stand-in stations are allocated lazily by matchmaking
+                // (which enables them on the tunnel as they are created).
                 live_source = tunnel.live_hub();
                 matchmaking.race_tunnel = Some(Box::new(tunnel));
             }

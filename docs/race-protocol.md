@@ -101,7 +101,7 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 | `0x00` | JOIN_REQUEST | alone, reliable | Join request carrying one AuthenticationInfo (below), sent once by the joining station right after the host's `0x15` answer; the host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) | `0x5a6110` |
 | `0x01` | JOIN_RESPONSE | bundle, reliable | Station/session mapping with a response byte, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes; the second byte is the response code the handler logs) | `0x5a6330` |
 | `0x02` | UPDATE | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates | `0x5a4db0` |
-| `0x04` | DELETE | bundle, reliable | Object deletion (not seen between games in our captures) | `0x5a6690` |
+| `0x04` | DELETE | bundle, reliable | Object deletion: `<handle u32>` (**Likely**; format assumed — not seen between games in our captures; the stand-in sends it for its car and game-mode objects when quitting at race load, 2026-12-12, effectiveness checked live) | `0x5a6690` |
 | `0x05` | ACTION | bundle, reliable | Object action/method call (not seen between games in our captures) | `0x5a6700` |
 | `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further | `0x5a6e80` |
 | `0x0a` | EVENT (library name RMC_CALL) | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join | `0x5a6480` |
@@ -115,21 +115,31 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 
 ### The station clock packet (`0x0a` alone)
 
-**Confirmed** in structure, **Likely** in meaning: each station sends one
-every 2 seconds (and a burst of about a dozen as it joins). Body:
+**Confirmed** in structure: each station sends one every 2 seconds (and
+a burst of about a dozen as it joins). It is an RMC call on the
+SessionClock object (target `0x04800003`); that class registers three
+methods (**Read** from the retail executable: `_DOC_SessionClock`'s
+constructor registers AdjustTime, SyncRequest and SyncResponse in that
+order, IDs generated sequentially — 11, 12, 13 in captures). A pulse is
+a SyncRequest carrying one millisecond clock; the peer answers with a
+SyncResponse echoing that clock, then its own, then zero. The session
+clock settles only when every station's pulses are answered. Body
+(counts below exclude the type byte and the trailing checksum):
 
 | Bytes | Field |
 |---|---|
-| 2 | counter, counting up per sender |
-| 4 | `0x3c` plus a station-dependent high word: `0x083c` for station 1, `0x043c` for station 2 — **Likely** a bit per station index; a third station's value is not known |
-| 4 | own station handle |
-| 1 | `3` |
-| 1 | `0` |
-| 2 | `80 04` |
-| 1 | station-dependent: `0x0d` for station 1, `0x0c` for station 2 — **Likely** counting down from a fixed top per session; a third station's value is not known |
-| 1 | `0` |
-| 4 | a millisecond clock both stations agree on (equal in both directions at the same moment; about 750 when a guest joins **Likely** since the session began) |
-| 4 (+12 for the host) | zero; the host alone adds a second millisecond clock and eight zero bytes |
+| 2 | RMC counter, counting up per sender |
+| 4 | Flags: `0x3c` plus one bit per station slot counting down from bit 11 (`0x083c` for slot 0, `0x043c` for slot 1 — **Likely**; a third slot's bit is extrapolated) |
+| 4 | Source station handle |
+| 4 | Target object `0x04800003` (the SessionClock object) |
+| 2 | Method ID: 12 SyncRequest, 13 SyncResponse (11 AdjustTime, never seen between games) |
+| 8 | Millisecond clock (SyncRequest), or the echoed clock (SyncResponse) |
+| 8 | Own millisecond clock (SyncResponse only) |
+| 4 | Zero (SyncResponse only) |
+
+So a SyncRequest payload is 30 bytes and a SyncResponse 42, the two
+undecoded lone-`0x0a` sizes noted under "Message bundles" — they are
+this packet, not a race-start call.
 
 ### Station URL announce (`0x14`)
 
@@ -215,8 +225,8 @@ the preceding payload bytes (**Confirmed**: every bundle in eight captures,
 Car updates are sent unreliably (PRUDP flags `0x08`), power plays and other
 one-off messages reliably (`0x0e`).
 
-Some unreliable payloads have `0x0a` as their fifth byte (30 and 42 bytes long)
-and are not decoded.
+Some unreliable payloads have `0x0a` as their fifth byte (30 and 42 bytes long):
+the station clock packet's SyncRequest and SyncResponse above.
 
 ## Car update (29 bytes, type `0x02`)
 
@@ -560,19 +570,35 @@ notes below.)
 
 Race setup (peer state byte 3 on both, host first):
 
-8. The host creates the AI slot objects (26) and, per car slot, the car
-   updater (29) and game mode updater (33), the one physics object updater
-   (30), eight truck updaters (31), and a subtype-1 class-0 registration
-   per dynamic track object. The joiner creates its own car and game mode
-   updaters. Handles are allocated by the creator; the host's own car ends
-   with the highest of its handles.
+8. At peer state 3 each side first refreshes its player setup datasets
+   (player data and vehicle data). The host then creates, per car slot,
+   the car updater (29) and game mode updater (33) — including the
+   guests' cars, mastered by the host — plus the AI slot objects
+   (26), one physics object updater (30) and eight truck updaters (31).
+   The host finalizes one slot at a time with the long (50-byte) car
+   create and a slot update on its own class-26 object naming that
+   slot's handles. The guest answers in one bundle: it creates its
+   OWN game mode (43 bytes, sixteen zero stream bytes) and car
+   (50 bytes, the parked grid stream) with the next indices of its
+   own handle allocator, updates its own slot (26, dataset 1) naming
+   those handles, and steps its peer state straight to 6 (match 268,
+   both directions recorded; at a rematch the same steps use the
+   next indices, match 279). At a rematch the host has recreated its
+   own slot object under a new index (public lobby: index 2;
+   match 279: index 8), but the owner still publishes on its own
+   join-time slot object (index 1). Publishing the host's handle copies
+   instead does not register the slot: the host then loops
+   3 -> 4 -> 2 until its timeout (the stand-in failures of matches
+   220-262, fixed by sending the owner's bundle).
 9. Slot updates (`0x02` class 26) name each slot's car and game mode
    handles; the side that masters a car relays its slot with the player
    byte clear.
 10. AI updaters are migrated between stations to balance the load
     (`HostMigrateAIUpdatersLoadBalanced`): with two stations the AI cars
     alternate, the joiner taking slots 2, 4, 6. The receiving side answers
-    `0x08`s. Peer state steps 4, then 6, then 7 on both sides.
+    each subtype-1 registration with a `0x08` whose counter is the created
+    object's handle index (match 268: handles ...0021-0029 acked 33-41).
+    Peer state steps 4, then 6, then 7 on both sides.
 
 Start (peer state 8, then 9):
 
@@ -586,9 +612,16 @@ Start (peer state 8, then 9):
 Finish (peer state 10, then 11, then 2):
 
 12. Slot updates and class-0 registrations are sent again as the DOs are
-    reset for the lobby; car updates stop. No destroy message type was
-    seen: objects are abandoned and recreated for the next race. Back in
-    the lobby the clock packet and pings continue.
+    reset for the lobby; car updates stop. A guest answers the slot
+    updates by echoing each twice with the local byte clear, and the
+    class-0 registrations with `0x08` (counter = handle index, as in
+    step 10): **Confirmed** (match 279 race-1 end; a stand-in that
+    acked but never echoed left the host's next setup timing out every
+    attempt, 2026-12-12). No destroy message type was seen: objects
+    are abandoned and recreated for the next race (the host recreates
+    its own slot object at the step back to peer state 2; the owner's
+    stays index 1, step 8). Back in the lobby the clock packet and
+    pings continue.
 
 Leaving the lobby tears both sessions down with `DISCONNECT` (above); no
 NetZ farewell message was seen.
@@ -615,12 +648,97 @@ listing), it must, per real station:
   (exact contents **Likely** copied from a captured join), create its
   classes 19, 22, 25, 26, 28 and send their datasets, and answer the
   host's equivalent creates;
-- track the host's room state and slot updates to learn its car handles;
-  at peer state 9 send its cars' updates (a parked grid car is enough for
-  the race to run), placed events and game mode data, and follow the
-  peer-state steps back to the lobby;
-- accept migrated AI updaters (`0x08` answers) — sending parked updates
-  for them is acceptable to the other games (**Likely**, not yet tried).
+- at race setup, first refresh its player data at peer state 3; then,
+  once the host has finalized its slot (the long car create and the
+  host's slot broadcast) and peer state 4 has been echoed, send the
+  owner's bundle of step 8 in its own handles, with fresh handle
+  indices each race in the lobby. Echoing the host's handles back
+  loops the host's setup until its timeout. At race end echo each
+  host slot update twice with the local byte clear (step 12) as well
+  as acking the migrations: without the echoes the next race's setup
+  times out every attempt. Second and third races in a stand-in's
+  lobby verified with the game (2026-12-12).
+- when it leaves its last lobby, drop its peer sessions (the ports
+  stay open answering probes), so the next lobby starts a fresh
+  handshake; keeping the old state made a returning stand-in believe
+  a session was live and stay silent in the new lobby (2026-12-12).
+- mirror each peer's vehicle data: capture its class-25 dataset 2
+  and create-blob vehicle segment verbatim and send those as its
+  own, so a stand-in always carries the host's car, and resend
+  dataset 2 when the peer's vehicle data changes — except inside
+  the start window (peer state 7 or later, the last seconds
+  before racing), where car changes are blocked and the
+  stand-in's car stays frozen for the match (2026-12-12);
+- at peer state 9 (race loaded) quit the *race*, not the room:
+  park its car under the track, step its peer state back to 2
+  (lobby), delete its car and game-mode objects (`0x04`, its own
+  and the host's copies for the slot), and stay connected with
+  its slot object kept. Disconnecting alone leaves the host's
+  human slot car frozen on the grid as an obstacle (seen
+  2026-12-12), deleting the objects does not move the rendered
+  mesh either, and far-off parked position updates were ignored
+  or rejected by the game, so from the owner bundle onward (and
+  in a burst at peer state 9, before the delete) the stand-in
+  sends car updates on its own car handle with node 0 and a
+  moderate drop (y −300 m relative to that node) — whether the
+  game accepts that drop for a human slot is being verified
+  live. A `DISCONNECT` at load (tried until 2026-12-12) read to
+  the host as leaving the room entirely: it purged the
+  stand-in's lobby row ("… HAS LEFT THE ROOM" — the same room
+  wording a late real joiner's "… JOINED THE ROOM" uses), the
+  lobby dropped below the countdown count after the race, and
+  no rematch could form; a real guest (ThinkPad, live
+  2026-12-12) kept its row through quit-race-to-lobby on both
+  sides. Staying connected keeps the match-279 lifecycle: the
+  host steps the session 10 -> 11 -> 2 at race end (the
+  stand-in echoes its slot updates as before) and a rematch
+  runs setup on the live session — the owner's bundle re-send
+  on the host's peer-state-6 create retries (see
+  `maybe_send_own_setup`) guards the gather there. With
+  `SPLITSECPC_STANDIN_AI=1` (experiment, 2026-12-12) the
+  stand-in instead clears the slot's human byte
+  (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
+  the peer-state-3 refresh onward — the update a host relays
+  when a player quits and the slot is remapped onto an AI
+  driver, `mStartedAsHuman` staying set — and skips the parked
+  updates. (Merely staying silent in the session at race load,
+  without stepping to peer state 2, was also tried: the slot
+  stayed human and parked either way, and the next rematch
+  looped at the host's gather.)
+  Clearing it only at peer state 7 left the host's slot
+  copy human (default livery, parked at the grid), so the flip
+  precedes the host's slot population: a genuine AI slot there
+  is deleted on the host and recreated with the picked AI
+  driver's own car, name and number (`src/aidrivers.rs`; the
+  pick re-rolls with the players' car ratings, and the stand-in
+  logs its prediction from the room-state seed, difficulty and
+  the latest captured car models). Whether the host then
+  replaces the slot that way (vs. keeping a flipped human slot)
+  is being verified live. Its name is a static surname from
+  the full AI pool (pool order, one per stand-in,
+  `aidrivers::pool_driver_name`), published by the server
+  everywhere at once — pool display name (participant lists,
+  join notifications, the host's "player left" toast, cached
+  at join), player data and slot — so lobby list, records and
+  toast cannot desync (two server names for one stand-in,
+  account vs. per-race picked, desynced exactly there; the
+  literal `AI` tried in between was synced but nameless).
+  Seed, difficulty and car model are captured from the host's
+  join-time creates (room-state stamp at create-stream
+  offset 0) only to predict the pick for the car; the
+  predicted surname itself is logged, not published — the
+  published car is the picked driver's, under the stand-in's
+  static surname.
+  Its published vehicle data is the picked driver's own car
+  (the captured host stream with the model token swapped; all
+  table models are 11 chars), recomputed whenever a car
+  change re-rolls the pick, so host mirroring cannot override
+  the AI selection in this mode. Its racing number byte is
+  always 99 — not 255, which plates as 55 (mod 100) on the
+  car and reads as −1 in signed fields;
+- accept migrated AI updaters (`0x08` answers, counter = the created
+  object's handle index) — sending parked updates for them is
+  acceptable to the other games (**Likely**, not yet tried).
 
 Not yet known (needs a three-station capture or the library code): handle
 allocation bases for a third station's own objects, its clock-packet
