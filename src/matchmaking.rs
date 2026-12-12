@@ -831,10 +831,12 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes stand-ins so a public lobby reaches the game's
-    /// automatic-countdown count (three) even with a single real player:
-    /// at most two stand-ins join any one lobby, immediately when it is
-    /// created. The configured stand-ins are a server-wide pool
+    /// Adds or removes stand-ins so a public lobby always has at least
+    /// three participants (the game's automatic-countdown count), even
+    /// with a single real player: stand-ins join immediately when the
+    /// lobby is created, leave again as real players join, and are
+    /// re-added when real players leave. The configured stand-ins are a
+    /// server-wide pool
     /// (`SPLITSECPC_MAX_STANDIN_COUNT` is how many may exist in total;
     /// unset is unlimited), shared between simultaneous public lobbies
     /// in pool
@@ -867,8 +869,12 @@ impl Matchmaking {
             } else {
                 usize::from(gathering.max)
             };
-            let desired = if gathering.is_public() == Some(true) && (1..=2).contains(&real.len()) {
-                2usize.min(slots.saturating_sub(real.len()))
+            // Top the lobby up to three participants, stand-ins making
+            // up the difference; never beyond its slot count.
+            let desired = if gathering.is_public() == Some(true) {
+                3usize
+                    .saturating_sub(real.len())
+                    .min(slots.saturating_sub(real.len()))
             } else {
                 0
             };
@@ -1721,11 +1727,41 @@ mod tests {
         lobby.refresh_standin(3);
         assert_eq!(lobby.gatherings[&3].participants, [3000, 1028]);
 
-        // A second real player joining lobby 1 keeps its two stand-ins
-        // (and does not draw more from the pool).
+        // A second real player joining lobby 1 frees one stand-in slot
+        // (the lobby stays topped up at three participants).
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.4;port=4".into()]);
         lobby.join(1001, 1, "").unwrap();
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025, 1001]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
+    }
+
+    #[test]
+    fn standins_leave_as_players_join_and_return_when_they_leave() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_peers(&[(1024, String::new()), (1025, String::new())]);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.register_stations(1002, vec!["prudp:/address=10.0.0.3;port=3".into()]);
+
+        // Host alone: topped up to three with both stand-ins.
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+
+        // A real player joining frees a stand-in slot.
+        lobby.join(1001, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
+
+        // And a stand-in returns when they leave, back to three (inserted
+        // right after the host, ahead of the stand-in already there).
+        lobby.leave(1001, 1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1025, 1024]);
+
+        // Further real joins free the remaining stand-in slots.
+        lobby.join(1001, 1, "").unwrap();
+        lobby.join(1002, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
+        assert!(!lobby.stations.contains_key(&1024));
+        assert!(!lobby.stations.contains_key(&1025));
     }
 
     #[test]
