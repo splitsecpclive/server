@@ -440,6 +440,21 @@ pub struct FakeStation {
     order: Vec<u32>,
 }
 
+/// f32 -> f16 bits, truncating (only used for large round
+/// coordinates, where truncation is exact at these magnitudes).
+fn f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 112;
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if exp <= 0 {
+        return sign;
+    }
+    sign | ((exp as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
+}
+
 impl FakeStation {
     pub fn new(pid: u32, name: &str) -> Self {
         FakeStation {
@@ -1824,6 +1839,14 @@ impl FakeStation {
             });
             let ticks = (peer.clock(now) & 0x7FFF) as u16;
             state[18..20].copy_from_slice(&ticks.to_le_bytes());
+            // Park the car well off the track: with node 0xFFFF the
+            // position is absolute, and the captured grid state's
+            // zero position renders at the world origin, on the
+            // track, as a visible obstacle. Far-off coordinates
+            // render nowhere near it instead.
+            state[0..2].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
+            state[2..4].copy_from_slice(&f16_bits(-5_000.0).to_le_bytes());
+            state[4..6].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
             // Parked updates go out on our own car handle, as a
             // real owner's do (match 268), not on the host's copy.
             (vec![peer.own_car], state)
@@ -2006,6 +2029,13 @@ mod tests {
             *payload.last().unwrap()
         );
         assert_eq!(netz_messages(&payload).unwrap(), messages);
+    }
+
+    #[test]
+    fn f16_encoding_for_parked_position() {
+        assert_eq!(f16_bits(30_000.0), 0x7753);
+        assert_eq!(f16_bits(-5_000.0), 0xECE2);
+        assert_eq!(f16_bits(0.0), 0);
     }
 
     #[test]
