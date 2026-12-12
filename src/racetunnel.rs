@@ -1165,6 +1165,17 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
             .find(|pid| table.fakes.contains_key(pid));
         if let Some(fake_pid) = fake_pid {
             let real = if key.0 == fake_pid { key.1 } else { key.0 };
+            if viewer != fake_pid {
+                // Capture for stand-in sync debugging: what a real
+                // peer sends the fake station, on which port (a
+                // late-joining guest's session to a stand-in never
+                // arriving was invisible here - fake-pair packets
+                // are neither counted nor recorded in replays).
+                log_debug!(
+                    "Race tunnel capture: port {number} PID {viewer} -> PID {fake_pid} len={length} {}",
+                    crate::hex(&buffer[..length.min(24)])
+                );
+            }
             let data = buffer[..length].to_vec();
             let outs = table
                 .fakes
