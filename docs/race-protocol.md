@@ -570,12 +570,18 @@ notes below.)
 
 Race setup (peer state byte 3 on both, host first):
 
-8. The host creates the AI slot objects (26) and, per car slot, the car
-   updater (29) and game mode updater (33), the one physics object updater
-   (30), eight truck updaters (31), and a subtype-1 class-0 registration
-   per dynamic track object. The joiner creates its own car and game mode
-   updaters. Handles are allocated by the creator; the host's own car ends
-   with the highest of its handles.
+8. At peer state 3 each side first refreshes its player setup datasets
+   (player data and vehicle data). The host then creates, per car slot,
+   the car updater (29) and game mode updater (33) — including the
+   guests' cars, mastered by the host (observed in the public match 210;
+   a guest creating its own car and game mode, mastered by itself,
+   crashes the host as it populates the slots) — plus the AI slot objects
+   (26), the one physics object updater (30), eight truck updaters (31),
+   and a subtype-1 class-0 registration per dynamic track object.
+   Handles are allocated by the creator; the host's own car ends with the
+   highest of its handles. A guest learns its car and game mode from the
+   host's creates (matched by handle index) and from the host's slot
+   update naming them.
 9. Slot updates (`0x02` class 26) name each slot's car and game mode
    handles; the side that masters a car relays its slot with the player
    byte clear.

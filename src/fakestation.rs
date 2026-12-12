@@ -291,7 +291,9 @@ struct Peer {
     room_slots: [u32; 8],
     /// Cars mastered by the stand-in: car handle -> (car number, game mode handle).
     my_cars: HashMap<u32, (u8, u32)>,
-    own_car_created: bool,
+    /// A game-mode handle created before its car (the host creates the
+    /// game mode first); linked into the car when the car arrives.
+    pending_gamemode: u32,
     grid_state: Option<Vec<u8>>,
     gamemode_template: Option<Vec<u8>>,
     racing: bool,
@@ -347,7 +349,7 @@ impl Peer {
             clock_base: None,
             room_slots: [0; 8],
             my_cars: HashMap::new(),
-            own_car_created: false,
+            pending_gamemode: 0,
             grid_state: None,
             gamemode_template: None,
             racing: false,
@@ -377,6 +379,12 @@ impl Peer {
         let counter = self.event_counter;
         self.event_counter = self.event_counter.wrapping_add(1);
         counter
+    }
+
+    /// Our index in the peer's station numbering (the middle byte of our
+    /// object handles).
+    fn my_index(&self) -> u32 {
+        (self.my_station & 0xFF).saturating_sub(1)
     }
 
     fn station_word(&self) -> u16 {
@@ -1054,15 +1062,34 @@ impl FakeStation {
             match class {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
-                29 if master == MY_STATION || master == peer.my_station => {
-                    peer.my_cars.entry(handle).or_insert((0, 0));
+                // Our car and game mode: created by the host mastered by
+                // itself (as for a real guest), so match by handle index
+                // as well as by master.
+                29 if master == MY_STATION
+                    || master == peer.my_station
+                    || (handle >> 8) & 0xFF == peer.my_index() =>
+                {
+                    let number = ((handle >> 8) & 0xFF) as u8;
+                    let entry = peer.my_cars.entry(handle).or_insert((number, 0));
+                    if entry.1 == 0 && peer.pending_gamemode != 0 {
+                        entry.1 = peer.pending_gamemode;
+                        peer.pending_gamemode = 0;
+                    }
                 }
-                33 if master == MY_STATION || master == peer.my_station => {
+                33 if master == MY_STATION
+                    || master == peer.my_station
+                    || (handle >> 8) & 0xFF == peer.my_index() =>
+                {
+                    let mut linked = false;
                     for (_, gamemode) in peer.my_cars.values_mut() {
                         if *gamemode == 0 {
                             *gamemode = handle;
+                            linked = true;
                             break;
                         }
+                    }
+                    if !linked {
+                        peer.pending_gamemode = handle;
                     }
                 }
                 _ => {}
@@ -1330,7 +1357,6 @@ impl FakeStation {
                     peer.peer_state = value;
                     if value == 2 {
                         peer.racing = false;
-                        peer.own_car_created = false;
                     }
                     if value == 9 {
                         peer.racing = true;
@@ -1390,52 +1416,19 @@ impl FakeStation {
         }
     }
 
-    /// Peer state reached race setup: create our player car and game mode
-    /// updaters and say which car our slot drives.
+    /// Peer state reached race setup: refresh our player and vehicle
+    /// data. The host then creates our car and game-mode objects itself,
+    /// as it does for a real guest (observed in match 210) — creating
+    /// them ourselves, mastered by us, corrupted its slot population and
+    /// crashed it at peer state 4 (matches 213/216). We learn our car and
+    /// game mode from the host's creates, matched by handle index; the
+    /// slot update that numbers them arrives from the host as well.
     fn setup_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let already = self.peers[&pid].own_car_created;
-        if already {
-            return;
-        }
-        let station = self.station_of(pid);
-        let car = self.handle(station, 29);
-        let gamemode = self.handle(station, 33);
-        let slot = self.handle(station, 26);
-        let peergame = self.handle(station, 28);
-        let setup = self.handle(station, 25);
-        let mut state = vec![0u8; 23];
-        state[20] = 0x7F;
-        state[21] = 0xFF;
-        state[22] = 0xFF;
-        // Game-mode data as a real car's: the captured template when the
-        // peer has sent us one, else zeroes with the session clock in the
-        // first word (an all-zero blob was answered with a setup abort,
-        // peer state 4 -> 2 within ~30 ms, in match 205).
-        let mut gamemode_stream = self.peers[&pid]
-            .gamemode_template
-            .clone()
-            .unwrap_or_default();
-        gamemode_stream.resize(16, 0);
-        let clock = self.peers[&pid].clock(now);
-        gamemode_stream[0..4].copy_from_slice(&clock.to_le_bytes());
-        // A real guest answers peer state 3 by refreshing its player and
-        // vehicle data (observed on the ThinkPad in match 210, immediately
-        // after the host's step to 3); only then does the host create its
-        // car and game-mode objects. Without the refresh the host cycles
-        // 3 -> 4 -> 2 every ~20 s (the "exchanging player data" loop).
-        let mut messages = vec![
+        let setup = self.handle(self.station_of(pid), 25);
+        let messages = vec![
             self.update_message(setup, 1, &self.player_data_stream()),
             self.update_message(setup, 2, &self.vehicle_data_stream()),
-            self.create_message(pid, car, &state),
         ];
-        messages.push(self.create_message(pid, gamemode, &gamemode_stream));
-        let slot_stream = self.slot_stream(gamemode, 1, peergame, setup, car, true);
-        messages.push(self.update_message(slot, 1, &slot_stream));
-        {
-            let peer = self.peers.get_mut(&pid).expect("peer");
-            peer.own_car_created = true;
-            peer.my_cars.insert(car, (0, gamemode));
-        }
         self.send_bundle(pid, &messages, now, out);
     }
 
