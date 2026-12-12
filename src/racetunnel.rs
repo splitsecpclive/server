@@ -496,14 +496,30 @@ impl Table {
             }
         }
         if !raced {
-            if let (Some((name, bytes, _)), Some(dir)) =
-                (replay.as_ref(), self.replay_dir.as_deref())
-            {
-                if std::fs::remove_file(dir.join(name)).is_ok() {
-                    metrics::subtract(REPLAY_BYTES, "", *bytes as u64);
+            // No race was played, but the recording holds the
+            // lobby traffic that led here (joins, syncs, failed
+            // setups) - often the only evidence of why. Keep it
+            // as a lobby capture instead of deleting it: the
+            // match row is discarded, the file is not a replay
+            // (`lobby-<id>.race`, same format, never folded).
+            let kept = match (replay.as_ref(), self.replay_dir.as_deref()) {
+                (Some((name, _, _)), Some(dir)) => {
+                    let kept_name = format!("lobby-{id}.race");
+                    match std::fs::rename(dir.join(name), dir.join(&kept_name)) {
+                        Ok(()) => Some(kept_name),
+                        Err(error) => {
+                            log_warn!("Match history: keeping the lobby capture failed: {error}");
+                            None
+                        }
+                    }
                 }
-            }
-            log_info!("Match history: dropped match {id}: no race was played");
+                _ => None,
+            };
+            log_info!(
+                "Match history: dropped match {id}: no race was played{}",
+                kept.map(|name| format!(" (lobby capture {name} kept)"))
+                    .unwrap_or_default()
+            );
             return;
         }
         log_info!(
