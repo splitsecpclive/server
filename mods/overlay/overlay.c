@@ -195,7 +195,14 @@ static int read_progress(Progress *out, int max) {
         if (isfinite(out[i].time) && out[i].time > longest && out[i].time < 100000.0f) longest = out[i].time;
     }
     for (DWORD i = 0; i < n; i++) {
-        if (out[i].laps < 0) continue;
+        if (out[i].laps < 0) {
+            /* Pre-start sentinel: with every timer still zero the
+               race has not begun, so lap 0 is the true count
+               (the standings header otherwise comes and goes
+               with the local cLaps DEADBEEF value). */
+            if (longest == 0) out[i].laps = 0, out[i].total_laps = total;
+            continue;
+        }
         if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
         if (!isfinite(out[i].time) || out[i].time < 0 || out[i].time >= 100000.0f) out[i].time = longest;
         if (out[i].laps > 99) out[i].laps = -1;
@@ -1298,7 +1305,7 @@ static float g_map_heading[2];
 static int g_map_heading_ok;
 
 static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
-                      const Car *you) {
+                      const Car *you, const float *cam_fwd, const float *cam_right) {
     /* No panel: just the road, floating over the game, faded at its sides
        (draw_map_offscreen) */
     g_map_rect.left = (LONG)px;
@@ -1307,14 +1314,26 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     g_map_rect.bottom = (LONG)(py + ph);
     if (!you) return;
 
-    /* Heading: the car's nose, flattened and smoothed so the view swings
-       rather than snaps (it does not follow the game camera). */
-    float nx = you->rot[2][0], nz = you->rot[2][2], nl = sqrtf(nx * nx + nz * nz);
+    /* Heading: the game camera's forward when we have it (so the
+       map rotates with the view in rotated cameras), else the
+       car's nose. Flattened, normalised, then smoothed so the
+       view swings rather than snaps. */
+    float nx = you->rot[2][0], nz = you->rot[2][2];
+    if (cam_fwd) {
+        float fx = cam_fwd[0], fz = cam_fwd[2];
+        if (sqrtf(fx * fx + fz * fz) > 1e-3f) nx = fx, nz = fz;
+    }
+    float nl = sqrtf(nx * nx + nz * nz);
     if (nl < 1e-3f) return;
     nx /= nl, nz /= nl;
     if (!g_map_heading_ok) {
         g_map_heading[0] = nx, g_map_heading[1] = nz;
         g_map_heading_ok = 1;
+    } else if (nx * g_map_heading[0] + nz * g_map_heading[1] < 0.5f) {
+        /* Camera flip: snap instead of swinging the long way
+           through a near-zero heading, which displaced the map
+           markers for seconds after a camera change. */
+        g_map_heading[0] = nx, g_map_heading[1] = nz;
     } else {
         g_map_heading[0] += (nx - g_map_heading[0]) * 0.06f;
         g_map_heading[1] += (nz - g_map_heading[1]) * 0.06f;
@@ -1323,9 +1342,16 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         g_map_heading[0] /= l, g_map_heading[1] /= l;
     }
     float h[3] = {g_map_heading[0], 0, g_map_heading[1]};
-    /* left of the heading: the side the car's own left (row 0) is on */
+    /* Left of the heading: the camera's left when heading came
+       from the camera, else the side the car's own left (row 0)
+       is on. (v.right below is -left.) */
     float left[3] = {h[2], 0, -h[0]};
-    if (left[0] * you->rot[0][0] + left[2] * you->rot[0][2] < 0) left[0] = -left[0], left[2] = -left[2];
+    if (cam_fwd && cam_right) {
+        float rx = cam_right[0], rz = cam_right[2], rl = sqrtf(rx * rx + rz * rz);
+        if (rl > 1e-3f) left[0] = -rx / rl, left[2] = -rz / rl;
+    } else if (left[0] * you->rot[0][0] + left[2] * you->rot[0][2] < 0) {
+        left[0] = -left[0], left[2] = -left[2];
+    }
 
     float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f, ahead = span * 0.3f;
     View v;
@@ -1774,7 +1800,8 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
 /* Whether a race is running: the race's frame counter moved in the last
    0.4 s (it stops in menus, the pause screen and loading), and you have not
    finished. */
-#define PAUSE_MENU 0x00D8B104u
+/* (0xD8B104, once used for pause-menu HUD hiding, is no longer
+   consulted: it is also 1 in rotated/clean camera views.) */
 static int race_running(const Car *you) {
     static DWORD last;
     static ULONGLONG moved;
@@ -1785,16 +1812,19 @@ static int race_running(const Car *you) {
         ULONGLONG now = GetTickCount64();
         if (frame != last) moved = now, last = frame;
         running = frame && now - moved < 400;
-        /* The pause menu: 1 while it is open (online the race goes on
-           behind it, so the frame counter does not stop). Found by
-           pausing in a race, 2026-12-07. */
-        BYTE paused = 0;
-        if (running && peek(PAUSE_MENU, &paused, 1) && paused == 1) running = 0;
         if (running) {
             Progress progress[16];
             int n = read_progress(progress, 16);
-            int total = you->slot < n ? progress[you->slot].total_laps : 0;
-            if (total > 0 && progress[you->slot].laps >= total)
+            const Progress *mine = you->slot < n ? &progress[you->slot] : NULL;
+            /* Countdown staging: the race timer has not begun
+               (time 0), so keep the HUD hidden until GO. The
+               0xD8B104 byte is deliberately not used here: besides
+               the pause menu it is also 1 in the rotated/clean
+               camera views, where hiding the HUD left the rotated
+               map unexercisable (2026-12-12). The HUD therefore
+               now shows over the pause menu too; F8 hides it. */
+            if (!mine || mine->time <= 0) running = 0;
+            else if (mine->total_laps > 0 && mine->laps >= mine->total_laps)
                 running = 0; /* finished: the results screen */
         }
     }
@@ -1809,24 +1839,54 @@ static void build(float W, float H) {
     float ui = H / 1080.0f * 0.75f; /* a bit smaller than 1:1 at 1080p */
     Car cars[16];
     int count = read_cars(cars, 16);
+    float cam[4][4];
+    int has_camera = read_camera(cam);
+    /* Which car is ours? Bit 4 clear + bit 3 clear is not enough:
+       the host masters a stand-in station's slots itself, so they
+       also read local-human (0x42) — last-match-wins anchored the
+       whole HUD (map, speedometer) on a parked stand-in while the
+       real car drew as a pink "other player" (2026-12-12). The
+       game camera rides on the local car, so take the candidate
+       nearest its eye, and stick to that slot for the race. */
+    static int you_slot = -1;
     const Car *you = NULL;
     for (int i = 0; i < count; i++)
-        if (cars[i].local && !cars[i].ai) you = &cars[i];
+        if (cars[i].local && !cars[i].ai && cars[i].slot == you_slot) you = &cars[i];
+    if (!you) {
+        float best = 1e30f;
+        for (int i = 0; i < count; i++) {
+            if (!cars[i].local || cars[i].ai) continue;
+            if (!you) you = &cars[i];
+            if (has_camera) {
+                float dx = cars[i].pos[0] - cam[0][0], dy = cars[i].pos[1] - cam[0][1],
+                      dz = cars[i].pos[2] - cam[0][2], d = dx * dx + dy * dy + dz * dz;
+                if (d < best) best = d, you = &cars[i];
+            }
+        }
+    }
     if (!race_running(you)) {
+        you_slot = -1; /* next race re-picks at the grid */
         /* Outside a race (menus): nothing drawn here. The login
            screen's key prompts are the game's own prompt bar, driven
            from overlay() (promptbar_drive). */
         return;
     }
-    float cam[4][4];
-    int has_camera = read_camera(cam);
+    if (you) you_slot = you->slot;
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
     remember(you);
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
+    float cam_fwd[3] = {0, 0, 0}, cam_right[3] = {0, 0, 0};
+    if (has_camera) {
+        for (int k = 0; k < 3; k++) {
+            cam_fwd[k] = cam[3][k];
+            cam_right[k] = -cam[1][k];
+        }
+    }
     g_world_layer = L_MAP;
-    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you);
+    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam_fwd : NULL,
+              has_camera ? cam_right : NULL);
     build_standings(margin, margin, ui, cars, count, you);
     build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
@@ -2038,8 +2098,6 @@ static int race_active_now(void) {
     ULONGLONG now = GetTickCount64();
     if (frame != last) moved = now, last = frame;
     int running = frame && now - moved < 400;
-    BYTE paused = 0;
-    if (running && peek(PAUSE_MENU, &paused, 1) && paused == 1) running = 0;
     return running;
 }
 
