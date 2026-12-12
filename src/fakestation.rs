@@ -380,6 +380,15 @@ struct Peer {
     objects: HashMap<u32, (u32, u32)>,
     class5: Vec<u32>,
     event_target: u32,
+    /// The peer's room-state object (class 27) has been created.
+    /// With `event_target` it triggers the kind-0 burst - order
+    /// independent: the host's bundles do not always carry
+    /// class 23 before class 27 (seen live 2026-12-12, lobby 22:
+    /// cls27 in an earlier bundle than cls23, the burst never
+    /// fired and the stand-in never synced).
+    seen_room_state: bool,
+    /// `after_lobby_objects` has run for this peer.
+    lobby_objects_done: bool,
     creates_sent: bool,
     kind0_sent: bool,
     /// Host answers to our kind-0 events (one UPDATE per class-5 object);
@@ -502,6 +511,8 @@ impl Peer {
             objects: HashMap::new(),
             class5: Vec::new(),
             event_target: 0,
+            seen_room_state: false,
+            lobby_objects_done: false,
             creates_sent: false,
             kind0_sent: false,
             kind0_answers: 0,
@@ -1406,6 +1417,7 @@ impl FakeStation {
             match class {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
+                27 => peer.seen_room_state = true,
                 _ => {}
             }
             // The room-state seed (lobby-open stamp, stream offset 0)
@@ -1517,7 +1529,7 @@ impl FakeStation {
                     peer.peer_state,
                 );
             }
-            host_batch = class == 27 && peer.event_target != 0;
+            host_batch = peer.seen_room_state && peer.event_target != 0 && !peer.lobby_objects_done;
         }
         if let Some(counter) = ack_counter {
             let outcome = vec![
@@ -1566,6 +1578,11 @@ impl FakeStation {
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.last_clock = now;
+            peer.lobby_objects_done = true;
+            log_info!(
+                "Stand-in: lobby objects from PID {pid} ({} class-5 objects), sending kind-0 events",
+                peer.class5.len()
+            );
         }
         for i in 0..5 {
             // Captured bursts step the clock by about 20 ms per packet.
