@@ -683,12 +683,20 @@ listing), it must, per real station:
   live. A rematch re-syncs from scratch when the host opens its
   session again. With `SPLITSECPC_STANDIN_AI=1` (experiment,
   2026-12-12) the stand-in instead clears the slot's human byte
-  (`mIsHumanPlayer`, the last byte of its class-26 dataset) at
-  peer state 7 — the update a host relays when a player quits
-  and the slot is remapped onto an AI driver, `mStartedAsHuman`
-  staying set — and skips the parked updates; whether placement
-  then assigns an AI driver (livery, driving off) is being
-  verified live;
+  (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
+  the peer-state-3 refresh onward — the update a host relays
+  when a player quits and the slot is remapped onto an AI
+  driver, `mStartedAsHuman` staying set — and skips the parked
+  updates. Clearing it only at peer state 7 left the host's slot
+  copy human (default livery, parked at the grid), so the flip
+  precedes the host's slot population: a genuine AI slot there
+  is deleted on the host and recreated with the picked AI
+  driver's own car, name and number (`src/aidrivers.rs`; the
+  pick re-rolls with the players' car ratings, and the stand-in
+  logs its prediction from the room-state seed, difficulty and
+  the latest captured car models). Whether the host then
+  replaces the slot that way (vs. keeping a flipped human slot)
+  is being verified live;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
