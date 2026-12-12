@@ -1308,6 +1308,34 @@ impl FakeStation {
                 }
                 self.send_bundle(pid, &respond, now, out);
             }
+            0x01 if message.len() != 12 => {
+                // A JOIN_RESPONSE (the 12-byte mapping above is the
+                // other type-0x01). From the lobby host this is the
+                // usual join answer and our own objects follow the
+                // kind-0 exchange. From a non-host guest it is that
+                // guest answering our JOIN_REQUEST as pair-host -
+                // but it then withholds its creates until we answer
+                // kind-0 events we cannot send (its class-5 handles
+                // only arrive with those creates): a deadlock seen
+                // live 2026-12-12 (guest-as-joiner never shows the
+                // stand-in, sync stuck on both sides). Break it by
+                // sending our own objects proactively, as a host
+                // does toward a joiner; the guest then has our
+                // objects to aim its kind-0 events at.
+                let send = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    let send = !peer.creates_sent && self.host_pid != Some(pid);
+                    if send {
+                        log_info!(
+                            "Stand-in: JOIN_RESPONSE from PID {pid}; sending our objects proactively"
+                        );
+                    }
+                    send
+                };
+                if send {
+                    self.send_own_objects(pid, now, out);
+                }
+            }
             0x15 => {
                 // The peer answered our announce: send the constant
                 // type-0x00 registration (see REGISTER_BODY). The peer
