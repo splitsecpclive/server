@@ -1956,6 +1956,28 @@ impl FakeStation {
             first.push(msg);
         }
         self.send_bundle(pid, &first, now, out);
+        // Our class-3 station object next, before any class-5
+        // create naming us as master: in both established captures
+        // (host->guest 235403: cls3 ctr561 then cls5 from ctr563;
+        // guest-as-host->fake 234232: cls3 ctr41 then cls5 ctr43)
+        // the station object precedes the class-5 objects, and a
+        // burst without it crashed the guest (2026-12-13, twice:
+        // alive through the mapping/cls0 bundle, dead before any
+        // ACK for the class-5 bundle). The UPDATE pair is the same
+        // form a guest sends the host for its own station object
+        // (and the form our proactive burst sent without crashing
+        // the guest in lobby 22); the UPDATE handler creates the
+        // object when missing (FUN_00596d70's missing-object path).
+        let station_stream = {
+            let peer = self.peers.get(&pid).expect("peer");
+            self.station_stream(peer)
+        };
+        let station_handle = 0x00C0_0000 | my_station;
+        let station_msgs = vec![
+            self.update_message(station_handle, 1, &station_stream),
+            self.update_message(station_handle, 4, &[3, 0]),
+        ];
+        self.send_bundle(pid, &station_msgs, now, out);
         let mut messages = Vec::new();
         let mut handles = Vec::new();
         for (index, b0, b1) in CLS5_OBJECTS {
