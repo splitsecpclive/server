@@ -44,7 +44,16 @@ const CLOCK_EVERY: Duration = Duration::from_secs(2);
 const CARS_EVERY: Duration = Duration::from_millis(233);
 /// How long to wait for a non-host peer to open its session to us
 /// before initiating anyway (see the `host_pid` gate in `tick`).
-const INITIATE_AFTER: Duration = Duration::from_secs(2);
+/// A late-joining guest syncs the lobby host first and only then
+/// SYNs us - seconds later (seen live 2026-12-12: guest joined at
+/// 56.4 s, probed us at 57.2 s, still had not SYNCed when a 2 s
+/// wait expired at 58.5 s; our initiated session was dropped by
+/// the guest and the pair never synced, guest left at 63 s).
+/// Real games always SYN eventually (the host initiates to every
+/// participant, a guest to every earlier one), so this only
+/// matters for pooled stand-ins whose recorded host is another
+/// lobby's host; 15 s stays inside a lobby countdown.
+const INITIATE_AFTER: Duration = Duration::from_secs(15);
 
 /// The station handle a third station is given, in join order.
 const MY_STATION: u32 = 0x00C0_0003;
