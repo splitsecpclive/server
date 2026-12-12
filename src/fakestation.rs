@@ -76,6 +76,65 @@ const REGISTER_BODY: [u8; 34] = [
     0x00, 0x00,
 ];
 
+/// The class-5 objects an established station creates toward a
+/// joiner, as (handle index, stream byte 0, stream byte 1): the
+/// create stream is `[b0, b1, 0, 0, fe ff 3f 00]`, the kind-0
+/// answer UPDATE carries `[b0, b1 + 1, 0, 0, fe ff 3f 00]` and
+/// the RESPONSE `[b0, b1, 0, 0, b0, b1 + 1, 0, 0]`. Verified
+/// invariant 2026-12-12 in two captures (host->guest matches
+/// 235403 and guest-as-host->fake 234232, byte-identical per
+/// index); assumed the same for a third station.
+const CLS5_OBJECTS: [(u32, u8, u8); 21] = [
+    (0x02, 0x01, 0x00),
+    (0x03, 0x02, 0x01),
+    (0x04, 0x01, 0x00),
+    (0x05, 0x22, 0x00),
+    (0x06, 0x01, 0x00),
+    (0x0C, 0x01, 0x00),
+    (0x12, 0x01, 0x00),
+    (0x13, 0x01, 0x01),
+    (0x14, 0x01, 0x00),
+    (0x16, 0x01, 0x01),
+    (0x17, 0x01, 0x00),
+    (0x18, 0x01, 0x00),
+    (0x19, 0x01, 0x01),
+    (0x1A, 0x01, 0x01),
+    (0x1B, 0x01, 0x00),
+    (0x1C, 0x01, 0x01),
+    (0x1D, 0x01, 0x00),
+    (0x1E, 0x01, 0x00),
+    (0x1F, 0x01, 0x00),
+    (0x20, 0x01, 0x00),
+    (0x21, 0x01, 0x00),
+];
+
+/// The kind-0 answer pair for one class-5 object: the UPDATE
+/// (dataset 1 after the event) and the RESPONSE to the event.
+/// Mirrors the captured bundles message for message.
+fn cls5_answer_messages(counter: u16, target: u32, b0: u8, b1: u8) -> [Vec<u8>; 2] {
+    let mut upd = vec![0x02];
+    upd.extend_from_slice(&target.to_le_bytes());
+    upd.push(1);
+    upd.extend_from_slice(&[b0, b1.wrapping_add(1), 0, 0, 0xFE, 0xFF, 0x3F, 0x00]);
+    let mut resp = vec![0x0B];
+    resp.extend_from_slice(&counter.to_le_bytes());
+    resp.extend_from_slice(&[
+        0x01,
+        0x00,
+        0x06,
+        0x00,
+        b0,
+        b1,
+        0,
+        0,
+        b0,
+        b1.wrapping_add(1),
+        0,
+        0,
+    ]);
+    [upd, resp]
+}
+
 /// One datagram to send through the tunnel port to `pid`.
 pub type Out = (u32, Vec<u8>);
 
@@ -396,6 +455,21 @@ struct Peer {
     /// joiner's do.
     kind0_answers: usize,
     kind0_at: Option<Instant>,
+    /// The established-station burst has been sent toward this peer
+    /// (`send_established`): we act as the already-synced station
+    /// and the peer is the joiner.
+    established_sent: bool,
+    /// Our class-5 handles sent toward this peer (the kind-0 event
+    /// targets we answer).
+    established_cls5: Vec<u32>,
+    /// Kind-0 events this peer sent us answered so far, and whether
+    /// every established class-5 object has been answered.
+    kind0_answers_sent: usize,
+    kind0_from_peer_done: bool,
+    /// UPD+RESP answers queued during one inbound bundle, flushed
+    /// as a single bundle when the bundle ends (as the host's
+    /// answer bundle goes out).
+    pending_answers: Vec<Vec<u8>>,
     peer_state: u8,
     clock_base: Option<(u32, Instant)>,
     room_slots: [u32; 8],
@@ -517,6 +591,11 @@ impl Peer {
             kind0_sent: false,
             kind0_answers: 0,
             kind0_at: None,
+            established_sent: false,
+            established_cls5: Vec::new(),
+            kind0_answers_sent: 0,
+            kind0_from_peer_done: false,
+            pending_answers: Vec::new(),
             peer_state: 0,
             clock_base: None,
             room_slots: [0; 8],
@@ -597,6 +676,20 @@ pub struct FakeStation {
     /// initiate anyway (a pooled stand-in's recorded host may be
     /// another lobby's). Reset by `clear_peers`.
     host_pid: Option<u32>,
+    /// Class-0 subtype-3/1 station-registration creates captured
+    /// from the room host's join bundle: cloned (counter, handle,
+    /// master and the joiner's URL patched) in the established
+    /// burst toward a joining guest (`send_established`).
+    cls0_sub3_template: Option<Vec<u8>>,
+    cls0_sub1_template: Option<Vec<u8>>,
+    /// The third station in the room host's ver-01 mapping
+    /// (`0x01` at offset 12, when present): the other peer's
+    /// station number as the host numbers it.
+    third_station: Option<u32>,
+    /// The peer that owns the room state (it sent the class-27
+    /// create): the lobby host. Toward it we are the joiner;
+    /// toward anyone else we may have to act established.
+    room_host_pid: Option<u32>,
     /// `SPLITSECPC_STANDIN_AI=1`: clear our slot's human byte from
     /// the peer-state-3 refresh onward (and again at peer state 7)
     /// so the host remaps the slot onto an AI driver — as it does
@@ -616,6 +709,10 @@ impl FakeStation {
             name: name.to_string(),
             peers: HashMap::new(),
             order: Vec::new(),
+            cls0_sub3_template: None,
+            cls0_sub1_template: None,
+            third_station: None,
+            room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
         }
@@ -694,6 +791,10 @@ impl FakeStation {
         self.peers.clear();
         self.order.clear();
         self.host_pid = None;
+        self.cls0_sub3_template = None;
+        self.cls0_sub1_template = None;
+        self.third_station = None;
+        self.room_host_pid = None;
     }
 
     fn peer_mut(&mut self, pid: u32, now: Instant) -> &mut Peer {
@@ -1237,6 +1338,27 @@ impl FakeStation {
         for message in &messages {
             self.on_message(pid, message, now, out);
         }
+        // Kind-0 answers queued by `on_kind0_event` go out as one
+        // bundle when the inbound bundle ends, as the host's do.
+        let pending = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let pending = std::mem::take(&mut peer.pending_answers);
+            if !pending.is_empty()
+                && !peer.established_cls5.is_empty()
+                && peer.kind0_answers_sent >= peer.established_cls5.len()
+                && !peer.kind0_from_peer_done
+            {
+                peer.kind0_from_peer_done = true;
+                log_info!(
+                    "Stand-in: answered {} kind-0 events from PID {pid}; waiting for its objects",
+                    peer.kind0_answers_sent
+                );
+            }
+            pending
+        };
+        if !pending.is_empty() {
+            self.send_bundle(pid, &pending, now, out);
+        }
     }
 
     fn on_message(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
@@ -1283,11 +1405,21 @@ impl FakeStation {
             }
         }
         match message.first().copied().unwrap_or(0) {
-            0x01 if message.len() == 12 => {
+            // A ver-01 station mapping (12 bytes with two stations,
+            // longer with a third station's handle and URL dataset
+            // appended - captures 2026-12-12): A at 2 is our station
+            // as the sender numbers it, B at 6 the sender's, and
+            // the third station, when present, at 12.
+            0x01 if message.len() >= 12 && message.get(1) == Some(&1) => {
                 let (a, b) = (
                     u32_at(message, 2).unwrap_or(0),
                     u32_at(message, 6).unwrap_or(0),
                 );
+                let third = if message.len() >= 20 {
+                    u32_at(message, 12).unwrap_or(0)
+                } else {
+                    0
+                };
                 let mut respond = Vec::new();
                 {
                     let peer = self.peers.get_mut(&pid).expect("peer");
@@ -1317,34 +1449,42 @@ impl FakeStation {
                         ]);
                     }
                 }
+                if third != 0 && third != a {
+                    self.third_station = Some(third);
+                    log_info!(
+                        "Stand-in: station mapping from PID {pid}: ours={a:#x} theirs={b:#x} third={third:#x}"
+                    );
+                }
                 self.send_bundle(pid, &respond, now, out);
             }
-            0x01 if message.len() != 12 => {
-                // A JOIN_RESPONSE (the 12-byte mapping above is the
-                // other type-0x01). From the lobby host this is the
-                // usual join answer and our own objects follow the
-                // kind-0 exchange. From a non-host guest it is that
-                // guest answering our JOIN_REQUEST as pair-host -
-                // but it then withholds its creates until we answer
-                // kind-0 events we cannot send (its class-5 handles
-                // only arrive with those creates): a deadlock seen
-                // live 2026-12-12 (guest-as-joiner never shows the
-                // stand-in, sync stuck on both sides). Break it by
-                // sending our own objects proactively, as a host
-                // does toward a joiner; the guest then has our
-                // objects to aim its kind-0 events at.
+            0x01 if message.get(1) == Some(&2) => {
+                // A ver-02 JOIN_RESPONSE: the peer as joiner answering
+                // our JOIN_REQUEST (captured guest->fake 2026-12-12:
+                // one URL, no station handles). The peer then waits
+                // for the established station's burst - its class-5
+                // creates to aim kind-0 events at - before sending
+                // its own objects; sending our slot objects alone
+                // (the previous proactive attempt) left it waiting
+                // forever. Act established (`send_established`),
+                // unless this peer owns the room state (it sends
+                // class 27 / ver-01 mappings, never ver-02) or has
+                // already sent us its lobby burst.
+                let is_room_host = self.room_host_pid == Some(pid);
                 let send = {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    let send = !peer.creates_sent && self.host_pid != Some(pid);
+                    let send = !peer.established_sent
+                        && !peer.creates_sent
+                        && !peer.seen_room_state
+                        && !is_room_host;
                     if send {
                         log_info!(
-                            "Stand-in: JOIN_RESPONSE from PID {pid}; sending our objects proactively"
+                            "Stand-in: JOIN_RESPONSE from PID {pid}; acting as the established station"
                         );
                     }
                     send
                 };
                 if send {
-                    self.send_own_objects(pid, now, out);
+                    self.send_established(pid, now, out);
                 }
             }
             0x15 => {
@@ -1365,6 +1505,7 @@ impl FakeStation {
             }
             0x10 => self.on_create(pid, message, now, out),
             0x02 if message.len() >= 6 => self.on_update(pid, message, now, out),
+            0x0A if message.len() >= 21 => self.on_kind0_event(pid, message),
             _ => {}
         }
     }
@@ -1376,6 +1517,15 @@ impl FakeStation {
         let subtype = u32_at(message, 5).unwrap_or(2);
         let handle = u32_at(message, 9).unwrap_or(0);
         let class = handle >> 22;
+        // Keep the room host's class-0 station registrations as
+        // templates (see the `cls0_sub*_template` fields): cloned
+        // toward a joining guest in the established burst.
+        if class == 0 && subtype == 3 && self.cls0_sub3_template.is_none() {
+            self.cls0_sub3_template = Some(message.to_vec());
+        }
+        if class == 0 && subtype == 1 && self.cls0_sub1_template.is_none() {
+            self.cls0_sub1_template = Some(message.to_vec());
+        }
         let master_at = if subtype == 2 { 13 } else { 15 };
         let master = u32_at(message, master_at).unwrap_or(0);
         let host_batch: bool;
@@ -1383,6 +1533,8 @@ impl FakeStation {
         let mut finalized_now = false;
         let mut resend_setup = false;
         let mut vehicle_changed = false;
+        let mut room_host_now = false;
+        let mut guest_slot_now = false;
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.objects.insert(handle, (class, master));
@@ -1417,8 +1569,22 @@ impl FakeStation {
             match class {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
-                27 => peer.seen_room_state = true,
+                27 => {
+                    peer.seen_room_state = true;
+                    room_host_now = true;
+                }
                 _ => {}
+            }
+            // A joining guest's slot create, after we answered its
+            // kind-0 events: our own objects follow now, as the
+            // host's slot objects follow a joiner's creates in a
+            // captured exchange (host line 33 after guest line 31).
+            if class == 26
+                && peer.established_sent
+                && peer.kind0_from_peer_done
+                && !peer.creates_sent
+            {
+                guest_slot_now = true;
             }
             // The room-state seed (lobby-open stamp, stream offset 0)
             // and the game-setup difficulty (first stream byte) ride
@@ -1562,6 +1728,15 @@ impl FakeStation {
             }
             self.send_own_setup(pid, now, out);
         }
+        if room_host_now {
+            self.room_host_pid = Some(pid);
+        }
+        if guest_slot_now {
+            log_info!(
+                "Stand-in: PID {pid}'s slot arrived after our kind-0 answers; sending our objects"
+            );
+            self.send_own_objects(pid, now, out);
+        }
         if host_batch {
             self.after_lobby_objects(pid, now, out);
         }
@@ -1631,6 +1806,198 @@ impl FakeStation {
 
     fn handle(&self, station: u32, class: u32) -> u32 {
         (class << 22) | (((station & 0xFF) - 1) << 8) | 1
+    }
+
+    /// A handle with an explicit object index (the established
+    /// station's class-5 and singleton objects).
+    fn handle_idx(&self, station: u32, class: u32, index: u32) -> u32 {
+        (class << 22) | (((station & 0xFF) - 1) << 8) | index
+    }
+
+    /// Our station number as `pid` numbers it: the room host's
+    /// mapping is global, so the room host's own learned number
+    /// (from its ver-01 mapping) is authoritative when known.
+    fn resolve_my_station(&self, pid: u32) -> u32 {
+        if let Some(host) = self.room_host_pid {
+            if host != pid {
+                if let Some(peer) = self.peers.get(&host) {
+                    return peer.my_station;
+                }
+            }
+        }
+        self.peers
+            .get(&pid)
+            .map_or(MY_STATION, |peer| peer.my_station)
+    }
+
+    /// The peer's station number as the host numbers it (the
+    /// global numbering): the third station in the host's ver-01
+    /// mapping when known, else the station learned on this
+    /// session, else the other of {2, 3} (join order).
+    fn resolve_peer_station(&self, pid: u32, my_station: u32) -> u32 {
+        if let Some(third) = self.third_station {
+            if third != my_station {
+                return third;
+            }
+        }
+        let learned = self.peers.get(&pid).map_or(0, |peer| peer.peer_station);
+        if learned != 0 && learned != my_station {
+            return learned;
+        }
+        match my_station & 0xFF {
+            2 => 3,
+            _ => 2,
+        }
+    }
+
+    /// The captured subtype-3 station registration cloned for
+    /// this peer: counter, handle (the peer's station), master
+    /// (ours), the recipient byte and the joiner's URL for this
+    /// pair patched. Lengths at 20 (blob) and 24 (dataset) are
+    /// adjusted for the URL swap.
+    fn cls0_sub3_clone(&mut self, pid: u32, my_station: u32, peer_station: u32) -> Option<Vec<u8>> {
+        let mut msg = self.cls0_sub3_template.clone()?;
+        if msg.len() < 29 {
+            return None;
+        }
+        let counter = {
+            let peer = self.peers.get_mut(&pid)?;
+            let counter = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            counter
+        };
+        msg[1..5].copy_from_slice(&counter.to_le_bytes());
+        let handle = self.handle_idx(peer_station, 0, 1);
+        msg[9..13].copy_from_slice(&handle.to_le_bytes());
+        msg[15..19].copy_from_slice(&(0x00C0_0000 | my_station).to_le_bytes());
+        msg[19] = (peer_station & 0xFF) as u8;
+        if let Some(start) = msg.windows(7).position(|w| w == b"prudp:/") {
+            if let Some(end_rel) = msg[start..].iter().position(|byte| *byte == 0) {
+                let end = start + end_rel;
+                let peer = self.peers.get(&pid)?;
+                let url = format!("{};sid=1", self.announce_url(peer));
+                let delta = url.len() as i64 - (end - start) as i64;
+                msg.splice(start..end, url.bytes());
+                if delta != 0 {
+                    for at in [20usize, 24] {
+                        if let Some(value) = u32_at(&msg, at) {
+                            msg[at..at + 4]
+                                .copy_from_slice(&((value as i64 + delta) as u32).to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        Some(msg)
+    }
+
+    /// The captured subtype-1 station registration cloned for
+    /// this peer: handle (our station), master (the peer), and
+    /// the master byte at 19 patched.
+    fn cls0_sub1_clone(&mut self, pid: u32, my_station: u32, peer_station: u32) -> Option<Vec<u8>> {
+        let mut msg = self.cls0_sub1_template.clone()?;
+        if msg.len() < 28 {
+            return None;
+        }
+        let counter = {
+            let peer = self.peers.get_mut(&pid)?;
+            let counter = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            counter
+        };
+        msg[1..5].copy_from_slice(&counter.to_le_bytes());
+        let handle = self.handle_idx(my_station, 0, 1);
+        msg[9..13].copy_from_slice(&handle.to_le_bytes());
+        msg[15..19].copy_from_slice(&(0x00C0_0000 | peer_station).to_le_bytes());
+        msg[19] = (peer_station & 0xFF) as u8;
+        Some(msg)
+    }
+
+    /// Act as the established station toward a joining peer, as
+    /// the host does in a captured join (guest lines 15-31 of
+    /// capture 235403): a ver-01 station mapping with the class-0
+    /// station registrations, then our class-5 objects (which the
+    /// joiner aims its kind-0 events at) and the singleton session
+    /// objects (classes 6, 18, 20, 23). The room-state objects
+    /// (classes 24/27) are the lobby host's and are not sent: the
+    /// joiner already has them from the host. Our own slot objects
+    /// follow once the joiner has sent its creates
+    /// (`on_create` class 26), as the host's follow a joiner's.
+    fn send_established(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let my_station = self.resolve_my_station(pid);
+        let peer_station = self.resolve_peer_station(pid, my_station);
+        {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            peer.established_sent = true;
+            peer.my_station = my_station;
+            if peer_station != 0 {
+                peer.peer_station = peer_station;
+            }
+            log_info!(
+                "Stand-in: established burst toward PID {pid} (our station {my_station:#x}, theirs {peer_station:#x}, {} cls0 templates)",
+                (self.cls0_sub3_template.is_some() as u8) + (self.cls0_sub1_template.is_some() as u8)
+            );
+        }
+        let mut first = Vec::new();
+        let mut mapping = vec![0x01, 0x01];
+        mapping.extend_from_slice(&(0x00C0_0000 | peer_station).to_le_bytes());
+        mapping.extend_from_slice(&(0x00C0_0000 | my_station).to_le_bytes());
+        mapping.extend_from_slice(&[0, 0]);
+        first.push(mapping);
+        if let Some(msg) = self.cls0_sub3_clone(pid, my_station, peer_station) {
+            first.push(msg);
+        }
+        if let Some(msg) = self.cls0_sub1_clone(pid, my_station, peer_station) {
+            first.push(msg);
+        }
+        self.send_bundle(pid, &first, now, out);
+        let mut messages = Vec::new();
+        let mut handles = Vec::new();
+        for (index, b0, b1) in CLS5_OBJECTS {
+            let handle = self.handle_idx(my_station, 5, index);
+            handles.push(handle);
+            messages.push(self.create_message(
+                pid,
+                handle,
+                &[b0, b1, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
+            ));
+        }
+        self.peers.get_mut(&pid).expect("peer").established_cls5 = handles;
+        self.send_bundle(pid, &messages, now, out);
+        let singles = vec![
+            self.create_message(pid, self.handle_idx(my_station, 6, 1), &[]),
+            self.create_message(pid, self.handle_idx(my_station, 18, 3), &[]),
+            self.create_message(pid, self.handle_idx(my_station, 20, 6), &[0, 8]),
+            self.create_message(pid, self.handle_idx(my_station, 23, 4), &[]),
+        ];
+        self.send_bundle(pid, &singles, now, out);
+    }
+
+    /// A kind-0 event from the joining peer (bundle member type
+    /// `0x0A` with the captured `[4,0,0,1,0,0]` tail) aimed at one
+    /// of our established class-5 objects: queue the UPDATE +
+    /// RESPONSE pair (`cls5_answer_messages`); `on_netz` flushes
+    /// them as one bundle at the end of the inbound bundle.
+    fn on_kind0_event(&mut self, pid: u32, message: &[u8]) {
+        if message.len() < 21 || message[15..21] != [4, 0, 0, 1, 0, 0] {
+            return;
+        }
+        let counter = u16_at(message, 1).unwrap_or(0);
+        let target = u32_at(message, 11).unwrap_or(0);
+        let index = target & 0xFF;
+        let Some(&(_, b0, b1)) = CLS5_OBJECTS.iter().find(|(i, _, _)| *i == index) else {
+            log_debug!("Stand-in: kind-0 event for unknown class-5 index {index} from PID {pid}");
+            return;
+        };
+        let peer = self.peers.get_mut(&pid).expect("peer");
+        if !peer.established_cls5.contains(&target) {
+            log_debug!("Stand-in: kind-0 event for unexpected target {target:#x} from PID {pid}");
+            return;
+        }
+        let [upd, resp] = cls5_answer_messages(counter, target, b0, b1);
+        peer.pending_answers.push(upd);
+        peer.pending_answers.push(resp);
+        peer.kind0_answers_sent += 1;
     }
 
     /// Our station handle as `pid`'s side assigns it to us.
@@ -2688,10 +3055,14 @@ impl FakeStation {
                 };
                 out.push((pid, ping));
             }
-            // Clock packet every 2 s once the peer is connected.
+            // Clock packet every 2 s once the peer is connected (or
+            // once we acted established toward it: a joining guest
+            // may never open its reciprocal session to us, so
+            // `peer_connected` alone never fires there).
             let clock_due = {
                 let peer = &self.peers[&pid];
-                peer.peer_connected && now.duration_since(peer.last_clock) >= CLOCK_EVERY
+                (peer.peer_connected || peer.established_sent)
+                    && now.duration_since(peer.last_clock) >= CLOCK_EVERY
             };
             if clock_due {
                 if let Some(peer) = self.peers.get_mut(&pid) {
@@ -2759,6 +3130,44 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cls5_answers_match_captures() {
+        // Index 0x05 (b0=0x22): host answer bundle, capture 235403.
+        let [upd, resp] = cls5_answer_messages(5, 0x0140_0005, 0x22, 0x00);
+        assert_eq!(
+            upd,
+            vec![
+                0x02, 0x05, 0x00, 0x40, 0x01, 0x01, 0x22, 0x01, 0x00, 0x00, 0xFE, 0xFF, 0x3F, 0x00
+            ]
+        );
+        assert_eq!(
+            resp,
+            vec![
+                0x0B, 0x05, 0x00, 0x01, 0x00, 0x06, 0x00, 0x22, 0x00, 0x00, 0x00, 0x22, 0x01, 0x00,
+                0x00
+            ]
+        );
+        // Index 0x03 (b0=0x02, b1=0x01): same capture.
+        let [upd, resp] = cls5_answer_messages(3, 0x0140_0003, 0x02, 0x01);
+        assert_eq!(
+            upd,
+            vec![
+                0x02, 0x03, 0x00, 0x40, 0x01, 0x01, 0x02, 0x02, 0x00, 0x00, 0xFE, 0xFF, 0x3F, 0x00
+            ]
+        );
+        assert_eq!(
+            resp,
+            vec![
+                0x0B, 0x03, 0x00, 0x01, 0x00, 0x06, 0x00, 0x02, 0x01, 0x00, 0x00, 0x02, 0x02, 0x00,
+                0x00
+            ]
+        );
+        // The table covers exactly the captured index set.
+        assert_eq!(CLS5_OBJECTS.len(), 21);
+        assert_eq!(CLS5_OBJECTS[0].0, 0x02);
+        assert_eq!(CLS5_OBJECTS[20].0, 0x21);
+    }
 
     #[test]
     fn bundle_checksum_matches_the_games() {
