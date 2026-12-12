@@ -1243,7 +1243,11 @@ impl FakeStation {
     }
 
     fn player_data_stream(&self) -> Vec<u8> {
-        let mut stream = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0];
+        // A guest's ds1 prefix (`00 1c 00 00 00 42 00 00`, from captures):
+        // the host-style `ff ff ff ff ff ff 00 00` we sent before is what
+        // a host writes for its own player data, and applying it as a
+        // guest's at race setup crashed the host (matches 213/214).
+        let mut stream = vec![0x00, 0x1C, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00];
         stream.extend_from_slice(&[0x57, 0x4D, 0xBA, 0x68]);
         // The name field is 16 bytes including its NUL (see
         // docs/race-protocol.md, "Player data").
