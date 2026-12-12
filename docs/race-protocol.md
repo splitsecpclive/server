@@ -405,9 +405,9 @@ the message:
 | 14 | `57 4d ba 68` |
 | 18 | the player's name, 16 bytes with its NUL |
 | 34 | unknown (`00` and `08` seen) |
-| 35 | the racing number shown in the lobby (98, 99; 90 seen too, so it changes) |
+| 35 | the racing number shown in the lobby, one byte (90 to 99 seen; it changes) |
 | 36 | `00` or `02`, changing with the number |
-| 37 | the credits shown in the lobby (8 and 2) |
+| 37 | the credits shown in the lobby, one byte (0, 2, 8 and 10 seen; bytes 38 to 40 are always zero) |
 
 ### Player slot (type `0x02`, 41 bytes, class 26)
 

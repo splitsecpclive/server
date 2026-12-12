@@ -1099,12 +1099,20 @@ impl FakeStation {
     fn player_data_stream(&self) -> Vec<u8> {
         let mut stream = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0];
         stream.extend_from_slice(&[0x57, 0x4D, 0xBA, 0x68]);
+        // The name field is 16 bytes including its NUL (see
+        // docs/race-protocol.md, "Player data").
         let mut name = self.name.as_bytes().to_vec();
-        name.resize(12, 0);
-        stream.extend_from_slice(&name[..12]);
-        // Uninitialised-looking padding in the captures is zeroed here;
-        // the game's own fields are the number (90) and the 02 beside it.
-        stream.extend_from_slice(&[0, 0, 0, 0, 0, 90, 2, 0, 0, 0, 0]);
+        name.resize(16, 0);
+        stream.extend_from_slice(&name[..16]);
+        // Then, in stream offsets: an unknown byte the captures leave
+        // uninitialised (zeroed here), the racing number shown in the
+        // lobby (a byte; captures show 90 to 99), the 02 beside it in
+        // those captures, the credits byte shown in the lobby (captures
+        // show 0 to 10, the following three bytes always zero), and
+        // padding. The number and credits are chosen unlike a real
+        // player's (42 and 234) so the stand-in is recognisable in the
+        // lobby list; both fields are single bytes, 0 to 255.
+        stream.extend_from_slice(&[0, 42, 2, 234, 0, 0, 0]);
         stream.truncate(35);
         stream.resize(35, 0);
         stream
