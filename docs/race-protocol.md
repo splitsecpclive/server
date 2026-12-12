@@ -669,26 +669,40 @@ listing), it must, per real station:
   the start window (peer state 7 or later, the last seconds
   before racing), where car changes are blocked and the
   stand-in's car stays frozen for the match (2026-12-12);
-- at peer state 9 (race loaded) park its car under the track,
-  delete its car and game-mode objects (`0x04`) and quit the
-  session with `DISCONNECT`: disconnecting alone leaves the
-  host's human slot car frozen on the grid as an obstacle (seen
+- at peer state 9 (race loaded) quit the *race*, not the room:
+  park its car under the track, step its peer state back to 2
+  (lobby), delete its car and game-mode objects (`0x04`, its own
+  and the host's copies for the slot), and stay connected with
+  its slot object kept. Disconnecting alone leaves the host's
+  human slot car frozen on the grid as an obstacle (seen
   2026-12-12), deleting the objects does not move the rendered
   mesh either, and far-off parked position updates were ignored
-  or rejected by the game. So from the owner bundle onward (and
+  or rejected by the game, so from the owner bundle onward (and
   in a burst at peer state 9, before the delete) the stand-in
   sends car updates on its own car handle with node 0 and a
   moderate drop (y −300 m relative to that node) — whether the
   game accepts that drop for a human slot is being verified
-  live. A rematch re-syncs from scratch when the host opens its
-  session again. With `SPLITSECPC_STANDIN_AI=1` (experiment,
-  2026-12-12) the stand-in instead clears the slot's human byte
+  live. A `DISCONNECT` at load (tried until 2026-12-12) read to
+  the host as leaving the room entirely: it purged the
+  stand-in's lobby row ("… HAS LEFT THE ROOM" — the same room
+  wording a late real joiner's "… JOINED THE ROOM" uses), the
+  lobby dropped below the countdown count after the race, and
+  no rematch could form; a real guest (ThinkPad, live
+  2026-12-12) kept its row through quit-race-to-lobby on both
+  sides. Staying connected keeps the match-279 lifecycle: the
+  host steps the session 10 -> 11 -> 2 at race end (the
+  stand-in echoes its slot updates as before) and a rematch
+  runs setup on the live session — the owner's bundle re-send
+  on the host's peer-state-6 create retries (see
+  `maybe_send_own_setup`) guards the gather there. With
+  `SPLITSECPC_STANDIN_AI=1` (experiment, 2026-12-12) the
+  stand-in instead clears the slot's human byte
   (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
   the peer-state-3 refresh onward — the update a host relays
   when a player quits and the slot is remapped onto an AI
   driver, `mStartedAsHuman` staying set — and skips the parked
-  updates. (Staying in the session at race load instead of
-  deleting/quitting was tried and reverted 2026-12-12: the slot
+  updates. (Merely staying silent in the session at race load,
+  without stepping to peer state 2, was also tried: the slot
   stayed human and parked either way, and the next rematch
   looped at the host's gather.)
   Clearing it only at peer state 7 left the host's slot

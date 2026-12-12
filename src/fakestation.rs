@@ -2076,16 +2076,10 @@ impl FakeStation {
                         self.send_ai_slot_flip(pid, now, out);
                     }
                     if value == 9 {
-                        // After the echo above: quitting resets
-                        // the peer, which the echo bundle still
-                        // needs. (Staying in the session at race
-                        // load in AI mode, tried 2026-12-12, was
-                        // reverted: it changed nothing for the
-                        // slot - still human-flagged, still
-                        // parked - and the next rematch then
-                        // looped at the host's gather, hundreds
-                        // of duplicate creates. A fresh session
-                        // per race is the proven path.)
+                        // After the echo above: quit the race
+                        // (peer state 2, stay in the room - see
+                        // `start_race`). The echo bundle above
+                        // still needs the live session first.
                         self.start_race(pid, now, out);
                     }
                 }
@@ -2336,51 +2330,58 @@ impl FakeStation {
 
     /// Peer state reached racing (9): the race is loaded and our
     /// cars are placed on the grid. They must not stay there as
-    /// obstacles. DISCONNECT alone does not remove them: the host
-    /// keeps the human slot's car frozen at the grid after our
-    /// session quit (seen 2026-12-12, "Stand-in 2 remains on the
-    /// track"), and deleting our objects (below) does not move
-    /// the mesh either. So park the car under the track first
-    /// (`parked_state`, sent from the owner bundle onward and in
-    /// a burst here): the mesh the host keeps is then under the
-    /// track surface. Then delete our car and game-mode objects
-    /// (NetZ type 0x04, `<handle>`; the format is assumed from the
-    /// dispatch table, `docs/race-protocol.md`), together with the
-    /// host's own copies of them for our slot (the handles it
-    /// renders), then quit the
-    /// session as a leaving station does (DISCONNECT), and drop
-    /// our state for this peer. The tunnel port stays open, and a
-    /// rematch re-syncs from scratch when the host opens its
-    /// session again. Called after the peer-state 9 echo, which
-    /// still needs the live session.
+    /// obstacles, and we must not leave the room either. Park
+    /// the car under the track first (`parked_state`, sent from
+    /// the owner bundle onward and in a burst here; the mesh the
+    /// host keeps is then under the track surface — deleting
+    /// objects alone does not move it, seen 2026-12-12). Then
+    /// step the peer state back to 2 (lobby) and delete our car
+    /// and game-mode objects (NetZ type 0x04, `<handle>`; the
+    /// format is assumed from the dispatch table,
+    /// `docs/race-protocol.md`), together with the host's own
+    /// copies of them for our slot (the handles it renders) —
+    /// but keep the session and our slot object: that is
+    /// quitting the *race*, as a real guest backing out does,
+    /// not leaving the room. A DISCONNECT instead read as
+    /// leaving entirely: the host purged our lobby row at load
+    /// ("ARMSTRONG HAS LEFT THE ROOM"), the lobby dropped below
+    /// the countdown count after the race, and no rematch could
+    /// form (seen live 2026-12-12 in both the lobby-return and
+    /// rematch paths; a real guest on the ThinkPad kept its row
+    /// through the same transitions). Staying connected also
+    /// keeps the match-279 lifecycle: the host steps this
+    /// session 10 -> 11 -> 2 at race end (we echo its slot
+    /// updates as before), and a rematch runs setup on the live
+    /// session. Called after the peer-state 9 echo, which still
+    /// needs the live session.
     fn start_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        // Quit every live session, not just the one that reported
-        // racing: a guest session may never step to 9 itself, and
-        // leaving it up keeps our car parked on that screen (and
-        // its peer-state echoes coming). Per session: step peer
-        // state back to 2 (setup abandoned — the host deletes the
-        // slot handles then), delete our car/game-mode/slot
-        // objects and this peer's copies of them, then DISCONNECT.
+        // Quit the race on every established session, not just
+        // the one that reported racing: a guest session may
+        // never step to 9 itself, and leaving it up keeps our
+        // car parked on that screen (and its peer-state echoes
+        // coming). Sessions that never completed the lobby join
+        // (no creates sent: a guest that stalled syncing with
+        // us) are left alone - there is no race presence to quit.
         let targets: Vec<u32> = self
             .peers
             .iter()
-            .filter(|(_, peer)| peer.my_id != 0 && peer.peer_sig != [0; 4])
+            .filter(|(_, peer)| peer.my_id != 0 && peer.peer_sig != [0; 4] && peer.creates_sent)
             .map(|(other, _)| *other)
             .collect();
         if !targets.contains(&pid) {
             return;
         }
         log_info!(
-            "Stand-in: parking its cars under the track, deleting its objects and quitting {} session(s) at race load",
+            "Stand-in: quitting the race at load (peer state 2, staying in the room) on {} session(s)",
             targets.len()
         );
         for target in targets {
             // Park under the track before anything else goes out
             // on this session: a burst, since these are unreliable
-            // and the DELETE/DISCONNECT right behind them would
-            // otherwise leave the mesh at its grid position.
-            // (Skipped when the slot was handed to the AI: the
-            // host's takeover, triggered by leaving, owns it then.)
+            // and the DELETE right behind them would otherwise
+            // leave the mesh at its grid position. (Skipped when
+            // the slot was handed to the AI: the host's takeover
+            // owns it then.)
             if !self.ai_slot {
                 for _ in 0..3 {
                     self.car_updates(target, now, out);
@@ -2391,20 +2392,11 @@ impl FakeStation {
             self.send_bundle(target, &[self.update_message(peergame, 1, &[2])], now, out);
             let handles = {
                 let peer = self.peers.get(&target).expect("peer");
-                let mut handles: Vec<u32> =
-                    [peer.own_car, peer.own_gamemode, self.handle(station, 26)]
-                        .into_iter()
-                        .filter(|handle| *handle != 0)
-                        .collect();
-                let station_mid = station & 0xFF;
-                for handle in peer
-                    .host_copy_handles
-                    .iter()
-                    .chain(peer.objects.keys().filter(|handle| {
-                        let mid = (*handle >> 8) & 0xFF;
-                        (*handle >> 22) == 26 && (mid == station_mid || mid + 1 == station_mid)
-                    }))
-                {
+                let mut handles: Vec<u32> = [peer.own_car, peer.own_gamemode]
+                    .into_iter()
+                    .filter(|handle| *handle != 0)
+                    .collect();
+                for handle in &peer.host_copy_handles {
                     if !handles.contains(handle) {
                         handles.push(*handle);
                     }
@@ -2422,25 +2414,23 @@ impl FakeStation {
                     .collect();
                 self.send_bundle(target, &messages, now, out);
             }
-            let datagram = {
-                let peer = self.peers.get_mut(&target).expect("peer");
-                let seq = peer.next_reliable();
-                encode_packet(
-                    DISCONNECT,
-                    FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
-                    peer.my_id,
-                    peer.peer_sig,
-                    seq,
-                    [0; 4],
-                    0,
-                    &[],
-                )
-            };
-            out.push((target, datagram));
-            let addr = self.peers[&target].addr;
-            let mut fresh = Peer::new(now);
-            fresh.addr = addr;
-            self.peers.insert(target, fresh);
+            // Same setup reset the peer-state-2 handler applies
+            // when the host steps us back, but in place: the
+            // PRUDP session, signatures, reliable counters,
+            // objects and clock all stay (we remain in the
+            // room). `own_car` stays set: it marks the rematch
+            // path in `maybe_send_own_setup`.
+            let peer = self.peers.get_mut(&target).expect("peer");
+            peer.peer_state = 2;
+            peer.racing = false;
+            peer.slot_finalized = false;
+            peer.host_slot_objects = false;
+            peer.slot_objects_at = None;
+            peer.setup4_at = None;
+            peer.own_setup_sent = false;
+            peer.last_own_setup_at = None;
+            peer.own_gamemode = 0;
+            peer.host_copy_handles.clear();
         }
     }
 
