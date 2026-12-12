@@ -573,22 +573,29 @@ Race setup (peer state byte 3 on both, host first):
 8. At peer state 3 each side first refreshes its player setup datasets
    (player data and vehicle data). The host then creates, per car slot,
    the car updater (29) and game mode updater (33) — including the
-   guests' cars, mastered by the host (observed in the public match 210;
-   a guest creating its own car and game mode, mastered by itself,
-   crashes the host as it populates the slots) — plus the AI slot objects
-   (26), the one physics object updater (30), eight truck updaters (31),
-   and a subtype-1 class-0 registration per dynamic track object.
-   Handles are allocated by the creator; the host's own car ends with the
-   highest of its handles. A guest learns its car and game mode from the
-   host's creates (matched by handle index) and from the host's slot
-   update naming them.
+   guests' cars, mastered by the host — plus the AI slot objects
+   (26), one physics object updater (30) and eight truck updaters (31).
+   The host finalizes one slot at a time with the long (50-byte) car
+   create and a slot update on its own class-26 object naming that
+   slot's handles. The guest answers in one bundle: it creates its
+   OWN game mode (43 bytes, sixteen zero stream bytes) and car
+   (50 bytes, the parked grid stream) with the next indices of its
+   own handle allocator, updates its own slot (26, dataset 1) naming
+   those handles, and steps its peer state straight to 6 (match 268,
+   both directions recorded; at a rematch the same steps use the
+   next indices, match 279). Publishing the host's handle copies
+   instead does not register the slot: the host then loops
+   3 -> 4 -> 2 until its timeout (the stand-in failures of matches
+   220-262, fixed by sending the owner's bundle).
 9. Slot updates (`0x02` class 26) name each slot's car and game mode
    handles; the side that masters a car relays its slot with the player
    byte clear.
 10. AI updaters are migrated between stations to balance the load
     (`HostMigrateAIUpdatersLoadBalanced`): with two stations the AI cars
     alternate, the joiner taking slots 2, 4, 6. The receiving side answers
-    `0x08`s. Peer state steps 4, then 6, then 7 on both sides.
+    each subtype-1 registration with a `0x08` whose counter is the created
+    object's handle index (match 268: handles ...0021-0029 acked 33-41).
+    Peer state steps 4, then 6, then 7 on both sides.
 
 Start (peer state 8, then 9):
 
@@ -631,12 +638,22 @@ listing), it must, per real station:
   (exact contents **Likely** copied from a captured join), create its
   classes 19, 22, 25, 26, 28 and send their datasets, and answer the
   host's equivalent creates;
-- track the host's room state and slot updates to learn its car handles;
-  at peer state 9 send its cars' updates (a parked grid car is enough for
-  the race to run), placed events and game mode data, and follow the
-  peer-state steps back to the lobby;
-- accept migrated AI updaters (`0x08` answers) — sending parked updates
-  for them is acceptable to the other games (**Likely**, not yet tried).
+- at race setup, first refresh its player data at peer state 3; then,
+  once the host has finalized its slot (the long car create and the
+  host's slot broadcast) and peer state 4 has been echoed, send the
+  owner's bundle of step 8 in its own handles. Echoing the host's
+  handles back loops the host's setup until its timeout. A second
+  race in the same lobby does not complete yet: a real owner's
+  handle indices increment per race (match 279) and reusing the
+  first race's handles does not register (incrementing ours crashed
+  the host); the host resets to its countdown each attempt.
+- at peer state 9 send its cars' parked updates on its own car
+  handle (a parked grid car is enough for the race to run; the host
+  sends the placed event) and follow the peer-state steps back to
+  the lobby;
+- accept migrated AI updaters (`0x08` answers, counter = the created
+  object's handle index) — sending parked updates for them is
+  acceptable to the other games (**Likely**, not yet tried).
 
 Not yet known (needs a three-station capture or the library code): handle
 allocation bases for a third station's own objects, its clock-packet
