@@ -893,8 +893,11 @@ impl Matchmaking {
                 usize::from(gathering.max)
             };
             // Top the lobby up to three participants, stand-ins making
-            // up the difference; never beyond its slot count.
-            let desired = if gathering.is_public() == Some(true) {
+            // up the difference; never beyond its slot count. None yet
+            // while there are no real participants: at registration the
+            // host is not counted yet, and stand-ins added then would
+            // reach nobody — the host would never be told they joined.
+            let desired = if gathering.is_public() == Some(true) && !real.is_empty() {
                 3usize
                     .saturating_sub(real.len())
                     .min(slots.saturating_sub(real.len()))
@@ -1845,6 +1848,31 @@ mod tests {
         assert_eq!(lobby.standins.len(), 6);
         assert_eq!(lobby.standins[0].name, "Stand-in");
         assert_eq!(lobby.standins[5].name, "Stand-in 6");
+    }
+
+    #[test]
+    fn standins_are_not_added_before_the_host_counts() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_peers(&[(1024, String::new()), (1025, String::new())]);
+        // As registered by the game: no participants yet.
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[]));
+        lobby.refresh_standin(1);
+        assert!(lobby.gatherings[&1].participants.is_empty());
+        assert!(lobby.take_notices().is_empty());
+
+        // Once the host is a participant, stand-ins join and it is told.
+        lobby
+            .gatherings
+            .get_mut(&1)
+            .unwrap()
+            .participants
+            .push(1000);
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        assert!(lobby
+            .take_notices()
+            .iter()
+            .any(|notice| notice.to == 1000 && notice.kind == NOTIFY_JOIN));
     }
 
     #[test]
