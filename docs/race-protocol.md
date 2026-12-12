@@ -686,10 +686,11 @@ listing), it must, per real station:
   (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
   the peer-state-3 refresh onward — the update a host relays
   when a player quits and the slot is remapped onto an AI
-  driver, `mStartedAsHuman` staying set — skips the parked
-  updates, and stays in the session at race load instead of
-  deleting/quitting (the quit lands milliseconds after the
-  state-9 echo and may pre-empt the host's placement logic).
+  driver, `mStartedAsHuman` staying set — and skips the parked
+  updates. (Staying in the session at race load instead of
+  deleting/quitting was tried and reverted 2026-12-12: the slot
+  stayed human and parked either way, and the next rematch
+  looped at the host's gather.)
   Clearing it only at peer state 7 left the host's slot
   copy human (default livery, parked at the grid), so the flip
   precedes the host's slot population: a genuine AI slot there
@@ -699,16 +700,21 @@ listing), it must, per real station:
   logs its prediction from the room-state seed, difficulty and
   the latest captured car models). Whether the host then
   replaces the slot that way (vs. keeping a flipped human slot)
-  is being verified live. Its name is the literal `AI` in this
-  mode, published by the server everywhere at once — pool
-  display name (participant lists, join notifications, the
-  host's "player left" toast, cached at join), player data and
-  slot — so lobby list, records and toast cannot desync (two
-  server names for one stand-in, account vs. picked, desynced
-  exactly there). Seed, difficulty and car model are captured
-  from the host's join-time creates (room-state stamp at
-  create-stream offset 0) only to predict the pick for the
-  car; the predicted surname itself is logged, not published.
+  is being verified live. Its name is a static surname from
+  the full AI pool (pool order, one per stand-in,
+  `aidrivers::pool_driver_name`), published by the server
+  everywhere at once — pool display name (participant lists,
+  join notifications, the host's "player left" toast, cached
+  at join), player data and slot — so lobby list, records and
+  toast cannot desync (two server names for one stand-in,
+  account vs. per-race picked, desynced exactly there; the
+  literal `AI` tried in between was synced but nameless).
+  Seed, difficulty and car model are captured from the host's
+  join-time creates (room-state stamp at create-stream
+  offset 0) only to predict the pick for the car; the
+  predicted surname itself is logged, not published — the
+  published car is the picked driver's, under the stand-in's
+  static surname.
   Its published vehicle data is the picked driver's own car
   (the captured host stream with the model token swapped; all
   table models are 11 chars), recomputed whenever a car

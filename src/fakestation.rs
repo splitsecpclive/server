@@ -408,6 +408,12 @@ struct Peer {
     /// a real guest bundles after the host's finalize step).
     setup4_at: Option<Instant>,
     own_setup_sent: bool,
+    /// When the owner's bundle last went out in this attempt: the
+    /// host creating fresh car/game-mode objects at peer state 6
+    /// (its retry loop, seen 2026-12-12 at a third race: the bundle
+    /// sent on the first create, before the host's batch finished,
+    /// never registered) re-sends the bundle, throttled by this.
+    last_own_setup_at: Option<Instant>,
     /// Next handle indices for our own game-mode and car creates.
     /// A real owner's allocator increments per race in a lobby
     /// (match 279 and this capture: race 1 idx 1, race 2 idx 2, in
@@ -499,6 +505,7 @@ impl Peer {
             slot_objects_at: None,
             setup4_at: None,
             own_setup_sent: false,
+            last_own_setup_at: None,
             own_idx33: 1,
             own_idx29: 1,
             own_gamemode: 0,
@@ -576,10 +583,7 @@ pub struct FakeStation {
     /// stays set through the lobby, so the countdown gate (already
     /// passed by setup) is unaffected. Flipping only at peer
     /// state 7 was not enough (host copy already human, seen
-    /// 2026-12-12). The stand-in also stays in the session at
-    /// race load instead of quitting: the quit lands milliseconds
-    /// after the state-9 echo and may pre-empt the host's
-    /// placement/takeover logic. Experiment, off by default.
+    /// 2026-12-12). Experiment, off by default.
     ai_slot: bool,
 }
 
@@ -1327,6 +1331,7 @@ impl FakeStation {
         let host_batch: bool;
         let mut ack_counter: Option<u16> = None;
         let mut finalized_now = false;
+        let mut resend_setup = false;
         let mut vehicle_changed = false;
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
@@ -1447,6 +1452,24 @@ impl FakeStation {
             {
                 peer.host_copy_handles.push(handle);
             }
+            // The host creating fresh car/game-mode objects at
+            // peer state 6 is its retry loop: our owner's bundle
+            // (sent as we stepped to 6) did not register - e.g.
+            // it went out on the first create, before the host's
+            // setup batch finished (a third race, 2026-12-12:
+            // hundreds of duplicate creates, setup stuck).
+            // Re-send the bundle with fresh indices, throttled;
+            // in a working setup the host never creates these at
+            // peer state 6, so this only fires in the loop.
+            if matches!(class, 29 | 33)
+                && peer.peer_state == 6
+                && peer.own_setup_sent
+                && peer
+                    .last_own_setup_at
+                    .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(500))
+            {
+                resend_setup = true;
+            }
             if peer.peer_state >= 3 && matches!(class, 29 | 30 | 33) {
                 log_debug!(
                     "Stand-in: host create cls={class} handle={handle:#x} len={} \
@@ -1473,6 +1496,19 @@ impl FakeStation {
             self.maybe_send_vehicle_update(pid, now, out);
         }
         if finalized_now {
+            self.send_own_setup(pid, now, out);
+        }
+        if resend_setup {
+            log_info!(
+                "Stand-in: host is retrying its car creates at peer state 6 (PID {pid}); re-sending the owner setup bundle"
+            );
+            {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                peer.own_setup_sent = false;
+                // `send_own_setup` only goes out at peer state
+                // 4-5; it steps us back to 6 as it sends.
+                peer.peer_state = 5;
+            }
             self.send_own_setup(pid, now, out);
         }
         if host_batch {
@@ -1682,10 +1718,11 @@ impl FakeStation {
         // The name field is 16 bytes including its NUL (see
         // docs/race-protocol.md, "Player data").
         // The published name is always the account/display name
-        // the pool allocated this stand-in (`AI` in AI mode): one
-        // server-published name in participant lists, player data
-        // and slot alike, so lobby, records and toasts cannot
-        // desync between surfaces.
+        // the pool allocated this stand-in (a static AI-pool
+        // surname in AI mode): one server-published name in
+        // participant lists, player data and slot alike, so
+        // lobby, records and toasts cannot desync between
+        // surfaces.
         let mut name = self.name.as_bytes().to_vec();
         name.resize(16, 0);
         stream.extend_from_slice(&name[..16]);
@@ -1862,6 +1899,7 @@ impl FakeStation {
             peer.own_idx33 = peer.own_idx33.wrapping_add(1);
             peer.own_idx29 = peer.own_idx29.wrapping_add(1);
             peer.own_setup_sent = true;
+            peer.last_own_setup_at = Some(now);
             peer.own_gamemode = gamemode;
             peer.own_car = car;
             log_debug!(
@@ -2038,25 +2076,17 @@ impl FakeStation {
                         self.send_ai_slot_flip(pid, now, out);
                     }
                     if value == 9 {
-                        if self.ai_slot {
-                            // Stay in the session at race load
-                            // instead of quitting (experiment): the
-                            // quit lands milliseconds after the
-                            // state-9 echo, possibly before the
-                            // host's placement/takeover logic runs,
-                            // freezing the slot human; staying
-                            // connected lets any post-load update
-                            // (placement, AI takeover) happen. No
-                            // car updates either (`ai_slot` skips
-                            // them): silence, so a host-driven car
-                            // is not fought by parked updates.
-                            log_info!("Stand-in: staying in the session at race load (AI mode)");
-                        } else {
-                            // After the echo above: quitting resets
-                            // the peer, which the echo bundle still
-                            // needs.
-                            self.start_race(pid, now, out);
-                        }
+                        // After the echo above: quitting resets
+                        // the peer, which the echo bundle still
+                        // needs. (Staying in the session at race
+                        // load in AI mode, tried 2026-12-12, was
+                        // reverted: it changed nothing for the
+                        // slot - still human-flagged, still
+                        // parked - and the next rematch then
+                        // looped at the host's gather, hundreds
+                        // of duplicate creates. A fresh session
+                        // per race is the proven path.)
+                        self.start_race(pid, now, out);
                     }
                 }
             }
@@ -2201,10 +2231,12 @@ impl FakeStation {
     /// only), publish the picked AI driver's own car as our vehicle
     /// dataset if what is out there differs (first prediction, or a
     /// re-pick after a car change re-rolls the pick). The published
-    /// *name* never changes: it is the pool display name (`AI`),
-    /// identical in participant lists, player data, slot, records
-    /// and the host's "player left" toast - one server-published
-    /// name, so lobby and game cannot desync. Which driver: pool
+    /// *name* never changes: it is the pool display name (a static
+    /// full-pool surname, see `standin_display_name` in
+    /// matchmaking), identical in participant lists, player data,
+    /// slot, records and the host's "player left" toast - one
+    /// server-published name, so lobby and game cannot desync.
+    /// Only the car follows the per-race pick. Which driver: pool
     /// PIDs are allocated consecutively, so our own `pid % picks`
     /// gives consecutive stand-ins consecutive picked drivers (the
     /// host's own assignment, if the slot becomes a genuine AI

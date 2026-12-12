@@ -61,6 +61,16 @@ fn tables() -> &'static Tables {
     })
 }
 
+/// The name pool stand-in `index` publishes (in AI mode): the
+/// `index`-th driver of the full pool, in pool order. Static per
+/// stand-in, so the one server-published name (participant list,
+/// player data, slot, records, the host's "player left" toast)
+/// cannot desync between surfaces or between races; only the
+/// published *car* follows the per-race rating pick (`pick`).
+pub fn pool_driver_name(index: usize) -> Option<&'static str> {
+    tables().drivers.get(index).map(|driver| driver.name)
+}
+
 /// A car model's rating, if the game has one for it.
 pub fn rating(car: &str) -> Option<f32> {
     tables().ratings.get(&car.to_ascii_lowercase()).copied()

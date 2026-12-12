@@ -253,16 +253,20 @@ fn suffixed(base: &str, index: usize) -> String {
     format!("{base} {}", index + 1).chars().take(16).collect()
 }
 
-/// The display name for pool stand-in `index`: in AI mode the
-/// literal `AI` for every stand-in (one server-published name in
+/// The display name for pool stand-in `index`: in AI mode a
+/// static surname from the full AI pool (`aidrivers::pool_driver_name`,
+/// `AI` past the pool's end) - one server-published name in
 /// participant lists, join notifications and the stand-in's own
 /// player data/slot alike, so the lobby name cannot desync from
-/// the name the host caches at join - e.g. for its "player left"
-/// toast); otherwise the configured base, suffixed per stand-in
-/// (empty stays empty).
+/// the name the host caches at join (e.g. for its "player left"
+/// toast) or between races; only the published car follows the
+/// per-race rating pick. Otherwise the configured base, suffixed
+/// per stand-in (empty stays empty).
 fn standin_display_name(index: usize, ai_names: bool, display_base: &str) -> String {
     if ai_names {
-        "AI".to_string()
+        crate::aidrivers::pool_driver_name(index)
+            .unwrap_or("AI")
+            .to_string()
     } else if display_base.is_empty() {
         String::new()
     } else {
@@ -338,11 +342,12 @@ impl Matchmaking {
         let index = self.standins.len();
         let account_name = suffixed(&self.standin_account_base, index);
         // In AI mode (`SPLITSECPC_STANDIN_AI`) every stand-in's
-        // display name is the literal `AI` from allocation (see
-        // `standin_display_name`): the one name the server
-        // publishes in participant lists, join notifications and
-        // the stand-in's player data/slot, so lobby, records and
-        // the host's "player left" toast cannot desync.
+        // display name is a static surname from the full AI pool
+        // from allocation (see `standin_display_name`): the one
+        // name the server publishes in participant lists, join
+        // notifications and the stand-in's player data/slot, so
+        // lobby, records and the host's "player left" toast
+        // cannot desync.
         let display_name = standin_display_name(
             index,
             crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
@@ -1403,8 +1408,11 @@ mod tests {
 
     #[test]
     fn standin_display_names() {
-        assert_eq!(standin_display_name(0, true, "Stand-in"), "AI");
-        assert_eq!(standin_display_name(5, true, "Stand-in"), "AI");
+        assert_eq!(standin_display_name(0, true, "Stand-in"), "ARMSTRONG");
+        assert_eq!(standin_display_name(1, true, "Stand-in"), "SMITH");
+        assert_eq!(standin_display_name(5, true, "Stand-in"), "NEUER");
+        assert_eq!(standin_display_name(91, true, "Stand-in"), "PARRISH");
+        assert_eq!(standin_display_name(92, true, "Stand-in"), "AI");
         assert_eq!(standin_display_name(0, false, "Stand-in"), "Stand-in");
         assert_eq!(standin_display_name(1, false, "Stand-in"), "Stand-in 2");
         assert_eq!(standin_display_name(0, false, ""), "");
