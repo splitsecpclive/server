@@ -42,6 +42,19 @@ const CARS_EVERY: Duration = Duration::from_millis(233);
 /// The station handle a third station is given, in join order.
 const MY_STATION: u32 = 0x00C0_0003;
 
+/// Body of the constant type-`0x00` packet a joining station sends
+/// reliably right after the host's `0x15` answer to its announce (the next
+/// reliable sequence after the announce). Byte-identical in every capture
+/// (matches 160, 162, 169, 170, 171), whichever station joins; the host
+/// reciprocates with its own SYN about 12 ms after receiving it, and not
+/// before (match 199: without it, the host answered the announce and then
+/// only pinged). Meaning not decoded.
+const REGISTER_BODY: [u8; 34] = [
+    0x02, 0x02, 0x0c, 0x01, 0x00, 0x11, 0x00, 0x96, 0x00, 0x10, 0x07, 0x68, 0x04, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+];
+
 /// One datagram to send through the tunnel port to `pid`.
 pub type Out = (u32, Vec<u8>);
 
@@ -232,6 +245,9 @@ struct Peer {
     syn_sent_at: Instant,
     syn_at: Option<Instant>,
     announced: bool,
+    /// The constant type-0x00 registration has been sent (after the peer's
+    /// `0x15` answer to our announce).
+    registered: bool,
     // NetZ.
     create_counter: u32,
     event_counter: u16,
@@ -283,6 +299,7 @@ impl Peer {
             syn_sent_at: now,
             syn_at: None,
             announced: false,
+            registered: false,
             create_counter: 1,
             event_counter: 2,
             ack_counter: 1,
@@ -947,6 +964,22 @@ impl FakeStation {
                 }
                 self.send_bundle(pid, &respond, now, out);
             }
+            0x15 => {
+                // The peer answered our announce: send the constant
+                // type-0x00 registration (see REGISTER_BODY). The peer
+                // reciprocates with its own session after it.
+                let send = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    let send = peer.my_connected && !peer.registered;
+                    peer.registered = send || peer.registered;
+                    send
+                };
+                if send {
+                    log_info!("Stand-in: registering with PID {pid}");
+                    let packet = netz_packet(0x00, &REGISTER_BODY);
+                    self.send_reliable(pid, &packet, now, out);
+                }
+            }
             0x10 => self.on_create(pid, message, now, out),
             0x02 if message.len() >= 6 => self.on_update(pid, message, now, out),
             _ => {}
@@ -1575,6 +1608,39 @@ mod tests {
         assert_eq!(message.len(), 41);
         assert_eq!(u32_at(&message, 36), Some(0x0740_0201));
         assert_eq!(message[40], 1);
+    }
+
+    #[test]
+    fn the_registration_after_the_0x15_is_the_captured_constant() {
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_sig = [5, 6, 7, 8];
+            peer.my_connected = true;
+        }
+        let mut out = Vec::new();
+        fake.on_message(1000, &[0x15, 1, 0, 0, 0, 0], Instant::now(), &mut out);
+        assert_eq!(out.len(), 1);
+        let (packet, rest) = parse_packet(&out[0].1).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(packet.kind, DATA);
+        assert_eq!(packet.sequence, 1);
+        // The captured packet (matches 160 to 171), checksum included.
+        assert_eq!(
+            packet
+                .payload
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "230000000002020c0100110096001007680400000000000002003000010000000000000000000092"
+        );
+        // And only once.
+        let mut out = Vec::new();
+        fake.on_message(1000, &[0x15, 1, 0, 0, 0, 0], Instant::now(), &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

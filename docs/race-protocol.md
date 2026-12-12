@@ -92,6 +92,7 @@ first byte, without the size or checksum):
 
 | Type | Where | Meaning |
 |---|---|---|
+| `0x00` | alone, reliable | A constant 40-byte packet sent once by the joining station right after the host's `0x15` answer (the reliable sequence after its announce): `23 000000 00 02 02 0c0100 1100 9600 1007 6804 000000000000 02 0030 00 01000000 000000000000 ...` — byte-identical in matches 160, 162, 169, 170 and 171, whichever station joins; meaning not decoded. The host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) |
 | `0x01` | bundle, reliable | Station/session mapping, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes) |
 | `0x02` | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates |
 | `0x08` | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further |
