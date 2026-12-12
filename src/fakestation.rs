@@ -294,6 +294,9 @@ struct Peer {
     /// A game-mode handle created before its car (the host creates the
     /// game mode first); linked into the car when the car arrives.
     pending_gamemode: u32,
+    /// The (game mode, car) handles last echoed back in a refreshed
+    /// PlayerDOHandles update, so it goes out once per host assignment.
+    handles_echoed: (u32, u32),
     grid_state: Option<Vec<u8>>,
     gamemode_template: Option<Vec<u8>>,
     racing: bool,
@@ -350,6 +353,7 @@ impl Peer {
             room_slots: [0; 8],
             my_cars: HashMap::new(),
             pending_gamemode: 0,
+            handles_echoed: (0, 0),
             grid_state: None,
             gamemode_template: None,
             racing: false,
@@ -1402,18 +1406,43 @@ impl FakeStation {
             }
             26 if dataset == 1 && stream.len() >= 35 => {
                 let gamemode = u32_at(stream, 0).unwrap_or(0);
+                let local = stream[4];
+                let peergame = u32_at(stream, 22).unwrap_or(0);
+                let setup = u32_at(stream, 26).unwrap_or(0);
                 let car = u32_at(stream, 30).unwrap_or(0);
+                let human = stream[34] != 0;
                 // Number our cars from the room-state slot order.
                 let index = self.peers[&pid]
                     .room_slots
                     .iter()
                     .position(|&s| s == handle);
-                if let (Some(index), true) = (index, car != 0) {
+                if car != 0 {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    if let Some(entry) = peer.my_cars.get_mut(&car) {
-                        entry.0 = index as u8;
-                        entry.1 = gamemode;
+                    let number = index.unwrap_or(((car >> 8) & 0xFF) as usize) as u8;
+                    let entry = peer.my_cars.entry(car).or_insert((number, gamemode));
+                    entry.0 = number;
+                    entry.1 = gamemode;
+                }
+                // The host has filled in our game mode and car handles.
+                // Echo a refreshed PlayerDOHandles with them filled in:
+                // we own this object, and until the host's copy carries
+                // the refs its slot stays invalid and its countdown gate
+                // never passes (the peer-state 3 -> 4 -> 2 cycle). A real
+                // guest's local copy is updated by the host's message and
+                // refreshed back the same way.
+                let echo = gamemode != 0 && car != 0 && {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    if peer.handles_echoed == (gamemode, car) {
+                        false
+                    } else {
+                        peer.handles_echoed = (gamemode, car);
+                        true
                     }
+                };
+                if echo {
+                    let stream = self.slot_stream(gamemode, local, peergame, setup, car, human);
+                    let update = self.update_message(handle, 1, &stream);
+                    self.send_bundle(pid, &[update], now, out);
                 }
             }
             29 if dataset == 1 && stream.len() == 23 => {
