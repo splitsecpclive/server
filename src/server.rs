@@ -16,7 +16,7 @@ use crate::api;
 use crate::crypto::{self, payload_cipher};
 use crate::describe;
 use crate::limits::Buckets;
-use crate::matchmaking::Matchmaking;
+use crate::matchmaking::{Matchmaking, NOTIFY_JOIN};
 use crate::metrics;
 use crate::prudp::ParseError;
 use crate::prudp::*;
@@ -690,6 +690,27 @@ impl Server {
                 .u32(notice.parameters[1])
                 .string(&notice.text);
             self.call_client(notice.to, PROTOCOL_NOTIFICATIONS, 1, &data.0);
+            // A participant that joins a lobby normally fetches the other's
+            // address itself, but the host of its own lobby does not (seen
+            // 2026-12-12: a lone host never asked for the stand-in's, so the
+            // stand-in stayed invisible). Ask this player to probe the
+            // stand-in instead, as a guest's probe request does; fetching
+            // its URL also opens the tunnel ports and wakes the stand-in.
+            if notice.kind == NOTIFY_JOIN && self.lobbies().is_peer_standin(notice.source) {
+                let url = self
+                    .lobbies()
+                    .stations_for(notice.to, notice.source)
+                    .and_then(|urls| urls.into_iter().next());
+                if let Some(url) = url {
+                    log_info!(
+                        "Probe: asking PID {} to probe the stand-in PID {}",
+                        notice.to,
+                        notice.source
+                    );
+                    let own = Writer::default().string(&url).0;
+                    self.call_client(notice.to, PROTOCOL_NAT, 2, &own);
+                }
+            }
         }
     }
 

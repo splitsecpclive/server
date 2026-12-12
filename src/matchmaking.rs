@@ -23,7 +23,7 @@ const ERROR_INVALID_GID: u32 = 0x8003_006d;
 const ERROR_SESSION_FULL: u32 = 0x8003_00c8;
 
 /// Notification types.
-const NOTIFY_JOIN: u32 = 3001;
+pub(crate) const NOTIFY_JOIN: u32 = 3001;
 const NOTIFY_LEAVE: u32 = 3002;
 const NOTIFY_GONE: u32 = 109_000;
 
@@ -238,6 +238,11 @@ impl Matchmaking {
             name: name.to_string(),
         });
         self.standin_peer = true;
+    }
+
+    /// Whether `pid` is the stand-in answering as a peer station.
+    pub fn is_peer_standin(&self, pid: u32) -> bool {
+        self.standin_peer && self.is_standin(pid)
     }
 
     fn is_standin(&self, pid: u32) -> bool {
