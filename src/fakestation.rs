@@ -494,13 +494,15 @@ impl FakeStation {
                             peer.my_sig = my_sig;
                         }
                     }
+                    // Captured SYN-ACK: the extra field carries our own
+                    // signature (the peer's SYN carries none).
                     let reply = encode_packet(
                         SYN,
                         FLAG_ACK | FLAG_HAS_SIZE,
                         0,
                         [0; 4],
                         0,
-                        packet.conn_sig,
+                        self.peers[&pid].my_sig,
                         0,
                         &[],
                     );
@@ -512,10 +514,7 @@ impl FakeStation {
                     let peer = self.peers.get_mut(&pid).expect("peer");
                     peer.my_connected = true;
                 } else {
-                    let (my_id, my_sig) = {
-                        let peer = &self.peers[&pid];
-                        (peer.my_id, peer.my_sig)
-                    };
+                    let my_id = self.peers[&pid].my_id;
                     {
                         let peer = self.peers.get_mut(&pid).expect("peer");
                         if !peer.peer_connected {
@@ -523,6 +522,7 @@ impl FakeStation {
                         }
                         peer.peer_connected = true;
                         peer.peer_id = packet.session;
+                        peer.peer_sig = packet.conn_sig;
                         peer.available(reliable_next_after(packet.sequence));
                         if packet.payload.len() >= 12 {
                             let a = u32_at(&packet.payload, 4).unwrap_or(0);
@@ -534,11 +534,13 @@ impl FakeStation {
                             }
                         }
                     }
+                    // Captured CONNECT-ACK: the header signature field
+                    // carries the peer's signature, not ours.
                     let reply = encode_packet(
                         CONNECT,
                         FLAG_ACK | FLAG_HAS_SIZE,
                         my_id,
-                        my_sig,
+                        packet.conn_sig,
                         packet.sequence,
                         [0; 4],
                         0,
@@ -722,13 +724,14 @@ impl FakeStation {
         peer.syn_at = None;
         log_info!("Stand-in: probing and opening a session to PID {pid}");
         out.push((pid, self.probe_request()));
+        // Captured SYNs carry no signature in either field.
         let syn = encode_packet(
             SYN,
             FLAG_NEED_ACK | FLAG_HAS_SIZE,
             0,
             [0; 4],
             0,
-            sig,
+            [0; 4],
             0,
             &[],
         );
@@ -742,6 +745,7 @@ impl FakeStation {
                 return;
             }
             peer.my_connect_sent = true;
+            log_info!("Stand-in: sending CONNECT to PID {pid}");
             let seq = peer.next_reliable();
             let (a, b) = if peer.peer_station != 0 {
                 (
@@ -755,13 +759,18 @@ impl FakeStation {
             payload.extend_from_slice(&8u32.to_le_bytes());
             payload.extend_from_slice(&a.to_le_bytes());
             payload.extend_from_slice(&b.to_le_bytes());
+            // Captured CONNECT: the header signature field carries the
+            // peer's signature and the extra field ours (we had them the
+            // other way round, and a real game drops such a CONNECT: in
+            // match 192 the guest answered our SYN but never acknowledged
+            // the CONNECT, however often it was resent).
             let datagram = encode_packet(
                 CONNECT,
                 FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
                 peer.my_id,
-                peer.my_sig,
-                seq,
                 peer.peer_sig,
+                seq,
+                peer.my_sig,
                 0,
                 &payload,
             );
@@ -1368,7 +1377,7 @@ impl FakeStation {
                         0,
                         [0; 4],
                         0,
-                        peer.my_sig,
+                        [0; 4],
                         0,
                         &[],
                     )
