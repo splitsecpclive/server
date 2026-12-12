@@ -83,6 +83,17 @@ fn u64_at(data: &[u8], at: usize) -> Option<u64> {
         .map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes")))
 }
 
+/// Where a car model ID (`Musclecar_01`, ...) starts in `bytes`, if any:
+/// the vehicle segment of a class-25 create blob, or a dataset-2
+/// vehicle stream, carries it after a `[2, 0, 0, 0]` prefix.
+fn car_model_at(bytes: &[u8]) -> Option<usize> {
+    const PREFIXES: [&[u8]; 4] = [b"Musclecar_", b"Supercar_", b"Truck_", b"Unique_"];
+    PREFIXES
+        .iter()
+        .filter_map(|prefix| bytes.windows(prefix.len()).position(|w| w == *prefix))
+        .min()
+}
+
 /// A NetZ packet: size, type, body, key-0 checksum over all preceding bytes.
 fn netz_packet(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 6);
@@ -330,6 +341,17 @@ struct Peer {
     /// the host skips its finalize step. Cleared with the peer.
     own_car: u32,
     grid_state: Option<Vec<u8>>,
+    /// The peer's vehicle data as captured from its class-25 setup
+    /// object: dataset 2 verbatim from updates, and the vehicle
+    /// segment (model, settings, rating word) from its create blob.
+    /// Ours mirrors it, so a stand-in always carries the host's car
+    /// (and follows a car change); the synthesized Musclecar_01
+    /// streams are only the fallback before anything is captured.
+    host_vehicle_ds2: Option<Vec<u8>>,
+    host_vehicle_segment: Option<Vec<u8>>,
+    /// The vehicle dataset we last sent this peer, so a host car
+    /// change resends exactly once.
+    vehicle_sent: Option<Vec<u8>>,
     racing: bool,
     last_clock: Instant,
     last_cars: Instant,
@@ -392,6 +414,9 @@ impl Peer {
             own_gamemode: 0,
             own_car: 0,
             grid_state: None,
+            host_vehicle_ds2: None,
+            host_vehicle_segment: None,
+            vehicle_sent: None,
             racing: false,
             last_clock: now,
             last_cars: now,
@@ -452,21 +477,6 @@ pub struct FakeStation {
     /// initiate anyway (a pooled stand-in's recorded host may be
     /// another lobby's). Reset by `clear_peers`.
     host_pid: Option<u32>,
-}
-
-/// f32 -> f16 bits, truncating (only used for large round
-/// coordinates, where truncation is exact at these magnitudes).
-fn f16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 112;
-    if exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if exp <= 0 {
-        return sign;
-    }
-    sign | ((exp as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
 }
 
 impl FakeStation {
@@ -1212,6 +1222,7 @@ impl FakeStation {
         let host_batch: bool;
         let mut ack_counter: Option<u16> = None;
         let mut finalized_now = false;
+        let mut vehicle_changed = false;
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.objects.insert(handle, (class, master));
@@ -1247,6 +1258,20 @@ impl FakeStation {
                 5 => peer.class5.push(handle),
                 23 => peer.event_target = handle,
                 _ => {}
+            }
+            // The peer's setup-object create blob carries its
+            // vehicle segment after the player data; keep it for
+            // our own create (see `vehicle_segment_stream`).
+            if class == 25 {
+                if let Some(at) = car_model_at(message) {
+                    if at >= 4 && message[at - 4..at] == [2, 0, 0, 0] {
+                        let segment = message[at - 4..].to_vec();
+                        if peer.host_vehicle_segment.as_deref() != Some(&segment[..]) {
+                            peer.host_vehicle_segment = Some(segment);
+                            vehicle_changed = true;
+                        }
+                    }
+                }
             }
             // The host finalizes our slot with the long (50-byte)
             // car create, in the same bundle as its PlayerDOHandles
@@ -1296,6 +1321,9 @@ impl FakeStation {
                 0,
             ];
             self.send_bundle(pid, &[outcome], now, out);
+        }
+        if vehicle_changed {
+            self.maybe_send_vehicle_update(pid, now, out);
         }
         if finalized_now {
             self.send_own_setup(pid, now, out);
@@ -1430,7 +1458,7 @@ impl FakeStation {
         let class19 = self.handle(station, 19);
         let class22 = self.handle(station, 22);
         let player_stream = self.player_data_stream();
-        let vehicle_stream = self.vehicle_data_stream();
+        let vehicle_stream = Self::vehicle_data_stream(&self.peers[&pid]);
         let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
         // Captured order (match 171): station datasets first, then our
         // creates with the player-setup datasets right after its create,
@@ -1452,10 +1480,7 @@ impl FakeStation {
         // rating word), as a real guest sends it.
         let mut blob25 = player_stream.clone();
         blob25.push(1);
-        blob25.extend_from_slice(&[2, 0, 0, 0]);
-        blob25.extend_from_slice(b"Musclecar_01\0");
-        blob25.extend_from_slice(b"0|GAME_TYPE=1|G");
-        blob25.extend_from_slice(&[0xB1, 0, 0, 0]);
+        blob25.extend_from_slice(&Self::vehicle_segment_stream(&self.peers[&pid]));
         let first = vec![
             self.update_message(station, 1, &station_stream),
             self.update_message(station, 4, &[3, 0]),
@@ -1473,6 +1498,7 @@ impl FakeStation {
         ];
         if let Some(peer) = self.peers.get_mut(&pid) {
             peer.creates_sent = true;
+            peer.vehicle_sent = Some(vehicle_stream.clone());
         }
         self.send_bundle(pid, &first, now, out);
         self.send_bundle(pid, &second, now, out);
@@ -1522,12 +1548,61 @@ impl FakeStation {
         stream
     }
 
-    fn vehicle_data_stream(&self) -> Vec<u8> {
+    /// Our vehicle dataset (class 25, ds2): the peer's own, captured
+    /// verbatim, so the stand-in always carries the host's car —
+    /// model, settings and rating word alike. The synthesized
+    /// Musclecar_01 stream is only the fallback before a capture.
+    fn vehicle_data_stream(peer: &Peer) -> Vec<u8> {
+        if let Some(stream) = &peer.host_vehicle_ds2 {
+            return stream.clone();
+        }
+        if let Some(segment) = &peer.host_vehicle_segment {
+            return segment.clone();
+        }
         let mut stream = vec![2, 0, 0, 0];
         stream.extend_from_slice(b"Musclecar_01\0");
         stream.resize(32, 0);
         stream.extend_from_slice(&41u32.to_le_bytes());
         stream
+    }
+
+    /// The vehicle segment of our class-25 create blob, in its
+    /// create form (`[2, 0, 0, 0]`, model, settings text, rating
+    /// word): the peer's captured segment verbatim when we have
+    /// one, else the dataset form, else the synthesized fallback.
+    fn vehicle_segment_stream(peer: &Peer) -> Vec<u8> {
+        if let Some(segment) = &peer.host_vehicle_segment {
+            return segment.clone();
+        }
+        if let Some(stream) = &peer.host_vehicle_ds2 {
+            return stream.clone();
+        }
+        let mut segment = vec![2, 0, 0, 0];
+        segment.extend_from_slice(b"Musclecar_01\0");
+        segment.extend_from_slice(b"0|GAME_TYPE=1|G");
+        segment.extend_from_slice(&[0xB1, 0, 0, 0]);
+        segment
+    }
+
+    /// The peer's car changed (its class-25 vehicle data arrived
+    /// anew): resend our own dataset 2 at once, if the objects it
+    /// belongs to are already created. Called after every capture.
+    fn maybe_send_vehicle_update(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let message = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            if !peer.creates_sent {
+                return;
+            }
+            let vehicle = Self::vehicle_data_stream(peer);
+            if peer.vehicle_sent.as_deref() == Some(&vehicle[..]) {
+                return;
+            }
+            log_info!("Stand-in: following PID {pid}'s car change (vehicle data updated)");
+            peer.vehicle_sent = Some(vehicle.clone());
+            let setup = (25 << 22) | (((peer.my_station & 0xFF) - 1) << 8) | 1;
+            self.update_message(setup, 2, &vehicle)
+        };
+        self.send_bundle(pid, &[message], now, out);
     }
 
     /// The owner's race-setup bundle, as a real guest sends it once
@@ -1779,6 +1854,22 @@ impl FakeStation {
                     peer.grid_state = Some(stream.to_vec());
                 }
             }
+            25 if dataset == 2 && car_model_at(stream).is_some() => {
+                // The peer's vehicle data (its car, as a dataset):
+                // keep it verbatim — ours mirrors it, and a change
+                // is followed at once (see `vehicle_data_stream`).
+                let changed = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    let changed = peer.host_vehicle_ds2.as_deref() != Some(stream);
+                    if changed {
+                        peer.host_vehicle_ds2 = Some(stream.to_vec());
+                    }
+                    changed
+                };
+                if changed {
+                    self.maybe_send_vehicle_update(pid, now, out);
+                }
+            }
             _ => {}
         }
     }
@@ -1790,30 +1881,55 @@ impl FakeStation {
     /// finalize step, in `send_own_setup`.
     fn setup_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let setup = self.handle(self.station_of(pid), 25);
+        let vehicle = Self::vehicle_data_stream(&self.peers[&pid]);
         let messages = vec![
             self.update_message(setup, 1, &self.player_data_stream()),
-            self.update_message(setup, 2, &self.vehicle_data_stream()),
+            self.update_message(setup, 2, &vehicle),
         ];
+        self.peers.get_mut(&pid).expect("peer").vehicle_sent = Some(vehicle);
         self.send_bundle(pid, &messages, now, out);
     }
 
     /// Peer state reached racing (9): the race is loaded and our
     /// cars are placed on the grid. They must not stay there as
-    /// obstacles: far-off parked positions were ignored by the
-    /// game (node 0xFFFF) or rejected (node 0, huge offset), both
-    /// seen 2026-12-12. So quit the session now, as a leaving
-    /// station does (DISCONNECT; docs/race-protocol.md), and drop
+    /// obstacles. DISCONNECT alone does not remove them: the host
+    /// keeps the human slot's car frozen at the grid after our
+    /// session quit (seen 2026-12-12, "Stand-in 2 remains on the
+    /// track"). So delete our car and game-mode objects first
+    /// (NetZ type 0x04, `<handle>`; the format is assumed from the
+    /// dispatch table, `docs/race-protocol.md`), then quit the
+    /// session as a leaving station does (DISCONNECT), and drop
     /// our state for this peer. The tunnel port stays open, and a
     /// rematch re-syncs from scratch when the host opens its
     /// session again. Called after the peer-state 9 echo, which
     /// still needs the live session.
     fn start_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let datagram = {
-            let peer = self.peers.get_mut(&pid).expect("peer");
+        let handles = {
+            let peer = self.peers.get(&pid).expect("peer");
             if peer.my_id == 0 || peer.peer_sig == [0; 4] {
                 return;
             }
-            log_info!("Stand-in: quitting session to PID {pid} at race load");
+            [peer.own_car, peer.own_gamemode]
+                .into_iter()
+                .filter(|handle| *handle != 0)
+                .collect::<Vec<u32>>()
+        };
+        if !handles.is_empty() {
+            log_info!(
+                "Stand-in: deleting its objects and quitting session to PID {pid} at race load"
+            );
+            let messages: Vec<Vec<u8>> = handles
+                .iter()
+                .map(|handle| {
+                    let mut m = vec![0x04];
+                    m.extend_from_slice(&handle.to_le_bytes());
+                    m
+                })
+                .collect();
+            self.send_bundle(pid, &messages, now, out);
+        }
+        let datagram = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
             let seq = peer.next_reliable();
             encode_packet(
                 DISCONNECT,
@@ -1892,19 +2008,12 @@ impl FakeStation {
             });
             let ticks = (peer.clock(now) & 0x7FFF) as u16;
             state[18..20].copy_from_slice(&ticks.to_le_bytes());
-            // Park the car well off the track. The captured grid
-            // state's zero position rendered at the world origin,
-            // on the track, as a visible obstacle. Node 0xFFFF
-            // made the game ignore the position entirely (the car
-            // stayed at its setup grid placement while decoders
-            // plotted the far-off coordinates), so use node 0 with
-            // the same far relative offset: world position is the
-            // node origin plus this offset, far from any track.
-            state[0..2].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
-            state[2..4].copy_from_slice(&f16_bits(-5_000.0).to_le_bytes());
-            state[4..6].copy_from_slice(&f16_bits(30_000.0).to_le_bytes());
-            state[21] = 0;
-            state[22] = 0;
+            // No off-track parking any more: the stand-in quits
+            // at race load (`start_race` deletes its objects), so
+            // the captured grid state goes out verbatim — as a
+            // real owner's parked updates do — for the moments
+            // before that. (Far-off offsets were ignored or
+            // rejected by the game, seen 2026-12-12.)
             // Parked updates go out on our own car handle, as a
             // real owner's do (match 268), not on the host's copy.
             (vec![peer.own_car], state)
@@ -2101,13 +2210,6 @@ mod tests {
             *payload.last().unwrap()
         );
         assert_eq!(netz_messages(&payload).unwrap(), messages);
-    }
-
-    #[test]
-    fn f16_encoding_for_parked_position() {
-        assert_eq!(f16_bits(30_000.0), 0x7753);
-        assert_eq!(f16_bits(-5_000.0), 0xECE2);
-        assert_eq!(f16_bits(0.0), 0);
     }
 
     #[test]

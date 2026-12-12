@@ -101,7 +101,7 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 | `0x00` | JOIN_REQUEST | alone, reliable | Join request carrying one AuthenticationInfo (below), sent once by the joining station right after the host's `0x15` answer; the host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) | `0x5a6110` |
 | `0x01` | JOIN_RESPONSE | bundle, reliable | Station/session mapping with a response byte, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes; the second byte is the response code the handler logs) | `0x5a6330` |
 | `0x02` | UPDATE | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates | `0x5a4db0` |
-| `0x04` | DELETE | bundle, reliable | Object deletion (not seen between games in our captures) | `0x5a6690` |
+| `0x04` | DELETE | bundle, reliable | Object deletion: `<handle u32>` (**Likely**; format assumed — not seen between games in our captures; the stand-in sends it for its car and game-mode objects when quitting at race load, 2026-12-12, effectiveness checked live) | `0x5a6690` |
 | `0x05` | ACTION | bundle, reliable | Object action/method call (not seen between games in our captures) | `0x5a6700` |
 | `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further | `0x5a6e80` |
 | `0x0a` | EVENT (library name RMC_CALL) | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join | `0x5a6480` |
@@ -662,10 +662,17 @@ listing), it must, per real station:
   stay open answering probes), so the next lobby starts a fresh
   handshake; keeping the old state made a returning stand-in believe
   a session was live and stay silent in the new lobby (2026-12-12).
-- at peer state 9 send its cars' parked updates on its own car
-  handle (a parked grid car is enough for the race to run; the host
-  sends the placed event) and follow the peer-state steps back to
-  the lobby;
+- mirror each peer's vehicle data: capture its class-25 dataset 2
+  and create-blob vehicle segment verbatim and send those as its
+  own, so a stand-in always carries the host's car, and resend
+  dataset 2 when the peer's vehicle data changes (2026-12-12);
+- at peer state 9 (race loaded) delete its car and game-mode
+  objects (`0x04`) and quit the session with `DISCONNECT`:
+  disconnecting alone leaves the host's human slot car frozen on
+  the grid as an obstacle (seen 2026-12-12), and far-off parked
+  position updates were ignored or rejected by the game. A
+  rematch re-syncs from scratch when the host opens its session
+  again;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
