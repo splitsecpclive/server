@@ -391,11 +391,6 @@ struct Peer {
     /// the lobby list shows a picked AI candidate. Updated whenever
     /// the pick changes (first prediction, or a car-change re-roll).
     display_name: Option<String>,
-    /// The racing number to publish with that name: the picked
-    /// driver's number (table numbers are 1-92), else 99. (255 was
-    /// used to make stand-ins recognisable, but it plates as 55
-    /// (mod 100) and reads as a -1 sentinel in signed fields.)
-    display_number: Option<u8>,
     /// Race setup, the owner's part (match 268): the host creates our
     /// game-mode and car objects for our slot, and the owner then
     /// creates its own copies, publishes them in its PlayerDOHandles
@@ -505,7 +500,6 @@ impl Peer {
             room_seed: 0,
             difficulty: None,
             display_name: None,
-            display_number: None,
             slot_finalized: false,
             host_slot_objects: false,
             slot_objects_at: None,
@@ -1712,17 +1706,11 @@ impl FakeStation {
         // those captures, the credits byte shown in the lobby (captures
         // show 0 to 10, the following three bytes always zero), and
         // padding. The number is 99 (the top of the range real
-        // players' captures show), or the picked AI driver's number
-        // in AI mode (see `display_number`): 255 was used before to
-        // make stand-ins recognisable, but it plates as 55 (mod 100)
-        // on the car and reads as -1 in signed fields - a sentinel
+        // players' captures show): 255 was used before to make
+        // stand-ins recognisable, but it plates as 55 (mod 100) on
+        // the car and reads as -1 in signed fields - a sentinel
         // value slot logic uses elsewhere (e.g. sentinel lap counts).
-        let number = self
-            .peers
-            .get(&pid)
-            .and_then(|peer| peer.display_number)
-            .unwrap_or(99);
-        stream.extend_from_slice(&[0, number, 2, 0, 0, 0, 0]);
+        stream.extend_from_slice(&[0, 99, 2, 0, 0, 0, 0]);
         stream.truncate(35);
         stream.resize(35, 0);
         stream
@@ -2232,11 +2220,9 @@ impl FakeStation {
             return;
         };
         let vehicle = self.vehicle_data_stream(pid);
-        let number = (driver.number % 100) as u8;
         {
             let peer = &self.peers[&pid];
             if peer.display_name.as_deref() == Some(driver.name)
-                && peer.display_number == Some(number)
                 && peer.vehicle_sent.as_deref() == Some(&vehicle[..])
             {
                 return;
@@ -2252,7 +2238,6 @@ impl FakeStation {
         let (creates_sent, gamemode, car, peer_state) = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.display_name = Some(driver.name.to_string());
-            peer.display_number = Some(number);
             if peer.creates_sent {
                 peer.vehicle_sent = Some(vehicle.clone());
             }
@@ -2874,7 +2859,10 @@ mod tests {
         );
         let stream = fake.player_data_stream(1000);
         assert_eq!(&stream[12..12 + expected.len()], expected.as_bytes());
-        assert_eq!(stream[29], (expected_driver.number % 100) as u8);
+        assert_eq!(
+            stream[29], 99,
+            "the racing number is always 99, not the driver's"
+        );
         // Once set, a later call does not re-pick or resend.
         fake.maybe_predict_display_name(1000, Instant::now(), &mut out);
         assert!(out.is_empty());
