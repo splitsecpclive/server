@@ -9,7 +9,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::prudp::{Packet, FLAG_ACK, TYPE_SYN};
 
@@ -55,30 +55,56 @@ pub fn check(authentication: SocketAddr) -> Result<(), String> {
 }
 
 fn answers(address: SocketAddr) -> io::Result<()> {
-    let local: SocketAddr = if address.is_ipv4() {
+    // Bind on the same kind of address we probe (loopback for loopback),
+    // and receive unconnected, filtering by source: a connected socket
+    // silently drops anything not from the peer, and under load replies
+    // were observed sent but never delivered to the connected socket
+    // (the health test flaked ~1 run in 4 while the fake server logged
+    // every SYN received and answered).
+    let local: SocketAddr = if address.ip().is_loopback() {
+        "127.0.0.1:0".parse().expect("an address")
+    } else if address.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
         "[::]:0".parse().expect("an address")
     };
     let socket = UdpSocket::bind(local)?;
-    socket.connect(address)?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
-    socket.send(&OPENING)?;
+    // Send the SYN again while waiting, in short slices: a single
+    // datagram (or its answer) can be lost or delayed, and a health
+    // probe should not report a healthy server unreachable for that.
+    let deadline = Instant::now() + TIMEOUT;
     let mut buffer = [0; 512];
-    let length = socket
-        .recv(&mut buffer)
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                io::Error::new(io::ErrorKind::TimedOut, "no answer")
+    loop {
+        socket.send_to(&OPENING, address)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
+        }
+        socket.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) if from == address => {
+                let reply = Packet::parse(&buffer[..length]).map_err(|error| {
+                    io::Error::other(format!("an unreadable answer: {error:?}"))
+                })?;
+                if reply.kind != TYPE_SYN || reply.flags & FLAG_ACK == 0 {
+                    return Err(io::Error::other("an answer other than a SYN-ACK"));
+                }
+                return Ok(());
             }
-            _ => error,
-        })?;
-    let reply = Packet::parse(&buffer[..length])
-        .map_err(|error| io::Error::other(format!("an unreadable answer: {error:?}")))?;
-    if reply.kind != TYPE_SYN || reply.flags & FLAG_ACK == 0 {
-        return Err(io::Error::other("an answer other than a SYN-ACK"));
+            // Not the answer we are waiting for (or a timeout): keep
+            // waiting until the deadline.
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -104,7 +130,11 @@ mod tests {
             thread::spawn(move || {
                 let mut buffer = [0; 512];
                 while let Ok((length, from)) = socket.recv_from(&mut buffer) {
-                    let syn = Packet::parse(&buffer[..length]).unwrap();
+                    // Ignore anything that is not a SYN, not die on it: a
+                    // stray datagram must not silence the fake server.
+                    let Ok(syn) = Packet::parse(&buffer[..length]) else {
+                        continue;
+                    };
                     if answer {
                         let reply = Packet {
                             source: syn.destination,
