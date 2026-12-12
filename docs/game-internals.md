@@ -541,6 +541,27 @@ parameter file matches, not online.
 
 The names are the developers' surnames, from the credits.
 
+**Parked exploration (2026-12-12): quality-ranked numbers and elite
+names.** Idea: instead of the stand-ins' flat racing number 99 (see
+`race-protocol.md`, "What a stand-in station must do"), rank them by
+how "good" a driver is, and let them present as elite racers (the
+season rivals above, e.g. THE HAMMER; VIXEN is another name recalled
+from that cast, not yet verified in an extracted list — it is not
+among the 92 online profiles in `data/ai-drivers.tsv`). Unknowns
+that decide whether this is even meaningful: the profiles' known
+fields are only number (`+0`), name (`+4`) and car model (`[+0x30]`);
+whether the intervening fields (`+8`..`+0x2C`) hold skill/aggression
+attributes has never been read, and the online pick itself uses only
+car rating + seed, so no per-driver quality is known to exist.
+Numbers 1-92 are pool order (`data/ai-drivers.tsv`), not a ranking.
+If revisited: dump the 28 rivals (name/number/car) from memory,
+dump a few profiles whole and diff same-car drivers (e.g. the two
+Supercar_04 profiles, #74/#76) for latent attribute fields, and
+check for a separate attributes table near `[0xD64E24]`. Note the
+rivals path is not taken online, so elite names there would be
+cosmetic publishing (as the current predicted display names are),
+not a pick the host would make.
+
 ## Other names worth knowing
 
 **Read**, from strings only:
