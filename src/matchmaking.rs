@@ -320,7 +320,19 @@ impl Matchmaking {
         let accounts = self.accounts.as_ref()?;
         let index = self.standins.len();
         let account_name = suffixed(&self.standin_account_base, index);
-        let display_name = if self.standin_display_base.is_empty() {
+        // In AI mode (`SPLITSECPC_STANDIN_AI`) the display name shown
+        // to games at allocation is a static AI surname by pool
+        // order, not the configured base: the participant name is
+        // cached by the host at join and is what its "player left"
+        // toast shows, so only a name fixed here can ever appear
+        // there. The per-race picked name still goes out in the
+        // stand-in's player data (see `fakestation`), so the lobby
+        // list and records show the picked driver.
+        let display_name = if crate::server::switched_on("SPLITSECPC_STANDIN_AI") {
+            crate::aidrivers::pool_driver_name(index)
+                .map(str::to_string)
+                .unwrap_or_else(|| suffixed(&self.standin_display_base, index))
+        } else if self.standin_display_base.is_empty() {
             String::new()
         } else {
             suffixed(&self.standin_display_base, index)

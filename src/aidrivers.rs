@@ -61,6 +61,14 @@ fn tables() -> &'static Tables {
     })
 }
 
+/// The name at pool order `index` (0-based, the table's own order):
+/// used for stand-in pool display names in AI mode, so the
+/// matchmaking participant name (which the game's "player left"
+/// toast shows) is an AI surname from the start.
+pub fn pool_driver_name(index: usize) -> Option<&'static str> {
+    tables().drivers.get(index).map(|driver| driver.name)
+}
+
 /// A car model's rating, if the game has one for it.
 pub fn rating(car: &str) -> Option<f32> {
     tables().ratings.get(&car.to_ascii_lowercase()).copied()
@@ -202,6 +210,16 @@ mod tests {
         assert!(pick(&["Supercar_07"], 3, 1).is_none());
         assert!(pick(&[], 2, 1).is_none());
         assert_eq!(rating("supercar_07"), Some(0.75));
+    }
+
+    #[test]
+    fn pool_names_are_in_table_order() {
+        assert_eq!(pool_driver_name(0), Some("ARMSTRONG"));
+        assert_eq!(
+            pool_driver_name(91),
+            tables().drivers.last().map(|d| d.name)
+        );
+        assert_eq!(pool_driver_name(92), None);
     }
 
     #[test]
