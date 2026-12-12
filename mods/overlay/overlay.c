@@ -2554,6 +2554,8 @@ static BYTE g_pb_original[6];
 static int g_pb_hook_installed;
 static char g_pb_seg[320] = "TEXT_SELECT;TEXT_BACK;Delete;Switch field;Paste";
 
+static volatile LONG g_pb_hook_busy;
+
 static void __fastcall pb_buttontext_hook(void *self, void *dummy, const char *seg) {
     pb_buttontext_t orig = NULL;
     DWORD a = g_pb_trampoline;
@@ -2566,6 +2568,15 @@ static void __fastcall pb_buttontext_hook(void *self, void *dummy, const char *s
        core (2026-12-12). The screen is not visible then and the AS
        re-sends on refocus, so nothing is lost. */
     if (up && !game_has_focus()) return;
+    /* Re-entrancy guard: the tail's GFx invokes can make the movie
+       call ButtonText again (notably on screen transitions — after
+       Enter/Continue at login the process once exploded into
+       ~99 spinning threads with no sign-in traffic sent,
+       2026-12-12). Nested calls run only the substitution. */
+    if (InterlockedExchange(&g_pb_hook_busy, 1)) {
+        orig(self, NULL, up ? g_pb_seg : seg);
+        return;
+    }
     orig(self, NULL, up ? g_pb_seg : seg);
     /* The login AS re-sends ButtonText at high frequency and the
        tail below is a dozen GFx invokes. Skipping it on some calls
@@ -2574,8 +2585,7 @@ static void __fastcall pb_buttontext_hook(void *self, void *dummy, const char *s
        the present rate is vsync-capped then. Skip only while
        unfocused, when the rate can be uncapped and per-call invokes
        pegged a core (2026-12-12); the next focused call reapplies. */
-    if (!game_has_focus()) return;
-    if (up) {
+    if (up && game_has_focus()) {
         pb_set_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc", "Backspace");
         pb_set_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc", "Backspace");
         pb_set_legend(PB_BAR_START, "main.bar_mc.buttonSTART_mc.icon_mc", "Ctrl+V");
@@ -2594,6 +2604,7 @@ static void __fastcall pb_buttontext_hook(void *self, void *dummy, const char *s
         pb_shift_x_text(PB_BAR_X, "main.bar_mc.buttonX_mc.text_txt", &g_pb_text_x_bar);
         pb_shift_x_text(PB_SKEW_X, "main.barskew_mc.buttonX_mc.text_txt", &g_pb_text_x_skew);
     }
+    InterlockedExchange(&g_pb_hook_busy, 0);
 }
 
 static void pb_hook_install(void) {
