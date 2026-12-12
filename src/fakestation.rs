@@ -511,8 +511,25 @@ impl FakeStation {
             }
             CONNECT => {
                 if packet.flags & FLAG_ACK != 0 {
-                    let peer = self.peers.get_mut(&pid).expect("peer");
-                    peer.my_connected = true;
+                    let first = {
+                        let peer = self.peers.get_mut(&pid).expect("peer");
+                        let first = !peer.my_connected;
+                        peer.my_connected = true;
+                        // Retire the CONNECT itself: without this it was
+                        // resent every 1.5 s and the peer kept re-ACKing it.
+                        peer.unacked.remove(&packet.sequence);
+                        first
+                    };
+                    if first {
+                        // Our CONNECT is acknowledged: announce ourselves
+                        // now, as a captured joiner does. A host does not
+                        // reciprocate the session (its own SYN and CONNECT)
+                        // until it has the announce, so waiting for the
+                        // peer's CONNECT first deadlocks (match 197: the
+                        // host SYN-ACKed, CONNECT-ACKed and pinged the
+                        // stand-in, and sent nothing more for 15 s).
+                        self.announce_if_needed(pid, now, out);
+                    }
                 } else {
                     let my_id = self.peers[&pid].my_id;
                     {
@@ -655,19 +672,32 @@ impl FakeStation {
         }
     }
 
-    /// The peer's CONNECT arrived: send our station announce, then start
-    /// our own session back (captured order for a joining station).
-    fn after_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+    /// Send our `0x14` station announce if we have not yet. Returns whether
+    /// it was sent.
+    fn announce_if_needed(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) -> bool {
         let announce = {
             let peer = &self.peers[&pid];
             (!peer.announced).then(|| self.announce_payload(peer))
         };
-        if let Some(payload) = announce {
+        let Some(payload) = announce else {
+            return false;
+        };
+        if let Some(peer) = self.peers.get_mut(&pid) {
+            peer.announced = true;
+        }
+        log_info!("Stand-in: announcing itself to PID {pid}");
+        self.send_reliable(pid, &payload, now, out);
+        true
+    }
+
+    /// The peer's CONNECT arrived: send our station announce if it has not
+    /// gone out yet, then start our own session back (captured order for a
+    /// joining station).
+    fn after_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        if self.announce_if_needed(pid, now, out) {
             if let Some(peer) = self.peers.get_mut(&pid) {
-                peer.announced = true;
                 peer.syn_at = Some(now + Duration::from_millis(150));
             }
-            self.send_reliable(pid, &payload, now, out);
         }
     }
 
