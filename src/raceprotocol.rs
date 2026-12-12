@@ -121,9 +121,14 @@ pub fn player_slots(datagram: &[u8]) -> Vec<Slot> {
         if message.len() != 41 || message[0] != 0x02 || message[5] != 0x01 {
             return;
         }
-        // Class 26 is the slot, class 29 the car updater.
+        // Class 26 (PlayerDOHandles) is the slot, class 29 (PlayerUpdater)
+        // the car updater.
         let (slot, car) = (u32_at(message, 1), u32_at(message, 36));
-        if slot >> 22 == 26 && car >> 22 == 29 && message[10] <= 1 && message[40] <= 1 {
+        if slot >> 22 == crate::fakestation::CLASS_PLAYER_DO_HANDLES
+            && car >> 22 == crate::fakestation::CLASS_PLAYER_UPDATER
+            && message[10] <= 1
+            && message[40] <= 1
+        {
             out.push(Slot {
                 slot,
                 car,
@@ -165,7 +170,7 @@ pub fn room_states(datagram: &[u8]) -> Vec<RoomState> {
 
 fn room_state(message: &[u8]) -> Option<RoomState> {
     if message.len() == 103 && message[0] == 0x02 && message[5] == 0x01 {
-        if u32_at(message, 1) >> 22 != 27 {
+        if u32_at(message, 1) >> 22 != crate::fakestation::CLASS_ROOM_STATE {
             return None;
         }
         let mut slots = [0; 8];
@@ -182,7 +187,7 @@ fn room_state(message: &[u8]) -> Option<RoomState> {
     if message.len() == 124
         && message[0] == 0x10
         && message[5..9] == [0x02, 0x00, 0x00, 0x00]
-        && u32_at(message, 9) >> 22 == 27
+        && u32_at(message, 9) >> 22 == crate::fakestation::CLASS_ROOM_STATE
         && message[13..18] == [0x01, 0x00, 0xc0, 0x00, 0x02]
         && message[26] == 0x01
     {
