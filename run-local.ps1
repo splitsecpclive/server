@@ -21,6 +21,9 @@
 # -StopTunnels / -RestartTunnels do the same for the tunnels, which wait for
 # the races under way to end first (SPLITSECPC_TUNNELS_DRAIN, 10 minutes).
 # -NoStandin leaves the fake third player out, for a baseline with real players.
+# -StandinPeer answers the stand-in as a real station itself (see
+# SPLITSECPC_STANDIN_PEER): the race tunnel then runs in the lobby server,
+# so the separate tunnels process is not started.
 # -NoPollAnswer skips answering, after a restart, the poll each game is
 # assumed to have sent while the server was down.
 # -DebugLog logs every packet and call (addresses included: local use only).
@@ -33,7 +36,7 @@
 param(
     [switch]$Restart, [switch]$Stop, [switch]$Force,
     [switch]$RestartTunnels, [switch]$StopTunnels,
-    [switch]$NoStandin, [switch]$DebugLog, [switch]$NoPollAnswer
+    [switch]$NoStandin, [switch]$StandinPeer, [switch]$DebugLog, [switch]$NoPollAnswer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -167,7 +170,10 @@ if (-not (Test-Port 5433)) {
 if ($RestartTunnels -and -not (Stop-Tunnels)) {
     exit 1
 }
-if (-not (Get-DevTunnels)) {
+if ($StandinPeer) {
+    # The stand-in station lives in the lobby server's own race tunnel.
+    'Stand-in peer mode: the lobby server carries the race tunnel itself; the tunnels process is not started.'
+} elseif (-not (Get-DevTunnels)) {
     Get-ChildItem $tunnelsDir -Filter '*.exe' | Remove-Item -ErrorAction SilentlyContinue
     $tunnelsExe = Join-Path $tunnelsDir ('splitsecpclive-{0}.exe' -f (Get-Date -Format 'yyyyMMddHHmmss'))
     Copy-Item $built $tunnelsExe
@@ -201,6 +207,13 @@ if ($NoStandin) {
     Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
 } else {
     $env:SPLITSECPC_STANDIN = 'Stand-in'
+}
+if ($StandinPeer -and -not $NoStandin) {
+    $env:SPLITSECPC_STANDIN_PEER = '1'
+    # The lobby server must not hand the race tunnel to a tunnels process.
+    Remove-Item Env:SPLITSECPC_TUNNELS -ErrorAction SilentlyContinue
+} else {
+    Remove-Item Env:SPLITSECPC_STANDIN_PEER -ErrorAction SilentlyContinue
 }
 if ($NoPollAnswer) {
     $env:SPLITSECPC_NO_POLL_ANSWER = '1'
