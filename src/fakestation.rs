@@ -1382,9 +1382,20 @@ impl FakeStation {
         state[20] = 0x7F;
         state[21] = 0xFF;
         state[22] = 0xFF;
+        // Game-mode data as a real car's: the captured template when the
+        // peer has sent us one, else zeroes with the session clock in the
+        // first word (an all-zero blob was answered with a setup abort,
+        // peer state 4 -> 2 within ~30 ms, in match 205).
+        let mut gamemode_stream = self.peers[&pid]
+            .gamemode_template
+            .clone()
+            .unwrap_or_default();
+        gamemode_stream.resize(16, 0);
+        let clock = self.peers[&pid].clock(now);
+        gamemode_stream[0..4].copy_from_slice(&clock.to_le_bytes());
         let mut messages = Vec::new();
-        messages.push(self.create_message(pid, gamemode, &[0u8; 16]));
         messages.push(self.create_message(pid, car, &state));
+        messages.push(self.create_message(pid, gamemode, &gamemode_stream));
         let slot_stream = self.slot_stream(gamemode, 1, peergame, setup, car, true);
         messages.push(self.update_message(slot, 1, &slot_stream));
         {
