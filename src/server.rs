@@ -1649,20 +1649,24 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // of SPLITSECPC_STANDIN (a bare "1" there means the default name). An
     // explicitly empty SPLITSECPC_STANDIN_NAME is kept: the stand-in then
     // shows with an empty name (its account still uses the default name).
+    // The default name is a single zero-width space: invisible in the
+    // lobby and impossible to type in the game, but non-empty, so other
+    // games still count the slot (an empty name is not counted by guests).
     let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
         .ok()
         .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
     if let Some(name) = standin_name {
         let name = if name == "1" {
-            "Stand-in".to_string()
+            "\u{200B}".to_string()
         } else {
             name
         };
         if standin_peer {
             // The stand-in pool: SPLITSECPC_MAX_STANDIN_COUNT caps how
             // many stand-in stations may exist on the server in total;
-            // unset is unlimited. They are allocated lazily, at most two
-            // per public lobby. The account name (the database key) and
+            // unset is unlimited. They are allocated lazily, topping
+            // public lobbies up to three participants. The account name
+            // (the database key) and
             // the display name sent to the games are the same unless the
             // display name is empty, in which case the account keeps the
             // default name.
@@ -1671,7 +1675,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 .and_then(|value| value.parse::<usize>().ok())
                 .map(|count| count.max(1));
             let account_base = if name.is_empty() {
-                "Stand-in".to_string()
+                "\u{200B}".to_string()
             } else {
                 name.clone()
             };

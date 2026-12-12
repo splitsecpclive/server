@@ -231,13 +231,36 @@ struct Standin {
 const STANDIN_PID: u32 = 0x00FF_FFFF;
 
 /// `base` for the first of a series, `base 2`, `base 3`, ... after that
-/// (capped at the game's 16-character name limit).
+/// (capped at the game's 16-character name limit). A base made only of
+/// invisible characters (the default stand-in name is a zero-width
+/// space) instead gains one more invisible character per step, so every
+/// name in the series stays invisible and unique.
 fn suffixed(base: &str, index: usize) -> String {
     if index == 0 {
-        base.to_string()
-    } else {
-        format!("{base} {}", index + 1).chars().take(16).collect()
+        return base.to_string();
     }
+    if !base.is_empty() && base.chars().all(is_invisible) {
+        let last = base.chars().last().expect("non-empty");
+        let mut out = base.to_string();
+        for _ in 0..index {
+            if out.len() + last.len_utf8() > 16 {
+                break;
+            }
+            out.push(last);
+        }
+        return out;
+    }
+    format!("{base} {}", index + 1).chars().take(16).collect()
+}
+
+/// Characters that render as nothing (or as a blank) but are not a
+/// space: they cannot be typed in the game's name field, yet a name made
+/// of them is non-empty.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{2060}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}'
+    )
 }
 
 impl Matchmaking {
@@ -1822,6 +1845,14 @@ mod tests {
         assert_eq!(lobby.standins.len(), 6);
         assert_eq!(lobby.standins[0].name, "Stand-in");
         assert_eq!(lobby.standins[5].name, "Stand-in 6");
+    }
+
+    #[test]
+    fn invisible_names_stay_invisible_when_suffixed() {
+        assert_eq!(suffixed("\u{200B}", 0), "\u{200B}");
+        assert_eq!(suffixed("\u{200B}", 1), "\u{200B}\u{200B}");
+        assert_eq!(suffixed("\u{200B}", 2), "\u{200B}\u{200B}\u{200B}");
+        assert_eq!(suffixed("Stand-in", 1), "Stand-in 2");
     }
 
     #[test]

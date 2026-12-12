@@ -72,7 +72,8 @@ Environment:
                        server then leaves both tunnels to it (default: off)
   SPLITSECPC_TUNNELS_TOKEN
                        the token both sides share for that
-  SPLITSECPC_STANDIN   name for a fake third player in public lobbies;
+  SPLITSECPC_STANDIN   name for a fake third player in public lobbies
+                       (default: an invisible zero-width space);
                        with SPLITSECPC_STANDIN_PEER=1 it is a real station
                        the server answers for (needs its own account)
   SPLITSECPC_STANDIN_NAME

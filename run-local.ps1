@@ -209,8 +209,8 @@ if ($NoStandin) {
 } elseif (-not (Test-Path Env:SPLITSECPC_STANDIN) -and -not (Test-Path Env:SPLITSECPC_STANDIN_NAME)) {
     # A name set in the environment (SPLITSECPC_STANDIN or
     # SPLITSECPC_STANDIN_NAME, even an empty one) is kept; this is only
-    # the default.
-    $env:SPLITSECPC_STANDIN = 'Stand-in'
+    # the default ("1" = the server's default invisible name).
+    $env:SPLITSECPC_STANDIN = '1'
 }
 if ($StandinPeer -and -not $NoStandin) {
     $env:SPLITSECPC_STANDIN_PEER = '1'
