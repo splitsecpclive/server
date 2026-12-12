@@ -645,6 +645,145 @@ authored size:
 
 The pause menu, drawn at full size, is unaffected.
 
+The frontend movie manager singleton is at `0xD64E0C` (built by
+`FUN_00462100`, which registers every frontend movie in the table at
+manager `+0x08` under an ID: SignIn is `0x17`, `Resident|UI/Frontend/Flash/SignIn.gfx`).
+Its `+0x14` holds the SignIn movie instance while the credentials screen
+is up and is null on the main menu and episode select (differential
+sampling between screens in the live process, 2026-12-12); the overlay's
+login-screen key hints gate on it.
+
+#### The prompt bar (the ESC/Enter row at the bottom of every menu)
+
+One shared bar draws the bottom-row prompts (`ESC BACK`, `Enter SELECT`, …)
+for all frontend screens, and an in-game variant: `CommonUI::cLayer_PromptBar`
+playing `Resident|UI/CommonUI/Prompt_Bar.gfx` (layer name `promptbar`).
+It is created during manager init (`FUN_004d7b50` allocates `0x6e0` bytes,
+constructs it with `FUN_004db2b0`, and registers it in the manager table
+at `+0x08` under the movie's own ID — live: table slot 0, object `+4` = 0,
+`+0x14` = `promptbar`; cf. SignIn at slot 23/`0x17`). Primary vtable
+`0xBBA98C`, secondary (GFx external-function) vtable `0xBBA9E0`. The
+overlay/mods should reuse this bar for any keyboard prompts they show
+instead of drawing their own caps: the caps, layout and device icons then
+come from the movie, identical on every screen.
+
+Movie layout: `main.bar_mc` holds five button slots — `buttonA_mc`,
+`buttonB_mc`, `buttonX_mc`, `buttonY_mc`, `buttonSTART_mc` (with
+`barskew_mc` mirrors), each an `icon_mc` (key-cap/pad-glyph clip) plus a
+`text_txt`. The bar also contains `help_mc.helpText1_txt` (a scrolling
+help line above the buttons), `message_mc.message_txt` (a centred message
+with up to four response buttons), save/loading and network-busy icons,
+and game-start/game-end countdown clips. The ctor reads
+`main.scrollLeft`/`main.scrollRight` and the `buttonX_mc` icon-to-text
+gap (`+0x3C0`, doubled) from the movie; a probe table at `0xD14AB0`
+(stride `0x1C` per slot: clip path, `.text_txt.text`, `._width`, …) gives
+the tick the paths it positions. The C++ slot texts live in the object at
+`+0x78`, five `0x88`-byte entries (live on the login screen:
+`TEXT_SELECT`, `TEXT_BACK`, `TEXT_CHANGE_ONLINE_PROFILE`, empty,
+`START GAME` — the third is set but mask-hidden, below).
+
+External GFx functions (movie AS → C++; registered by the ctor with
+`FUN_005377b0(this, table@0xD14AB0, 15, 0)`, dispatched by
+`FUN_004dbef0` on the numeric ID in table order):
+
+| ID | Name | Handler / effect |
+|---|---|---|
+| 0 | `PB_BarOn` | `FUN_004da7a0`: `main.gotoAndPlay` frame `On`; bar-on flag `+0x320 = 1`; clears the transition flags `+0x6D1/+0x6D2` |
+| 1 | `PB_BarOff` | `FUN_004dbb90`: frame `Off`, `+0x320 = 0`; defers (`+0x6D0 = 1`) while mode `+0x3C4` is 1 or 2 |
+| 2 | `PB_Buttons` | `FUN_004d9c90(atol(arg))`: visible-slot mask → `+0x324` (→ deferred `+0x32C` while `+0x3C4 != 0`, e.g. a message is up) |
+| 3 | `PB_Pressed` | no dispatcher case — press feedback is local to the movie |
+| 4 | `PB_AlwaysOn` | mask → `+0x328` (live `7` on the login screen) |
+| 5/7 | `PB_HelpText` / `_Immediate` | `FUN_004dac20(text, 0, immediate)` (below) |
+| 6/8 | `PB_RepeatHelpText` / `_Immediate` | `FUN_004dac20(text, 1, immediate)` — loops |
+| 9 | `PB_MessageText` | `FUN_004d9770`: sets `message_mc.message_txt`, clears the response buttons (`FUN_004d9700`), defaults an OK button (`TEXT_OK`); empty text clears (`FUN_004dbe40`) |
+| 10 | `PB_MsgResponse` | if the bit is in `+0x324`: callback at `+0x680` (`FUN_004d9a60`), else `PlaySound Select` via the command handler |
+| 11 | `PB_ButtonText` | `FUN_004dade0` (below) |
+| 12 | `PB_DefaultButtonText` | `FUN_004dad30`: the five defaults (below), set twice (skew + normal bar) when not in-game |
+| 13/14 | `PBTransitionInFinished` / `…OutFinished` | set `+0x6D1` / `+0x6D2` |
+
+`PB_ButtonText("A;B;X;Y;START")` (`FUN_004dade0`) splits its argument at
+`;` into at most five segments (127 chars each) and assigns them to slots
+A, B, X, Y, START in order, through the localisation lookup
+`FUN_004da090` (or `FUN_004126d0` in message mode `+0x3C4 != 0`; a second
+pass fills the normal bar when not in-game, flag `+0x6D3` byte — offset
+as decompiled). It then resets every slot's icon to the PC key cap:
+`icon_mc.gotoAndStop(...)` (A uses the wide-key frame `PC_GenKeyLong`)
+and `icon_mc.keyText_txt.text` = `KEY_RETURN` (A), `KEY_ESCAPE` (B),
+`KEY_SPACE` (X), `KEY_TAB` (Y), `KEY_END` (START) — the `KEY_*` strings
+are themselves localisation keys for the cap legends (`Enter`, `ESC`, …).
+So on PC the caps are fixed per slot; a screen chooses only the texts and
+which slots are visible. `PB_DefaultButtonText` sets
+`TEXT_CONFIRM;TEXT_BACK;TEXT_EXTRA1;TEXT_EXTRA2;TEXT_START_GAME`.
+
+The tick (`FUN_004db6a0(dt)`, primary vtable `[3]`) runs every frame: it
+ORs the button mask `+0x324` with `+0x320` (live `3` on the login screen,
+with `+0x324 = 0` — the two-word effective mask is not fully decoded),
+writes the per-slot visibility flags at `+0x334` (live `1,1,0,0,0`, with a
+duplicate array at `+0x348`), and repositions visible slots right-aligned
+(from `60 + 1180` in movie units, subtracting each slot's measured
+`._width` and the `+0x3C0` gap) via `FUN_004da200`, which sets
+`<slotpath>._x` on the movie (setter at movie vtable `+0x2C`) only when
+the value changed. It also animates the help line (scroll state machine
+at `+0x3F4`: delay → scroll → hold → return, positions `+0x3D8/+0x3E0`;
+alpha fades via `FUN_004d9fd0`, which sets `<entrypath>._alpha` =
+value × 100), fades the save/loading/network-busy icons from the manager
+state at `DAT_00d64E1C+0x1C` (`main.FadeInSaveIcon` etc., debounced at
+`+0x6C8`), and advances the movie (`FUN_005368e0(dt, 2)`). Message-box
+input (`FUN_004db150`, vtable `[16]`) polls the four response buttons and
+forwards presses as `PB_MsgResponse` with bits `0x10000 << i` (or to the
+`+0x680` callback). `FUN_004d9b50(bool)` switches the bar between its
+frontend and in-game variants (`gotoAndPlay` labels `FE_PromptBar` /
+`In Game_PromptBar`, then `main.InitXenon`).
+
+Who calls what: each screen movie's AS calls `PB_BarOn` / `PB_Buttons` /
+`PB_ButtonText` when it shows (no C++ imm32 xref to the `PB_Buttons`,
+`PB_ButtonText`, `PB_MessageText` or `PB_HelpText` name strings;
+`PB_BarOn` has one, at `0x474EAF`). C++ screens drive the help line and
+messages directly through the AppGfx command handler singleton
+(`*0xD66B40`, vtable `[1]` = invoke by name, e.g.
+`PB_RepeatHelpText` at 36 sites; the message builder is `FUN_004d91c0`,
+a `cUIMsg` ctor taking the message text and up to four button texts).
+
+Reusing it from a mod (as the overlay does for the login screen's
+`[Backspace] Delete`, `[Tab] Switch field`, `[Ctrl+V] Paste` prompts,
+verified live 2026-12-12):
+
+- The login movie's AS re-sends `PB_ButtonText` at high frequency
+  (its X text is `TEXT_CHANGE_ONLINE_PROFILE`), resetting texts and
+  legends each time, so writing from a Present hook loses the race
+  to the next render, and re-writing on a timer visibly re-animates
+  the bar. The overlay instead detours `FUN_004dade0` itself
+  (6-byte prologue `sub esp,0xa4`): on the login screen it substitutes
+  the segment string, then restores its legends after the original
+  returns. The tick then right-aligns all five slots (right edge
+  `60 + 1180` from the tuning globals at `0xD14B40`/`0xBBAD34`,
+  separation `0xD14B38` = 30, lerp `0xD14B30` = 0.3) with no fighting.
+- Legends: `PB_ButtonText` sets them to `KEY_RETURN`/`KEY_ESCAPE`/
+  `KEY_SPACE`/`KEY_TAB`/`KEY_END` (A/B/X/Y/START). Overwrite a slot's
+  `icon_mc.keyText_txt.text` through the movie setter (vtable
+  `+0x2C`, `Value{type 4 = string, char*}` at `+0`/`+8`) directly —
+  going through `FUN_004da090` with a pointed-at-the-icon probe
+  entry stomps the entry's cached slot `_x` (entry `+0x14`) with the
+  icon's local `_x`, and the tick's lerp then keeps re-animating
+  the slot. The movie `Invoke` (vtable `+0x48`) is
+  `(path, &retValue, &argValue, nargs)` — ret before arg.
+  `PC_GenKeyLong` is the generic PC key-cap frame every slot's icon
+  uses on PC (the pad glyphs are other frames of the same clips;
+  a bad `gotoAndStop` argument falls back to the pad glyph frame).
+  "Backspace" is wider than the generic cap: the overlay stretches
+  the X icon (`_xscale` 170) and shrinks/recentres its legend.
+- `PB_Buttons` ignores a 0 mask, and the visible mask also includes
+  the always-on mask at `+0x328` (7 on the online menu, which is why
+  its `[Space] CHANGE LOGIN CREDENTIALS` X prompt shows there).
+  Restoring a saved 0 mask therefore needs a direct poke of
+  `+0x324`, or the extra slots stay visible on the next screen.
+  While a message is up (`+0x3C4 != 0`) `PB_Buttons` goes to the
+  deferred mask `+0x32C` instead. The command-handler invoke by
+  name (`*0xD66B40` vtable `[1]`, `__thiscall` with
+  `(movie, name, arg)`) did not reach the PromptBar registrations
+  in tests; the overlay calls `FUN_004da7a0`/`FUN_004d9c90`
+  directly on the promptbar object (table slot 0) instead.
+
 What the movie's canvas really holds was read back from the live texture
 (2026-12-11): a mostly empty 512x288 frame with the position (`7TH/8`), the
 lap (`LAP 1/3`) and the status text (`DRAFT`) around its centre, opaque black

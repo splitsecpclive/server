@@ -81,7 +81,17 @@ Keys, while the game has focus: **F7** switches the speed between km/h and
 mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
 zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
 turns the debug layer on and off; **F11** (debug only) switches how the
-camera's two angles are read as the field of view. It logs to `build\x86\overlay.log`.
+camera's two angles are read as the field of view. **Ctrl+V** pastes the
+clipboard into a focused text field as typed keys, outside a race only
+(the login movie takes no `WM_PASTE`; printable ASCII, at most 32 chars,
+for the active layout including AltGr characters, sent as one burst of
+key events in a single frame once the Ctrl+V chord is released — the
+game buffers keyboard events, so the string lands instantly). On the
+login screen the same keys are shown in the game's own bottom prompt
+row — the prompt bar is reused, not drawn (`docs/game-internals.md`,
+"The prompt bar"): `[Backspace] Delete`, `[Tab] Switch field`,
+`[Ctrl+V] Paste` appear left of the game's `ESC BACK` / `Enter SELECT`.
+It logs to `build\x86\overlay.log`.
 
 Settings, in `build\x86\overlay.ini` (read every 30 frames):
 
