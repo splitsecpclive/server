@@ -1261,8 +1261,10 @@ impl FakeStation {
             }
             // The peer's setup-object create blob carries its
             // vehicle segment after the player data; keep it for
-            // our own create (see `vehicle_segment_stream`).
-            if class == 25 {
+            // our own create (see `vehicle_segment_stream`) —
+            // unless the start window has begun (peer state 7+),
+            // where car changes are blocked as in `on_update`.
+            if class == 25 && peer.peer_state < 7 {
                 if let Some(at) = car_model_at(message) {
                     if at >= 4 && message[at - 4..at] == [2, 0, 0, 0] {
                         let segment = message[at - 4..].to_vec();
@@ -1858,13 +1860,24 @@ impl FakeStation {
                 // The peer's vehicle data (its car, as a dataset):
                 // keep it verbatim — ours mirrors it, and a change
                 // is followed at once (see `vehicle_data_stream`).
+                // Inside the start window (peer state 7, the last
+                // seconds before racing) a car change is blocked:
+                // our published car stays frozen for the match.
                 let changed = {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    let changed = peer.host_vehicle_ds2.as_deref() != Some(stream);
-                    if changed {
-                        peer.host_vehicle_ds2 = Some(stream.to_vec());
+                    if peer.peer_state >= 7 {
+                        log_info!(
+                            "Stand-in: blocked PID {pid}'s car change inside the start window (peer state {})",
+                            peer.peer_state
+                        );
+                        false
+                    } else {
+                        let changed = peer.host_vehicle_ds2.as_deref() != Some(stream);
+                        if changed {
+                            peer.host_vehicle_ds2 = Some(stream.to_vec());
+                        }
+                        changed
                     }
-                    changed
                 };
                 if changed {
                     self.maybe_send_vehicle_update(pid, now, out);

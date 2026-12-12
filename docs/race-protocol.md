@@ -665,7 +665,10 @@ listing), it must, per real station:
 - mirror each peer's vehicle data: capture its class-25 dataset 2
   and create-blob vehicle segment verbatim and send those as its
   own, so a stand-in always carries the host's car, and resend
-  dataset 2 when the peer's vehicle data changes (2026-12-12);
+  dataset 2 when the peer's vehicle data changes — except inside
+  the start window (peer state 7 or later, the last seconds
+  before racing), where car changes are blocked and the
+  stand-in's car stays frozen for the match (2026-12-12);
 - at peer state 9 (race loaded) delete its car and game-mode
   objects (`0x04`) and quit the session with `DISCONNECT`:
   disconnecting alone leaves the host's human slot car frozen on
