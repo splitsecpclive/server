@@ -83,6 +83,21 @@ fn u64_at(data: &[u8], at: usize) -> Option<u64> {
         .map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes")))
 }
 
+/// f32 -> f16 bits, truncating (only used for round offsets,
+/// where truncation is exact at these magnitudes).
+fn f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 112;
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if exp <= 0 {
+        return sign;
+    }
+    sign | ((exp as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
+}
+
 /// Where a car model ID (`Musclecar_01`, ...) starts in `bytes`, if any:
 /// the vehicle segment of a class-25 create blob, or a dataset-2
 /// vehicle stream, carries it after a `[2, 0, 0, 0]` prefix.
@@ -1974,7 +1989,11 @@ impl FakeStation {
     /// obstacles. DISCONNECT alone does not remove them: the host
     /// keeps the human slot's car frozen at the grid after our
     /// session quit (seen 2026-12-12, "Stand-in 2 remains on the
-    /// track"). So delete our car and game-mode objects first
+    /// track"), and deleting our objects (below) does not move
+    /// the mesh either. So park the car under the track first
+    /// (`parked_state`, sent from the owner bundle onward and in
+    /// a burst here): the mesh the host keeps is then under the
+    /// track surface. Then delete our car and game-mode objects
     /// (NetZ type 0x04, `<handle>`; the format is assumed from the
     /// dispatch table, `docs/race-protocol.md`), together with the
     /// host's own copies of them for our slot (the handles it
@@ -2002,10 +2021,17 @@ impl FakeStation {
             return;
         }
         log_info!(
-            "Stand-in: deleting its objects and quitting {} session(s) at race load",
+            "Stand-in: parking its cars under the track, deleting its objects and quitting {} session(s) at race load",
             targets.len()
         );
         for target in targets {
+            // Park under the track before anything else goes out
+            // on this session: a burst, since these are unreliable
+            // and the DELETE/DISCONNECT right behind them would
+            // otherwise leave the mesh at its grid position.
+            for _ in 0..3 {
+                self.car_updates(target, now, out);
+            }
             let station = self.station_of(target);
             let peergame = self.handle(station, 28);
             self.send_bundle(target, &[self.update_message(peergame, 1, &[2])], now, out);
@@ -2108,36 +2134,47 @@ impl FakeStation {
         netz_packet(0x0A, &body)
     }
 
+    /// Our car state with the car parked under the track: the
+    /// captured grid state's motion and orientation, but the
+    /// position rewritten to a moderate drop below track node 0
+    /// (node bytes zeroed, y = -300 m relative to that node).
+    /// Far-off positions were ignored (node 0xFFFF) or rejected
+    /// (node 0 with a huge offset), both seen 2026-12-12, so the
+    /// drop stays in the range a real relative position could
+    /// plausibly reach. Deleting our objects at race load leaves
+    /// the host's rendered mesh at its last position (seen
+    /// 2026-12-12), so parking it under the track is what takes
+    /// it off the grid.
+    fn parked_state(peer: &Peer, now: Instant) -> Vec<u8> {
+        let mut state = peer.grid_state.clone().unwrap_or_else(|| {
+            vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 8, 0x20, 0x80, 0, 0, 0x7F, 0xFF, 0xFF,
+            ]
+        });
+        state.resize(23, 0);
+        state[0..2].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+        state[2..4].copy_from_slice(&f16_bits(-300.0).to_le_bytes());
+        state[4..6].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+        state[21] = 0;
+        state[22] = 0;
+        let ticks = (peer.clock(now) & 0x7FFF) as u16;
+        state[18..20].copy_from_slice(&ticks.to_le_bytes());
+        state
+    }
+
+    /// One parked car update on our own car handle, as a real
+    /// owner's car updates go out (match 268), not on the host's
+    /// copy. Sent from the owner bundle onward (`tick`), and in a
+    /// burst at race load before the quit (`start_race`).
     fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let (cars, state) = {
+        let (car, state) = {
             let peer = &self.peers[&pid];
-            if !peer.racing || peer.own_car == 0 {
+            if peer.own_car == 0 {
                 return;
             }
-            let mut state = peer.grid_state.clone().unwrap_or_else(|| {
-                let mut state = vec![0u8; 23];
-                state[20] = 0x7F;
-                state[21] = 0xFF;
-                state[22] = 0xFF;
-                state
-            });
-            let ticks = (peer.clock(now) & 0x7FFF) as u16;
-            state[18..20].copy_from_slice(&ticks.to_le_bytes());
-            // No off-track parking any more: the stand-in quits
-            // at race load (`start_race` deletes its objects), so
-            // the captured grid state goes out verbatim — as a
-            // real owner's parked updates do — for the moments
-            // before that. (Far-off offsets were ignored or
-            // rejected by the game, seen 2026-12-12.)
-            // Parked updates go out on our own car handle, as a
-            // real owner's do (match 268), not on the host's copy.
-            (vec![peer.own_car], state)
+            (peer.own_car, Self::parked_state(peer, now))
         };
-        let messages: Vec<Vec<u8>> = cars
-            .iter()
-            .map(|&car| self.update_message(car, 1, &state))
-            .collect();
-        let payload = bundle(&messages);
+        let payload = bundle(&[self.update_message(car, 1, &state)]);
         self.send_unreliable(pid, &payload, out);
     }
 
@@ -2265,10 +2302,16 @@ impl FakeStation {
             }
             // Delayed setup trigger (see `maybe_send_own_setup`).
             self.maybe_send_own_setup(pid, now, &mut out);
-            // Car updates while racing.
+            // Parked car updates from the owner bundle onward
+            // (peer state 6) and while racing, so the car is
+            // already under the track before the race loads and
+            // stays there; `start_race` quits the session at
+            // peer state 9.
             let cars_due = {
                 let peer = &self.peers[&pid];
-                peer.racing && now.duration_since(peer.last_cars) >= CARS_EVERY
+                (peer.racing || peer.own_setup_sent)
+                    && peer.own_car != 0
+                    && now.duration_since(peer.last_cars) >= CARS_EVERY
             };
             if cars_due {
                 if let Some(peer) = self.peers.get_mut(&pid) {
@@ -2325,6 +2368,20 @@ mod tests {
             *payload.last().unwrap()
         );
         assert_eq!(netz_messages(&payload).unwrap(), messages);
+    }
+
+    #[test]
+    fn parked_state_is_node_zero_below_the_track() {
+        assert_eq!(f16_bits(-300.0), 0xDCB0);
+        let now = Instant::now();
+        let peer = Peer::new(now);
+        let state = FakeStation::parked_state(&peer, now);
+        assert_eq!(state.len(), 23);
+        assert_eq!(&state[0..2], &f16_bits(0.0).to_le_bytes());
+        assert_eq!(&state[2..4], &f16_bits(-300.0).to_le_bytes());
+        assert_eq!(&state[4..6], &f16_bits(0.0).to_le_bytes());
+        assert_eq!(&state[21..23], &[0, 0]);
+        assert_eq!(state[20], 0x7F);
     }
 
     #[test]

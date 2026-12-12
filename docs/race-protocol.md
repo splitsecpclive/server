@@ -669,13 +669,19 @@ listing), it must, per real station:
   the start window (peer state 7 or later, the last seconds
   before racing), where car changes are blocked and the
   stand-in's car stays frozen for the match (2026-12-12);
-- at peer state 9 (race loaded) delete its car and game-mode
-  objects (`0x04`) and quit the session with `DISCONNECT`:
-  disconnecting alone leaves the host's human slot car frozen on
-  the grid as an obstacle (seen 2026-12-12), and far-off parked
-  position updates were ignored or rejected by the game. A
-  rematch re-syncs from scratch when the host opens its session
-  again;
+- at peer state 9 (race loaded) park its car under the track,
+  delete its car and game-mode objects (`0x04`) and quit the
+  session with `DISCONNECT`: disconnecting alone leaves the
+  host's human slot car frozen on the grid as an obstacle (seen
+  2026-12-12), deleting the objects does not move the rendered
+  mesh either, and far-off parked position updates were ignored
+  or rejected by the game. So from the owner bundle onward (and
+  in a burst at peer state 9, before the delete) the stand-in
+  sends car updates on its own car handle with node 0 and a
+  moderate drop (y −300 m relative to that node) — whether the
+  game accepts that drop for a human slot is being verified
+  live. A rematch re-syncs from scratch when the host opens its
+  session again;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
