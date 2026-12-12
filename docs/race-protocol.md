@@ -686,8 +686,11 @@ listing), it must, per real station:
   (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
   the peer-state-3 refresh onward — the update a host relays
   when a player quits and the slot is remapped onto an AI
-  driver, `mStartedAsHuman` staying set — and skips the parked
-  updates. Clearing it only at peer state 7 left the host's slot
+  driver, `mStartedAsHuman` staying set — skips the parked
+  updates, and stays in the session at race load instead of
+  deleting/quitting (the quit lands milliseconds after the
+  state-9 echo and may pre-empt the host's placement logic).
+  Clearing it only at peer state 7 left the host's slot
   copy human (default livery, parked at the grid), so the flip
   precedes the host's slot population: a genuine AI slot there
   is deleted on the host and recreated with the picked AI

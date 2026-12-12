@@ -576,7 +576,10 @@ pub struct FakeStation {
     /// stays set through the lobby, so the countdown gate (already
     /// passed by setup) is unaffected. Flipping only at peer
     /// state 7 was not enough (host copy already human, seen
-    /// 2026-12-12). Experiment, off by default.
+    /// 2026-12-12). The stand-in also stays in the session at
+    /// race load instead of quitting: the quit lands milliseconds
+    /// after the state-9 echo and may pre-empt the host's
+    /// placement/takeover logic. Experiment, off by default.
     ai_slot: bool,
 }
 
@@ -2035,9 +2038,25 @@ impl FakeStation {
                         self.send_ai_slot_flip(pid, now, out);
                     }
                     if value == 9 {
-                        // After the echo above: quitting resets the
-                        // peer, which the echo bundle still needs.
-                        self.start_race(pid, now, out);
+                        if self.ai_slot {
+                            // Stay in the session at race load
+                            // instead of quitting (experiment): the
+                            // quit lands milliseconds after the
+                            // state-9 echo, possibly before the
+                            // host's placement/takeover logic runs,
+                            // freezing the slot human; staying
+                            // connected lets any post-load update
+                            // (placement, AI takeover) happen. No
+                            // car updates either (`ai_slot` skips
+                            // them): silence, so a host-driven car
+                            // is not fought by parked updates.
+                            log_info!("Stand-in: staying in the session at race load (AI mode)");
+                        } else {
+                            // After the echo above: quitting resets
+                            // the peer, which the echo bundle still
+                            // needs.
+                            self.start_race(pid, now, out);
+                        }
                     }
                 }
             }
