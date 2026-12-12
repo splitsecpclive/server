@@ -11,10 +11,14 @@
 //!
 //! Assumed, not yet seen from a real third station (a three-station
 //! capture may correct these): station handle `0x00C00003`, handle bases
-//! `(station-1) << 8` for its own objects, and the clock packet's
-//! station-dependent words (station 1 sends `0x083c`/`0x0d`, station 2
-//! `0x043c`/`0x0c`; station 3 is extrapolated). Everything else is copied
-//! from two-station captures (matches 155 to 171 through the race tunnel).
+//! `(station-1) << 8` for its own objects, and the clock packet's Flags
+//! station bit (station 1 sends `0x083c`, station 2 `0x043c`; station 3
+//! is extrapolated). The clock packet's method ID is not station
+//! dependent: the SessionClock class registers AdjustTime 11,
+//! SyncRequest 12 and SyncResponse 13 (read from the retail executable),
+//! and a pulse is answered with a SyncResponse echoing its clock.
+//! Everything else is copied from two-station captures (matches 155 to
+//! 171 through the race tunnel).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -61,9 +65,19 @@ const REGISTER_BODY: [u8; 34] = [
 /// One datagram to send through the tunnel port to `pid`.
 pub type Out = (u32, Vec<u8>);
 
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    data.get(at..at + 2)
+        .map(|s| u16::from_le_bytes(s.try_into().expect("2 bytes")))
+}
+
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     data.get(at..at + 4)
         .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+    data.get(at..at + 8)
+        .map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes")))
 }
 
 /// A NetZ packet: size, type, body, key-0 checksum over all preceding bytes.
@@ -371,10 +385,6 @@ impl Peer {
             2 => 0x043C,
             _ => 0x023C,
         }
-    }
-
-    fn station_byte(&self) -> u8 {
-        0x0E_u8.wrapping_sub((self.my_station & 0xFF) as u8)
     }
 }
 
@@ -938,16 +948,27 @@ impl FakeStation {
         let Some(messages) = netz_messages(&payload) else {
             return;
         };
-        // A lone clock packet: type 0x0a outside a bundle.
+        // A lone clock packet: type 0x0a outside a bundle. The method ID
+        // at 15 is a SessionClock method: 12 SyncRequest (a pulse to
+        // answer and adopt the clock from), 13 SyncResponse (its first
+        // argument echoes our own clock), 11 AdjustTime (not answered).
         if payload.len() >= 6 && payload[4] == 0x0A && messages.len() == 1 {
             let m = &messages[0];
             if m.len() >= 21 {
-                if let (Some(station), Some(clock)) = (u32_at(m, 7), u32_at(m, 17)) {
-                    let peer = self.peers.get_mut(&pid).expect("peer");
-                    if station != 0 && station != MY_STATION && station != peer.my_station {
-                        peer.peer_station = station;
+                let method = u16_at(m, 15).unwrap_or(0);
+                if method == 12 || method == 13 {
+                    if let (Some(station), Some(clock)) = (u32_at(m, 7), u32_at(m, 17)) {
+                        let echoed = u64_at(m, 17).unwrap_or(clock as u64);
+                        let peer = self.peers.get_mut(&pid).expect("peer");
+                        if station != 0 && station != MY_STATION && station != peer.my_station {
+                            peer.peer_station = station;
+                        }
+                        peer.clock_base = Some((clock, now));
+                        if method == 12 {
+                            let packet = self.sync_response_packet(pid, echoed, now);
+                            self.send_unreliable(pid, &packet, out);
+                        }
                     }
-                    peer.clock_base = Some((clock, now));
                 }
             }
             return;
@@ -1453,6 +1474,12 @@ impl FakeStation {
         self.send_bundle(pid, &messages, now, out);
     }
 
+    /// A station clock pulse: an RMC call on the SessionClock object
+    /// (target `0x04800003`). The method ID is fixed by the class
+    /// registration (AdjustTime 11, SyncRequest 12, SyncResponse 13 —
+    /// read from the retail executable's `_DOC_SessionClock` constructor,
+    /// confirmed by captures); it does not vary by station. Only the
+    /// Flags word's station bit and the Source station vary.
     fn clock_packet(&mut self, pid: u32, now: Instant) -> Vec<u8> {
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
@@ -1465,9 +1492,28 @@ impl FakeStation {
         body.push(3);
         body.push(0);
         body.extend_from_slice(&0x0480u16.to_le_bytes());
-        body.push(peer.station_byte());
+        body.extend_from_slice(&12u16.to_le_bytes());
+        body.extend_from_slice(&(clock as u64).to_le_bytes());
+        netz_packet(0x0A, &body)
+    }
+
+    /// The reply to the peer's clock pulse (SyncResponse, method 13):
+    /// the peer's clock echoed, our own clock, and zero.
+    fn sync_response_packet(&mut self, pid: u32, echoed: u64, now: Instant) -> Vec<u8> {
+        let peer = self.peers.get_mut(&pid).expect("peer");
+        let counter = peer.next_counter();
+        let clock = peer.clock(now);
+        let mut body = Vec::new();
+        body.extend_from_slice(&counter.to_le_bytes());
+        body.extend_from_slice(&peer.station_word().to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&peer.my_station.to_le_bytes());
+        body.push(3);
         body.push(0);
-        body.extend_from_slice(&clock.to_le_bytes());
+        body.extend_from_slice(&0x0480u16.to_le_bytes());
+        body.extend_from_slice(&13u16.to_le_bytes());
+        body.extend_from_slice(&echoed.to_le_bytes());
+        body.extend_from_slice(&(clock as u64).to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
         netz_packet(0x0A, &body)
     }
@@ -1747,6 +1793,7 @@ mod tests {
         assert_eq!(packet[4], 0x0A);
         assert_eq!(u32_at(&packet, 11), Some(MY_STATION));
         assert_eq!(packet[15], 3);
+        assert_eq!(u16_at(&packet, 19), Some(12));
         assert_eq!(checksum_with(0, &packet[..29]), packet[29]);
         assert!(netz_messages(&packet).is_some());
     }

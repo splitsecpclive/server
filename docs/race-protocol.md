@@ -115,21 +115,31 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 
 ### The station clock packet (`0x0a` alone)
 
-**Confirmed** in structure, **Likely** in meaning: each station sends one
-every 2 seconds (and a burst of about a dozen as it joins). Body:
+**Confirmed** in structure: each station sends one every 2 seconds (and
+a burst of about a dozen as it joins). It is an RMC call on the
+SessionClock object (target `0x04800003`); that class registers three
+methods (**Read** from the retail executable: `_DOC_SessionClock`'s
+constructor registers AdjustTime, SyncRequest and SyncResponse in that
+order, IDs generated sequentially — 11, 12, 13 in captures). A pulse is
+a SyncRequest carrying one millisecond clock; the peer answers with a
+SyncResponse echoing that clock, then its own, then zero. The session
+clock settles only when every station's pulses are answered. Body
+(counts below exclude the type byte and the trailing checksum):
 
 | Bytes | Field |
 |---|---|
-| 2 | counter, counting up per sender |
-| 4 | `0x3c` plus a station-dependent high word: `0x083c` for station 1, `0x043c` for station 2 — **Likely** a bit per station index; a third station's value is not known |
-| 4 | own station handle |
-| 1 | `3` |
-| 1 | `0` |
-| 2 | `80 04` |
-| 1 | station-dependent: `0x0d` for station 1, `0x0c` for station 2 — **Likely** counting down from a fixed top per session; a third station's value is not known |
-| 1 | `0` |
-| 4 | a millisecond clock both stations agree on (equal in both directions at the same moment; about 750 when a guest joins **Likely** since the session began) |
-| 4 (+12 for the host) | zero; the host alone adds a second millisecond clock and eight zero bytes |
+| 2 | RMC counter, counting up per sender |
+| 4 | Flags: `0x3c` plus one bit per station slot counting down from bit 11 (`0x083c` for slot 0, `0x043c` for slot 1 — **Likely**; a third slot's bit is extrapolated) |
+| 4 | Source station handle |
+| 4 | Target object `0x04800003` (the SessionClock object) |
+| 2 | Method ID: 12 SyncRequest, 13 SyncResponse (11 AdjustTime, never seen between games) |
+| 8 | Millisecond clock (SyncRequest), or the echoed clock (SyncResponse) |
+| 8 | Own millisecond clock (SyncResponse only) |
+| 4 | Zero (SyncResponse only) |
+
+So a SyncRequest payload is 30 bytes and a SyncResponse 42, the two
+undecoded lone-`0x0a` sizes noted under "Message bundles" — they are
+this packet, not a race-start call.
 
 ### Station URL announce (`0x14`)
 
@@ -215,8 +225,8 @@ the preceding payload bytes (**Confirmed**: every bundle in eight captures,
 Car updates are sent unreliably (PRUDP flags `0x08`), power plays and other
 one-off messages reliably (`0x0e`).
 
-Some unreliable payloads have `0x0a` as their fifth byte (30 and 42 bytes long)
-and are not decoded.
+Some unreliable payloads have `0x0a` as their fifth byte (30 and 42 bytes long):
+the station clock packet's SyncRequest and SyncResponse above.
 
 ## Car update (29 bytes, type `0x02`)
 
