@@ -1224,16 +1224,32 @@ impl FakeStation {
         // Captured order (match 171): station datasets first, then our
         // creates with the player-setup datasets right after its create,
         // all in one bundle; then the slot and peer-state updates.
+        // The class 19/22 create blobs carry two clock values (captured
+        // in match 171); zeroes there leave the host's PlayerDOHandles
+        // for this slot invalid, and its race-start gate never passes.
+        let elapsed_us = now.duration_since(self.peers[&pid].created).as_micros() as u32;
+        let stamp2 = elapsed_us.wrapping_add(52_027_408);
         let mut blob19 = vec![0, 0, 0, 0, 1];
+        blob19.extend_from_slice(&elapsed_us.to_le_bytes());
+        blob19.extend_from_slice(&stamp2.to_le_bytes());
         blob19.resize(37, 0);
+        let mut stream22 = vec![0, 0, 0, 0, 0];
+        stream22.extend_from_slice(&elapsed_us.to_le_bytes());
+        stream22.extend_from_slice(&stamp2.to_le_bytes());
+        // The setup create blob is player data, then a marker byte, then
+        // the vehicle segment in its create form (model, settings text,
+        // rating word), as a real guest sends it.
         let mut blob25 = player_stream.clone();
-        blob25.push(2);
-        blob25.extend_from_slice(&vehicle_stream);
+        blob25.push(1);
+        blob25.extend_from_slice(&[2, 0, 0, 0]);
+        blob25.extend_from_slice(b"Musclecar_01\0");
+        blob25.extend_from_slice(b"0|GAME_TYPE=1|G");
+        blob25.extend_from_slice(&[0xB1, 0, 0, 0]);
         let first = vec![
             self.update_message(station, 1, &station_stream),
             self.update_message(station, 4, &[3, 0]),
-            self.create_message(pid, peergame, &[0]),
-            self.create_message(pid, class22, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            self.create_message(pid, peergame, &[2]),
+            self.create_message(pid, class22, &stream22),
             self.create_message(pid, class19, &blob19),
             self.create_message(pid, setup, &blob25),
             self.update_message(setup, 1, &player_stream),
