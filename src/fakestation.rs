@@ -1270,6 +1270,17 @@ impl FakeStation {
             // our own create (see `vehicle_segment_stream`) —
             // unless the start window has begun (peer state 7+),
             // where car changes are blocked as in `on_update`.
+            if class == 25 {
+                log_debug!(
+                    "Stand-in: cls25 create from PID {pid} len={} model_at={:?} peer_state={} around={}",
+                    message.len(),
+                    car_model_at(message),
+                    peer.peer_state,
+                    car_model_at(message)
+                        .map(|at| crate::hex(&message[at.saturating_sub(8)..(at + 24).min(message.len())]))
+                        .unwrap_or_default()
+                );
+            }
             if class == 25 && peer.peer_state < 7 {
                 if let Some(at) = car_model_at(message) {
                     if at >= 4 && message[at - 4..at] == [2, 0, 0, 0] {
@@ -1474,7 +1485,7 @@ impl FakeStation {
         let class19 = self.handle(station, 19);
         let class22 = self.handle(station, 22);
         let player_stream = self.player_data_stream();
-        let vehicle_stream = Self::vehicle_data_stream(&self.peers[&pid]);
+        let vehicle_stream = self.vehicle_data_stream(pid);
         let slot_stream = self.slot_stream(0, 1, peergame, setup, 0, true);
         // Captured order (match 171): station datasets first, then our
         // creates with the player-setup datasets right after its create,
@@ -1496,7 +1507,7 @@ impl FakeStation {
         // rating word), as a real guest sends it.
         let mut blob25 = player_stream.clone();
         blob25.push(1);
-        blob25.extend_from_slice(&Self::vehicle_segment_stream(&self.peers[&pid]));
+        blob25.extend_from_slice(&self.vehicle_segment_stream(pid));
         let first = vec![
             self.update_message(station, 1, &station_stream),
             self.update_message(station, 4, &[3, 0]),
@@ -1564,16 +1575,40 @@ impl FakeStation {
         stream
     }
 
-    /// Our vehicle dataset (class 25, ds2): the peer's own, captured
+    /// The vehicle data to mirror on `pid`'s session: the host's
+    /// captured data wherever we have it (the host is the first
+    /// peer paired in the gathering), else this peer's own capture.
+    /// Mirroring per peer made a guest see the stand-in carrying
+    /// the guest's car instead of the host's.
+    fn resolved_vehicle(&self, pid: u32) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        if let Some(host_pid) = self.host_pid {
+            if let Some(host) = self.peers.get(&host_pid) {
+                if host.host_vehicle_ds2.is_some() || host.host_vehicle_segment.is_some() {
+                    return (
+                        host.host_vehicle_ds2.clone(),
+                        host.host_vehicle_segment.clone(),
+                    );
+                }
+            }
+        }
+        let peer = &self.peers[&pid];
+        (
+            peer.host_vehicle_ds2.clone(),
+            peer.host_vehicle_segment.clone(),
+        )
+    }
+
+    /// Our vehicle dataset (class 25, ds2): the resolved capture
     /// verbatim, so the stand-in always carries the host's car —
     /// model, settings and rating word alike. The synthesized
     /// Musclecar_01 stream is only the fallback before a capture.
-    fn vehicle_data_stream(peer: &Peer) -> Vec<u8> {
-        if let Some(stream) = &peer.host_vehicle_ds2 {
-            return stream.clone();
+    fn vehicle_data_stream(&self, pid: u32) -> Vec<u8> {
+        let (ds2, segment) = self.resolved_vehicle(pid);
+        if let Some(stream) = ds2 {
+            return stream;
         }
-        if let Some(segment) = &peer.host_vehicle_segment {
-            return segment.clone();
+        if let Some(segment) = segment {
+            return segment;
         }
         let mut stream = vec![2, 0, 0, 0];
         stream.extend_from_slice(b"Musclecar_01\0");
@@ -1584,14 +1619,15 @@ impl FakeStation {
 
     /// The vehicle segment of our class-25 create blob, in its
     /// create form (`[2, 0, 0, 0]`, model, settings text, rating
-    /// word): the peer's captured segment verbatim when we have
-    /// one, else the dataset form, else the synthesized fallback.
-    fn vehicle_segment_stream(peer: &Peer) -> Vec<u8> {
-        if let Some(segment) = &peer.host_vehicle_segment {
-            return segment.clone();
+    /// word): the resolved capture verbatim when we have one,
+    /// else the dataset form, else the synthesized fallback.
+    fn vehicle_segment_stream(&self, pid: u32) -> Vec<u8> {
+        let (ds2, segment) = self.resolved_vehicle(pid);
+        if let Some(segment) = segment {
+            return segment;
         }
-        if let Some(stream) = &peer.host_vehicle_ds2 {
-            return stream.clone();
+        if let Some(stream) = ds2 {
+            return stream;
         }
         let mut segment = vec![2, 0, 0, 0];
         segment.extend_from_slice(b"Musclecar_01\0");
@@ -1604,12 +1640,12 @@ impl FakeStation {
     /// anew): resend our own dataset 2 at once, if the objects it
     /// belongs to are already created. Called after every capture.
     fn maybe_send_vehicle_update(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let vehicle = self.vehicle_data_stream(pid);
         let message = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if !peer.creates_sent {
                 return;
             }
-            let vehicle = Self::vehicle_data_stream(peer);
             if peer.vehicle_sent.as_deref() == Some(&vehicle[..]) {
                 return;
             }
@@ -1738,6 +1774,14 @@ impl FakeStation {
         let class = handle >> 22;
         let dataset = message[5];
         let stream = &message[6..];
+        if class == 25 {
+            log_debug!(
+                "Stand-in: cls25 update from PID {pid} ds={dataset} len={} model_at={:?} peer_state={}",
+                stream.len(),
+                car_model_at(stream),
+                self.peers[&pid].peer_state
+            );
+        }
         if class == 5 {
             // One of the host's answers to our kind-0 events. When they are
             // all in, send our own objects (the captured order).
@@ -1910,7 +1954,7 @@ impl FakeStation {
     /// finalize step, in `send_own_setup`.
     fn setup_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let setup = self.handle(self.station_of(pid), 25);
-        let vehicle = Self::vehicle_data_stream(&self.peers[&pid]);
+        let vehicle = self.vehicle_data_stream(pid);
         let messages = vec![
             self.update_message(setup, 1, &self.player_data_stream()),
             self.update_message(setup, 2, &vehicle),
@@ -1935,55 +1979,83 @@ impl FakeStation {
     /// session again. Called after the peer-state 9 echo, which
     /// still needs the live session.
     fn start_race(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let handles = {
-            let peer = self.peers.get(&pid).expect("peer");
-            if peer.my_id == 0 || peer.peer_sig == [0; 4] {
-                return;
-            }
-            let mut handles: Vec<u32> = [peer.own_car, peer.own_gamemode]
-                .into_iter()
-                .filter(|handle| *handle != 0)
-                .collect();
-            for handle in &peer.host_copy_handles {
-                if !handles.contains(handle) {
-                    handles.push(*handle);
-                }
-            }
-            handles
-        };
-        if !handles.is_empty() {
-            log_info!(
-                "Stand-in: deleting its objects and quitting session to PID {pid} at race load"
-            );
-            let messages: Vec<Vec<u8>> = handles
-                .iter()
-                .map(|handle| {
-                    let mut m = vec![0x04];
-                    m.extend_from_slice(&handle.to_le_bytes());
-                    m
-                })
-                .collect();
-            self.send_bundle(pid, &messages, now, out);
+        // Quit every live session, not just the one that reported
+        // racing: a guest session may never step to 9 itself, and
+        // leaving it up keeps our car parked on that screen (and
+        // its peer-state echoes coming). Per session: step peer
+        // state back to 2 (setup abandoned — the host deletes the
+        // slot handles then), delete our car/game-mode/slot
+        // objects and this peer's copies of them, then DISCONNECT.
+        let targets: Vec<u32> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.my_id != 0 && peer.peer_sig != [0; 4])
+            .map(|(other, _)| *other)
+            .collect();
+        if !targets.contains(&pid) {
+            return;
         }
-        let datagram = {
-            let peer = self.peers.get_mut(&pid).expect("peer");
-            let seq = peer.next_reliable();
-            encode_packet(
-                DISCONNECT,
-                FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
-                peer.my_id,
-                peer.peer_sig,
-                seq,
-                [0; 4],
-                0,
-                &[],
-            )
-        };
-        out.push((pid, datagram));
-        let addr = self.peers[&pid].addr;
-        let mut fresh = Peer::new(now);
-        fresh.addr = addr;
-        self.peers.insert(pid, fresh);
+        log_info!(
+            "Stand-in: deleting its objects and quitting {} session(s) at race load",
+            targets.len()
+        );
+        for target in targets {
+            let station = self.station_of(target);
+            let peergame = self.handle(station, 28);
+            self.send_bundle(target, &[self.update_message(peergame, 1, &[2])], now, out);
+            let handles = {
+                let peer = self.peers.get(&target).expect("peer");
+                let mut handles: Vec<u32> =
+                    [peer.own_car, peer.own_gamemode, self.handle(station, 26)]
+                        .into_iter()
+                        .filter(|handle| *handle != 0)
+                        .collect();
+                let station_mid = station & 0xFF;
+                for handle in peer
+                    .host_copy_handles
+                    .iter()
+                    .chain(peer.objects.keys().filter(|handle| {
+                        let mid = (*handle >> 8) & 0xFF;
+                        (*handle >> 22) == 26 && (mid == station_mid || mid + 1 == station_mid)
+                    }))
+                {
+                    if !handles.contains(handle) {
+                        handles.push(*handle);
+                    }
+                }
+                handles
+            };
+            if !handles.is_empty() {
+                let messages: Vec<Vec<u8>> = handles
+                    .iter()
+                    .map(|handle| {
+                        let mut m = vec![0x04];
+                        m.extend_from_slice(&handle.to_le_bytes());
+                        m
+                    })
+                    .collect();
+                self.send_bundle(target, &messages, now, out);
+            }
+            let datagram = {
+                let peer = self.peers.get_mut(&target).expect("peer");
+                let seq = peer.next_reliable();
+                encode_packet(
+                    DISCONNECT,
+                    FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                    peer.my_id,
+                    peer.peer_sig,
+                    seq,
+                    [0; 4],
+                    0,
+                    &[],
+                )
+            };
+            out.push((target, datagram));
+            let addr = self.peers[&target].addr;
+            let mut fresh = Peer::new(now);
+            fresh.addr = addr;
+            self.peers.insert(target, fresh);
+        }
     }
 
     /// A station clock pulse: an RMC call on the SessionClock object
