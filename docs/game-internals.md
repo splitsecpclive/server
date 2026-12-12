@@ -545,22 +545,27 @@ The names are the developers' surnames, from the credits.
 names.** Idea: instead of the stand-ins' flat racing number 99 (see
 `race-protocol.md`, "What a stand-in station must do"), rank them by
 how "good" a driver is, and let them present as elite racers (the
-season rivals above, e.g. THE HAMMER; VIXEN is another name recalled
-from that cast, not yet verified in an extracted list — it is not
-among the 92 online profiles in `data/ai-drivers.tsv`). Unknowns
-that decide whether this is even meaningful: the profiles' known
-fields are only number (`+0`), name (`+4`) and car model (`[+0x30]`);
-whether the intervening fields (`+8`..`+0x2C`) hold skill/aggression
-attributes has never been read, and the online pick itself uses only
-car rating + seed, so no per-driver quality is known to exist.
-Numbers 1-92 are pool order (`data/ai-drivers.tsv`), not a ranking.
-If revisited: dump the 28 rivals (name/number/car) from memory,
-dump a few profiles whole and diff same-car drivers (e.g. the two
-Supercar_04 profiles, #74/#76) for latent attribute fields, and
-check for a separate attributes table near `[0xD64E24]`. Note the
-rivals path is not taken online, so elite names there would be
-cosmetic publishing (as the current predicted display names are),
-not a pick the host would make.
+season rivals above). Since dumped live (2026-12-12, read-only from
+the running game): the rivals are 7 personas (RIGG, BRAWN, THE
+HAMMER, TORPEDO, LIVE WIRE, RAPTOR, VIXEN) × 4 tiers, numbers 1-28
+in that cycle, cars Unique_05..Unique_20 (`data/ai-rivals.tsv`:
+VIXEN is #7/#14/#21/#28 on Unique_06/10/14/18; THE HAMMER #3/#10/
+#17/#24 on Unique_05/09/13/17). The same dump scanned whole profiles
+(0x230 bytes): beyond number/name/car pointers (+0/+4/+0x30, strings
+inline right after each pointer) the only non-padding dwords are at
++104 (the number again; -6 for THE HAMMER), +112 (37 in all three
+sampled) and a stride-8 sequence from +136 (1, 2, 4, 5, ...) —
+**identical between same-car drivers** (#74/#76), so no per-driver
+skill/aggression attribute was found; the online pick's only quality
+signal remains car rating + seed. Numbers 1-92 are pool order
+(`data/ai-drivers.tsv`), not a ranking. A hardcoded server-side
+mapping (pool stand-in -> rival name/car) is possible for the fields
+the server publishes (name, car model, number byte) and would need
+no game data beyond the dump above; it cannot make the host treat
+the slot as AI (see the `mStartedAsHumanPlayer` latch in
+`race-protocol.md`) or give it the rival's livery. Note the rivals
+path is not taken online, so elite names there would be cosmetic
+publishing, not a pick the host would make.
 
 ## Other names worth knowing
 
