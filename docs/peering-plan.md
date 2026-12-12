@@ -192,6 +192,18 @@ peering at each other cannot echo presence or lobbies.
   for recording → forward via the pair socket to the local game. Source-check
   exemptions mirror the fake-station exemption (`src/racetunnel.rs:1141`);
   per-port rate buckets apply unchanged.
+- **Port accounting (capacity figure):** one uplink is held per shadowed
+  local player from sign-in, shared across all peers and remote players (no
+  per-peer multiplier; synthetic players hold no uplinks). The website's
+  capacity is `SPLITSECPC_RACE_PORTS / 7` today — seven pair ports per player
+  in a full eight-player lobby (`race_capacity()`, `src/server.rs:1544`) —
+  which would overstate effective capacity while peering holds uplinks. So
+  when peering is actually enabled, the divisor becomes **8** (7 pair ports
+  + 1 uplink per counted player, worst case all counted players signed in
+  and racing): e.g. 1568 exposed ports displays **196** instead of 224. With
+  peering off or disabled by its preconditions it stays 7, and unset/zero
+  `SPLITSECPC_RACE_PORTS` still displays 0 (unknown). No new external ports:
+  uplinks come from the already-exposed race-tunnel range.
 - New `RaceTunnels` trait methods (`enable_peer_uplink`,
   `set_peer_endpoint`, `forget_peer`), implemented by both tunnel forms:
   - In-process `RaceTunnel` allocates/logs the uplink directly.
@@ -294,7 +306,10 @@ relogins is a Phase-0 test (login → disconnect → login, compare PIDs).
   key. New `Accounts::peer_name/set_peer_name` (trait defaults for mocks);
   `matches()`/`match_replay()` `LEFT JOIN` it:
   `COALESCE(a.username, pp.name, pid::text)`.
-- Stats exclude synthetic participants (local-only counts, documented).
+- Stats exclude synthetic participants (local-only counts, documented). The
+  displayed capacity accounts for uplink reservations as in §5.3: divisor 8
+  with peering enabled, 7 otherwise; synthetic players hold no uplinks and
+  do not consume the counted capacity.
   Metrics: `splitsecpc_peer_connections` gauge per peer index and an errors
   counter — fixed labels only, per `src/metrics.rs` conventions. Upstream
   calls are logged via `describe` (no addresses above debug, per
@@ -351,7 +366,10 @@ play continues, synthetics expire); and the same peer race through the
 separate `tunnels` process — lobby restart mid-race (tunnels carry on,
 manager relogins and re-registers the same uplinks) and tunnels restart
 (snapshot resync rebinds the same uplink ports) — plus the in-process form
-as regression.
+as regression. Capacity accounting (§5.3): with a known
+`SPLITSECPC_RACE_PORTS` the statistics capacity drops from `ports/7` to
+`ports/8` exactly when peering is enabled (e.g. 1568 → 224 off, 196 on) and
+is unchanged when peering is off/disabled.
 
 ## 9. Risks and open questions
 
