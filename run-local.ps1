@@ -206,9 +206,10 @@ $env:SPLITSECPC_NOTIFICATIONS = '1'
 if ($NoStandin) {
     Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
     Remove-Item Env:SPLITSECPC_STANDIN_NAME -ErrorAction SilentlyContinue
-} elseif (-not $env:SPLITSECPC_STANDIN -and -not $env:SPLITSECPC_STANDIN_NAME) {
+} elseif (-not (Test-Path Env:SPLITSECPC_STANDIN) -and -not (Test-Path Env:SPLITSECPC_STANDIN_NAME)) {
     # A name set in the environment (SPLITSECPC_STANDIN or
-    # SPLITSECPC_STANDIN_NAME) is kept; this is only the default.
+    # SPLITSECPC_STANDIN_NAME, even an empty one) is kept; this is only
+    # the default.
     $env:SPLITSECPC_STANDIN = 'Stand-in'
 }
 if ($StandinPeer -and -not $NoStandin) {
