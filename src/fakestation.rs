@@ -1283,8 +1283,14 @@ impl FakeStation {
             }
             if class == 25 && peer.peer_state < 7 {
                 if let Some(at) = car_model_at(message) {
-                    if at >= 4 && message[at - 4..at] == [2, 0, 0, 0] {
-                        let segment = message[at - 4..].to_vec();
+                    // The segment starts 4 bytes before the model:
+                    // a u32 the host writes as 0 for itself (a guest
+                    // capture had 2 there). Rewrite it to the guest
+                    // form our synthesized segment always used, and
+                    // keep model/settings/rating word verbatim.
+                    if at >= 4 {
+                        let mut segment = message[at - 4..].to_vec();
+                        segment[0..4].copy_from_slice(&[2, 0, 0, 0]);
                         if peer.host_vehicle_segment.as_deref() != Some(&segment[..]) {
                             peer.host_vehicle_segment = Some(segment);
                             vehicle_changed = true;
