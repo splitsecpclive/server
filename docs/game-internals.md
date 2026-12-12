@@ -467,7 +467,7 @@ was hundreds of metres from the car (cinematic cameras). The two angles grew wit
 they are likely the fields of view; which is horizontal is not confirmed.
 Not yet checked: the bumper and bonnet views, replays and the takedown cameras.
 
-**Checked** with the overlay (`mods/overlay`) drawing each car's bounding box
+**Checked** with the overlay (the standalone `splitsecpclive/overlay` repository) drawing each car's bounding box
 in this projection over captured frames: the vertical field of view is the
 **first** angle (`+0x470`; at 1.221 rad, about 70°), with the aspect ratio
 from the screen. With the second the boxes were 1.41 times too large. The
