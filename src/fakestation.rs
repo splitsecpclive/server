@@ -163,7 +163,11 @@ fn parse_packet(data: &[u8]) -> Option<(Parsed, &[u8])> {
     ))
 }
 
-/// One argument per wire field, as captured.
+/// One argument per wire field, as captured. Note the convention, verified
+/// against matches 171 and 192 to 198: the header signature field of every
+/// packet a station sends carries the *peer's* signature (the receiver
+/// checks it against its own); our own signature appears only in the extra
+/// field of our SYN-ACK and CONNECT.
 #[allow(clippy::too_many_arguments)]
 fn encode_packet(
     kind: u8,
@@ -575,7 +579,7 @@ impl FakeStation {
                         PING,
                         FLAG_ACK | FLAG_HAS_SIZE,
                         peer.my_id,
-                        peer.my_sig,
+                        peer.peer_sig,
                         packet.sequence,
                         [0; 4],
                         0,
@@ -590,7 +594,7 @@ impl FakeStation {
                     DISCONNECT,
                     FLAG_ACK | FLAG_HAS_SIZE,
                     peer.my_id,
-                    peer.my_sig,
+                    peer.peer_sig,
                     packet.sequence,
                     [0; 4],
                     0,
@@ -613,15 +617,15 @@ impl FakeStation {
         }
         let reliable = packet.flags & FLAG_RELIABLE != 0;
         if reliable {
-            let (my_id, my_sig) = {
+            let (my_id, peer_sig) = {
                 let peer = &self.peers[&pid];
-                (peer.my_id, peer.my_sig)
+                (peer.my_id, peer.peer_sig)
             };
             let ack = encode_packet(
                 DATA,
                 FLAG_ACK | FLAG_HAS_SIZE,
                 my_id,
-                my_sig,
+                peer_sig,
                 packet.sequence,
                 [0; 4],
                 0,
@@ -836,7 +840,7 @@ impl FakeStation {
                     DATA,
                     FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
                     peer.my_id,
-                    peer.my_sig,
+                    peer.peer_sig,
                     seq,
                     [0; 4],
                     fragment,
@@ -870,7 +874,7 @@ impl FakeStation {
                 DATA,
                 FLAG_HAS_SIZE,
                 peer.my_id,
-                peer.my_sig,
+                peer.peer_sig,
                 peer.unreliable_out,
                 [0; 4],
                 0,
@@ -1459,7 +1463,7 @@ impl FakeStation {
                         PING,
                         FLAG_NEED_ACK | FLAG_HAS_SIZE,
                         peer.my_id,
-                        peer.my_sig,
+                        peer.peer_sig,
                         peer.ping_out,
                         [0; 4],
                         0,
