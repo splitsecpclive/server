@@ -1406,31 +1406,28 @@ impl FakeStation {
             }
             26 if dataset == 1 && stream.len() >= 35 => {
                 let gamemode = u32_at(stream, 0).unwrap_or(0);
-                let local = stream[4];
-                let peergame = u32_at(stream, 22).unwrap_or(0);
-                let setup = u32_at(stream, 26).unwrap_or(0);
                 let car = u32_at(stream, 30).unwrap_or(0);
-                let human = stream[34] != 0;
-                // Number our cars from the room-state slot order.
-                let index = self.peers[&pid]
-                    .room_slots
-                    .iter()
-                    .position(|&s| s == handle);
-                if car != 0 {
+                // The host broadcasts this update on its own PlayerDOHandles
+                // (handle ...0001 in the global numbering), carrying the
+                // game-mode and car handles it just created for one slot.
+                // Only the stand-in whose slot index matches the car handle
+                // owns those; the others must not adopt them. Number our
+                // cars from the room-state slot order.
+                let mine = car != 0 && ((car >> 8) & 0xFF) == self.peers[&pid].my_index();
+                if mine {
                     let peer = self.peers.get_mut(&pid).expect("peer");
-                    let number = index.unwrap_or(((car >> 8) & 0xFF) as usize) as u8;
+                    let number = ((car >> 8) & 0xFF) as u8;
                     let entry = peer.my_cars.entry(car).or_insert((number, gamemode));
                     entry.0 = number;
                     entry.1 = gamemode;
                 }
-                // The host has filled in our game mode and car handles.
-                // Echo a refreshed PlayerDOHandles with them filled in:
-                // we own this object, and until the host's copy carries
-                // the refs its slot stays invalid and its countdown gate
-                // never passes (the peer-state 3 -> 4 -> 2 cycle). A real
-                // guest's local copy is updated by the host's message and
-                // refreshed back the same way.
-                let echo = gamemode != 0 && car != 0 && {
+                // Refresh our own PlayerDOHandles with the filled-in refs:
+                // we own this object, and until the host's copy of it
+                // carries the refs its slot stays invalid and its
+                // countdown gate never passes (the peer-state
+                // 3 -> 4 -> 2 cycle). The host creates one slot at a time
+                // and waits for this before the next.
+                let echo = mine && gamemode != 0 && {
                     let peer = self.peers.get_mut(&pid).expect("peer");
                     if peer.handles_echoed == (gamemode, car) {
                         false
@@ -1440,8 +1437,12 @@ impl FakeStation {
                     }
                 };
                 if echo {
-                    let stream = self.slot_stream(gamemode, local, peergame, setup, car, human);
-                    let update = self.update_message(handle, 1, &stream);
+                    let station = self.station_of(pid);
+                    let own_slot = self.handle(station, 26);
+                    let peergame = self.handle(station, 28);
+                    let setup = self.handle(station, 25);
+                    let stream = self.slot_stream(gamemode, 1, peergame, setup, car, true);
+                    let update = self.update_message(own_slot, 1, &stream);
                     self.send_bundle(pid, &[update], now, out);
                 }
             }
