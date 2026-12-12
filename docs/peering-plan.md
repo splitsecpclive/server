@@ -56,9 +56,12 @@ Phase-0 spike items, but they are technical, not permission, questions.
   `src/fakestation.rs`) — synthetic participants injected into lobbies, a pool
   of dedicated accounts, join notifications forced on, exclusion from match
   rows/stats; the **separate tunnels process** (`src/tunnelcontrol.rs`) —
-  stand-in peer mode is already refused there ("the separate tunnels process
-  cannot answer for it", `src/server.rs:1715`), and peering follows the same
-  rule in v1; the secure server's 500 ms `tick()` (`src/server.rs:719,1466`) is
+  stand-in peer mode is refused there ("the separate tunnels process cannot
+  answer for it", `src/server.rs:1715`) because the fake station synthesizes
+  packets where the ports are bound, but a peer uplink only forwards between
+  sockets the tunnels process owns, so peering supports the separate tunnels
+  process in v1 by extending `tunnelcontrol` (§5.3); the secure server's
+  500 ms `tick()` (`src/server.rs:719,1466`) is
   where peer events are applied, because blocking call answering freezes games
   (`src/server.rs:598`).
 - Database: `match_players.pid` and `blocks` have no FK to `accounts`
@@ -107,10 +110,13 @@ Revised's unpublished server.
 | `SPLITSECPC_PEERS` | Comma-separated peer auth addresses, e.g. `live.splitsecond.dev:31120`. Unset/empty = standalone (default behaviour unchanged). Cap at 8 in v1 (warn and ignore extras). |
 | `SPLITSECPC_PEER_PASSWORD` | Password for shadow/observer logins (default `password`, Revised's public literal). One password for all peers in v1. |
 
-Preconditions for enabling (warn and stay off otherwise, following the
-stand-in-peer precedent): `SPLITSECPC_RACE_TUNNEL` set, in-process race tunnel
-(no `SPLITSECPC_TUNNELS`), notifications forced on. The secure address/port
-are taken from each peer's `Login` reply rather than assuming `port+1`.
+Preconditions for enabling (warn and stay off otherwise):
+`SPLITSECPC_RACE_TUNNEL` set and notifications forced on. The race tunnel may
+run in-process or as the separate `tunnels` process (`SPLITSECPC_TUNNELS`);
+both are supported in v1, the separate process via the extended
+`tunnelcontrol` protocol (§5.3), using the same exposed race-tunnel port
+range for uplinks. The secure address/port are taken from each peer's
+`Login` reply rather than assuming `port+1`.
 
 ## 5. Core mechanisms
 
@@ -135,8 +141,9 @@ dispatch as events; answer `success(&[])`. Unit-test against an in-process
 
 A single thread owns all upstream sockets (observer + shadows), processes a
 FIFO intent queue, and emits events on an mpsc channel. It never holds the
-matchmaking lock during network waits; lock order remains Matchmaking →
-tunnel table only.
+matchmaking lock during upstream peer waits (brief tunnel
+allocation/control calls follow the existing synchronous `PORT` pattern);
+lock order remains Matchmaking → tunnel table only.
 
 Intents (non-blocking `try_send` from server hooks / matchmaking):
 `Present{pid,name}`, `Gone{pid}`, `MirrorCreate/Update/Launch/Close{local_gid,
@@ -185,10 +192,28 @@ peering at each other cannot echo presence or lobbies.
   for recording → forward via the pair socket to the local game. Source-check
   exemptions mirror the fake-station exemption (`src/racetunnel.rs:1141`);
   per-port rate buckets apply unchanged.
-- New `RaceTunnels` trait methods with no-op defaults
-  (`enable_peer_uplink`, `set_peer_endpoint`, `forget_peer`), exactly like
-  `enable_fake_station`, so the separate-tunnels process is untouched and
-  peering is disabled there in v1.
+- New `RaceTunnels` trait methods (`enable_peer_uplink`,
+  `set_peer_endpoint`, `forget_peer`), implemented by both tunnel forms:
+  - In-process `RaceTunnel` allocates/logs the uplink directly.
+  - `RemoteTunnels` forwards them over `tunnelcontrol` with new frames
+    (`ENABLE_PEER_UPLINK(local_pid) -> port`,
+    `SET_PEER_ENDPOINT(synth_pid, candidates)`, `FORGET_PEER(synth_pid)`),
+    in the same synchronous request/response style as the existing `PORT`
+    frame. The `Snapshot` re-sent on every (re)connect
+    (`src/tunnelcontrol.rs:103-136`) gains `peers` and `uplinks` — including
+    uplink port numbers, so a tunnels-process restart rebinds the same
+    uplink URL already registered on the peer (and the manager re-registers
+    if a number genuinely cannot be rebound). The snapshot already persists
+    through the lobby's saved state (`RemoteTunnels::save/restore`,
+    `src/tunnelcontrol.rs:312-319`); no database change is needed. Synthetic
+    participants already fit `START_MATCH`'s PID list, so recording via
+    `watch` is unchanged in both forms.
+  - Trust boundary: endpoint frames are only accepted on the authenticated
+    lobby↔tunnels control connection (already token-gated), and the manager
+    only sets endpoints parsed from authenticated peer gathering responses
+    for synthetic participants. An unreachable tunnels process makes uplink
+    allocation fail and shadow registration retry/log — local play continues
+    (the existing `PORT` behaviour).
 
 ### 5.4 Matchmaking changes (`src/matchmaking.rs`)
 
@@ -301,7 +326,11 @@ sign-ins re-presented. Verify both games see each other in friends lists and
 that an idle server opens no upstream connections.
 
 **Phase 3 — Tunnel peer endpoints** (§5.3) with loopback tests: two synthetic
-peers, uplink demux by source, recording via `watch`. No lobby mirroring yet.
+peers, uplink demux by source, recording via `watch`. Includes the
+`tunnelcontrol` extension (uplink allocation, peer endpoints, snapshot
+peers/uplinks) so the separate tunnels process works in v1, tested over a
+loopback control connection including reconnect resync and uplink-port
+rebinding. No lobby mirroring yet.
 
 **Phase 4 — Lobby mirroring both directions** (§5.4, §6): mirror-out
 create/update/launch/close, mirror-in discovery and participant sync,
@@ -318,7 +347,11 @@ directions; cross-server block; peer player leaving mid-lobby and host
 migration; server restart with peers present (purge/resync, no freeze);
 stand-in + peering together; patched (Back on Air) client unaffected and
 local-only; peer unreachable at startup and peer dying mid-session (local
-play continues, synthetics expire).
+play continues, synthetics expire); and the same peer race through the
+separate `tunnels` process — lobby restart mid-race (tunnels carry on,
+manager relogins and re-registers the same uplinks) and tunnels restart
+(snapshot resync rebinds the same uplink ports) — plus the in-process form
+as regression.
 
 ## 9. Risks and open questions
 
@@ -341,8 +374,13 @@ play continues, synthetics expire).
   tunnel to the race tunnel is a follow-up.
 - **Non-Revised peers:** persistent-account peers (e.g. another splitsecpclive
   instance) need shadow accounts provisioned there; v1 targets no-auth peers.
-  A separate tunnels process is unsupported in v1 (§4); extending
-  `tunnelcontrol` is a follow-up.
+- **Separate tunnels process (in v1 scope):** peer endpoints arrive over the
+  authenticated control channel and become UDP destinations (§5.3) — validate
+  them (synthetic PIDs only, bounded candidate counts, sane addresses; rate
+  buckets unchanged). Uplink port numbers must survive tunnels reconnects/
+  restarts via the snapshot, or shadows must re-register. Stand-in *peer*
+  stations (`fakestation.rs` synthesizes packets) remain in-process-only;
+  that limitation is unaffected.
 - **Duplicate names:** two different people with the same name on different
   servers appear as same-named distinct PIDs; name-based flows
   (`GetPID(name)`, add-by-name) resolve to the local account. Accepted in v1
