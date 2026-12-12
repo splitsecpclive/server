@@ -1475,6 +1475,14 @@ impl FakeStation {
                         "Stand-in: station mapping from PID {pid}: ours={a:#x} theirs={b:#x} third={third:#x}"
                     );
                 }
+                // Station 1 in the host's numbering is the lobby
+                // host: record it now, not only when its class-27
+                // arrives (deferred during a countdown, after our
+                // CONNECT to a guest) - the CONNECT station
+                // resolution needs the room host known by then.
+                if b == (CLASS_STATION << 22) | 1 {
+                    self.room_host_pid = Some(pid);
+                }
                 self.send_bundle(pid, &respond, now, out);
             }
             0x01 if message.get(1) == Some(&2) => {
