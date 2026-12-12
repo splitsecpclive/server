@@ -190,7 +190,9 @@ static int read_progress(Progress *out, int max) {
     int total = 0;
     float longest = 0;
     for (DWORD i = 0; i < n; i++) {
-        if (out[i].laps < 0) continue;
+        /* The total itself is readable even on sentinel slots
+           (all three read laps=-1, total=2 in one race), so take
+           it (and the timer) from every slot, sentinel or not. */
         if (out[i].total_laps > 0 && out[i].total_laps < 100) total = out[i].total_laps;
         if (isfinite(out[i].time) && out[i].time > longest && out[i].time < 100000.0f) longest = out[i].time;
     }
@@ -200,7 +202,8 @@ static int read_progress(Progress *out, int max) {
                race has not begun, so lap 0 is the true count
                (the standings header otherwise comes and goes
                with the local cLaps DEADBEEF value). */
-            if (longest == 0) out[i].laps = 0, out[i].total_laps = total;
+            if (longest == 0) out[i].laps = 0;
+            if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
             continue;
         }
         if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
@@ -818,6 +821,11 @@ static short g_model_link[MAX_NODES];
 static int model_link_open(int l);
 static Road g_roads;
 static short g_road_link[MAX_NODES];
+/* Whether the file's roads are this track's graph (the file is a
+   Downtown reconstruction): set when the game graph is (re)read.
+   On other tracks most links match nothing, and the map draws
+   the game's own graph instead of Downtown fragments. */
+static int g_roads_on_track;
 static int road_link_open(int l) {
     int k = g_road_link[l];
     return !g_track.from_game || (k >= 0 && g_track.drivable[k]);
@@ -1061,14 +1069,22 @@ static void read_track_graph(void) {
     g_track.n = n;
     g_track.links = m;
     g_track.from_game = 1;
-    if (remap)
+    if (remap) {
+        int matched = 0;
         for (int l = 0; l < g_roads.links; l++) {
             g_road_link[l] = -1;
             for (int k = 0; k < m && g_road_link[l] < 0; k++)
                 if (g_track.a[k] == g_roads.a[l] && g_track.b[k] == g_roads.b[l]) g_road_link[l] = (short)k;
             for (int k = 0; k < m && g_road_link[l] < 0; k++) /* driven the other way */
                 if (g_track.a[k] == g_roads.b[l] && g_track.b[k] == g_roads.a[l]) g_road_link[l] = (short)k;
+            if (g_road_link[l] >= 0) matched++;
         }
+        int on_track = g_roads.links && matched * 2 > g_roads.links;
+        if (on_track != g_roads_on_track || g_roads.links == 0)
+            say("model roads %s this track (%d/%d links matched)", on_track ? "match" : "do not match",
+                matched, g_roads.links);
+        g_roads_on_track = on_track;
+    }
     if (remap)
         for (int l = 0; l < g_model.links; l++) {
             const float *a = g_model.centre[g_model.a[l]], *b = g_model.centre[g_model.b[l]];
@@ -1270,7 +1286,14 @@ static void world_box(const View *v, const Car *c, float width, DWORD colour, DW
    overlap (junctions, node chains side by side) the edges inside the road
    are covered and only its outline shows; give twice the visible width. */
 static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int outline) {
-    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
+    /* The file's roads only where they are this track's graph;
+       elsewhere (a track with no reconstruction yet) the game's
+       own graph. Before the game graph is read, the file stands in. */
+    const Road *road = &g_track;
+    if (g_track.from_game) {
+        if (g_roads_on_track && g_roads.links) road = &g_roads;
+    } else if (g_roads.links) road = &g_roads;
+    else if (g_model.links) road = &g_model;
     for (int step = 0; step < 2; step++) {
         int pass = outline ? 1 - step : step;
         for (int l = 0; l < road->links; l++) {
@@ -1847,22 +1870,48 @@ static void build(float W, float H) {
        whole HUD (map, speedometer) on a parked stand-in while the
        real car drew as a pink "other player" (2026-12-12). The
        game camera rides on the local car, so take the candidate
-       nearest its eye, and stick to that slot for the race. */
+       nearest its eye — but lock that slot only once the pick is
+       confident (camera within ~12 m of it): grid/cinematic
+       cameras at GO can sit nearer a stand-in, and locking then
+       anchored the whole race on the wrong car (2026-12-12). A
+       candidate with live inputs (throttle/brake/steer) also
+       identifies ours, since remote cars carry none here. A
+       locked slot is dropped again if the camera leaves it far
+       behind while another candidate comes within reach. */
     static int you_slot = -1;
-    const Car *you = NULL;
-    for (int i = 0; i < count; i++)
-        if (cars[i].local && !cars[i].ai && cars[i].slot == you_slot) you = &cars[i];
-    if (!you) {
-        float best = 1e30f;
-        for (int i = 0; i < count; i++) {
-            if (!cars[i].local || cars[i].ai) continue;
-            if (!you) you = &cars[i];
-            if (has_camera) {
-                float dx = cars[i].pos[0] - cam[0][0], dy = cars[i].pos[1] - cam[0][1],
-                      dz = cars[i].pos[2] - cam[0][2], d = dx * dx + dy * dy + dz * dz;
-                if (d < best) best = d, you = &cars[i];
-            }
+    const Car *you = NULL, *sticky = NULL, *nearest = NULL, *active = NULL;
+    float sticky_d2 = 1e30f, near_d2 = 1e30f, act_d2 = 1e30f;
+    for (int i = 0; i < count; i++) {
+        Car *c = &cars[i];
+        if (!c->local || c->ai) continue;
+        if (!you) you = c;
+        float d2 = 1e30f;
+        if (has_camera) {
+            float dx = c->pos[0] - cam[0][0], dy = c->pos[1] - cam[0][1],
+                  dz = c->pos[2] - cam[0][2];
+            d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < near_d2) near_d2 = d2, nearest = c;
         }
+        if (c->accel > 0.02f || c->brake > 0.02f || fabsf(c->steer) > 0.02f) {
+            if (d2 < act_d2) act_d2 = d2, active = c;
+        }
+        if (c->slot == you_slot) sticky = c, sticky_d2 = d2;
+    }
+    /* Until the pick is confident, no car is shown as the player
+       at all: the HUD stays hidden rather than anchoring on a
+       stand-in (2026-12-12). Confidence: an earlier lock, an
+       input-active car near the camera, or the nearest car well
+       within camera reach. */
+    int confident = 0;
+    if (sticky && (!has_camera || sticky_d2 <= 625.0f || !nearest || near_d2 >= 144.0f)) {
+        you = sticky;
+        confident = 1;
+    } else if (active && act_d2 < 625.0f) {
+        you = active;
+        confident = 1;
+    } else if (nearest) {
+        you = nearest;
+        confident = near_d2 < 144.0f;
     }
     if (!race_running(you)) {
         you_slot = -1; /* next race re-picks at the grid */
@@ -1871,7 +1920,11 @@ static void build(float W, float H) {
            from overlay() (promptbar_drive). */
         return;
     }
-    if (you) you_slot = you->slot;
+    if (!confident || !you) return; /* not sure it is us: show nothing */
+    if (you->slot != you_slot) {
+        you_slot = you->slot;
+        say("local car: slot %d (%s)", you->slot, you->name);
+    }
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
     remember(you);
