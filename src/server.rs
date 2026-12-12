@@ -1625,7 +1625,13 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // is the older lobby-only listing pointed at the host.
     let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
     let mut fake_station: Option<(u32, String)> = None;
-    if let Ok(name) = std::env::var("SPLITSECPC_STANDIN") {
+    // The stand-in's name: SPLITSECPC_STANDIN_NAME, else the value of
+    // SPLITSECPC_STANDIN (a bare "1" there means the default name).
+    let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
+    if let Some(name) = standin_name {
         let name = if name == "1" {
             "Stand-in".to_string()
         } else {
@@ -1666,7 +1672,10 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         // is refused.
         notifications = true;
     } else if standin_peer {
-        log_error!("SPLITSECPC_STANDIN_PEER needs SPLITSECPC_STANDIN to name the stand-in");
+        log_error!(
+            "SPLITSECPC_STANDIN_PEER needs SPLITSECPC_STANDIN or SPLITSECPC_STANDIN_NAME \
+             to name the stand-in"
+        );
     }
     // With SPLITSECPC_TUNNELS, both tunnels run in their own process
     // (`splitsecpclive tunnels`), so that races outlive a restart of this one.

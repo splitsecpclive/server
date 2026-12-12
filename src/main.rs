@@ -75,6 +75,8 @@ Environment:
   SPLITSECPC_STANDIN   name for a fake third player in public lobbies;
                        with SPLITSECPC_STANDIN_PEER=1 it is a real station
                        the server answers for (needs its own account)
+  SPLITSECPC_STANDIN_NAME
+                       the stand-in's name, overriding SPLITSECPC_STANDIN
   SPLITSECPC_STANDIN_PEER
                        answer the stand-in as a peer station (needs
                        SPLITSECPC_STANDIN and the in-process race tunnel)";
