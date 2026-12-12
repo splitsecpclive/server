@@ -271,6 +271,9 @@ struct Peer {
     racing: bool,
     last_clock: Instant,
     last_cars: Instant,
+    /// When this peer was first seen; the clock counts from here until the
+    /// peer's own clock is adopted.
+    created: Instant,
 }
 
 impl Peer {
@@ -321,13 +324,18 @@ impl Peer {
             racing: false,
             last_clock: now,
             last_cars: now,
+            created: now,
         }
     }
 
     fn clock(&self, now: Instant) -> u32 {
         match self.clock_base {
             Some((value, at)) => value.wrapping_add(now.duration_since(at).as_millis() as u32),
-            None => 0,
+            // Until the peer's clock is adopted, count from when the peer
+            // was first seen (a real joiner's burst already carries a few
+            // hundred ms). Sending 0 would never establish clock sync:
+            // the host sends no clock of its own until it adopts ours.
+            None => now.duration_since(self.created).as_millis() as u32,
         }
     }
 
@@ -1034,8 +1042,9 @@ impl FakeStation {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.last_clock = now;
         }
-        for _ in 0..5 {
-            let packet = self.clock_packet(pid, now);
+        for i in 0..5 {
+            // Captured bursts step the clock by about 20 ms per packet.
+            let packet = self.clock_packet(pid, now + Duration::from_millis(20 * i));
             self.send_unreliable(pid, &packet, out);
         }
         let targets = {
