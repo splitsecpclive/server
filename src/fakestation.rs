@@ -3024,12 +3024,19 @@ impl FakeStation {
     }
 
     /// A station clock pulse: an RMC call on the SessionClock object
-    /// (target `0x04800003`). The method ID is fixed by the class
+    /// (target handle in this session's numbering). The method ID is fixed by the class
     /// registration (AdjustTime 11, SyncRequest 12, SyncResponse 13 —
     /// read from the retail executable's `_DOC_SessionClock` constructor,
     /// confirmed by captures); it does not vary by station. Only the
     /// Flags word's station bit and the Source station vary.
     fn clock_packet(&mut self, pid: u32, now: Instant) -> Vec<u8> {
+        // The SessionClock handle in this session's numbering (mid
+        // byte = our station - 1), as the peer addresses it: a
+        // hardcoded mid-0 handle made a real guest drop every clock
+        // packet (it retries SyncRequest every 20 ms for 30 s, then
+        // times out: the +30 s ack, missing row and load abort in
+        // combined lobbies, 2026-12-13).
+        let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
         let clock = peer.clock(now);
@@ -3038,9 +3045,7 @@ impl FakeStation {
         body.extend_from_slice(&peer.station_word().to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&peer.my_station.to_le_bytes());
-        body.push(3);
-        body.push(0);
-        body.extend_from_slice(&0x0480u16.to_le_bytes());
+        body.extend_from_slice(&target.to_le_bytes());
         body.extend_from_slice(&CLOCK_SYNC_REQUEST.to_le_bytes());
         body.extend_from_slice(&(clock as u64).to_le_bytes());
         netz_packet(0x0A, &body)
@@ -3049,6 +3054,7 @@ impl FakeStation {
     /// The reply to the peer's clock pulse (SyncResponse, method 13):
     /// the peer's clock echoed, our own clock, and zero.
     fn sync_response_packet(&mut self, pid: u32, echoed: u64, now: Instant) -> Vec<u8> {
+        let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
         let clock = peer.clock(now);
@@ -3057,9 +3063,7 @@ impl FakeStation {
         body.extend_from_slice(&peer.station_word().to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&peer.my_station.to_le_bytes());
-        body.push(3);
-        body.push(0);
-        body.extend_from_slice(&0x0480u16.to_le_bytes());
+        body.extend_from_slice(&target.to_le_bytes());
         body.extend_from_slice(&CLOCK_SYNC_RESPONSE.to_le_bytes());
         body.extend_from_slice(&echoed.to_le_bytes());
         body.extend_from_slice(&(clock as u64).to_le_bytes());
