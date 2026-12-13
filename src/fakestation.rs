@@ -396,18 +396,19 @@ fn encode_packet(
 /// stand-in at lobby 62 was 149 bytes with the host's own URL
 /// list as the tail). Built here with A = the guest, B = the
 /// host, third = us, and the tail cloned from the host's mapping
-/// to us, then wrapped as an *unreliable* DATA packet in the
-/// host->guest session (session byte and signature tapped from
-/// the host's own packets): reliability would consume a sequence
-/// number in the host's reliable stream and collide with its
-/// next real packet. A genuine three-station host sends this to
-/// the guest at join and the guest opens its session to the
-/// third station at once; our host never does (capture-mined
-/// 2026-12-13: no TYPE01-third in host->guest traffic ever), so
-/// the guest otherwise activates our session only ~30 s after
-/// the burst, near its countdown zero. Injecting it at seed
-/// time is the ack-gate experiment: success is the guest's SYN
-/// to us (and its FETCH ack of our burst) within seconds.
+/// to us, then wrapped as a *reliable* DATA packet in the
+/// host->guest session (session byte, signature and reliable
+/// sequence tapped from the host's own packets; the caller
+/// passes last tapped + 2, so the host's own next packet at
+/// last+1 is delivered first and ours buffers behind it - an
+/// unreliable first attempt at lobby 64 was simply ignored, no
+/// SYN followed, burst ack still +29.6 s). A genuine
+/// three-station host sends this to the guest at join; our host
+/// never does in normal numbering (capture-mined 2026-12-13: no
+/// TYPE01-third in host->guest traffic when the guest was
+/// numbered first), so the guest otherwise activates our
+/// session only near its countdown zero. Success is the guest's
+/// SYN to us (and its FETCH ack of our burst) within seconds.
 fn introduction_datagram(
     guest_station: u32,
     host_station: u32,
@@ -415,6 +416,7 @@ fn introduction_datagram(
     tail: &[u8],
     session: u8,
     signature: [u8; 4],
+    sequence: u16,
 ) -> Vec<u8> {
     let mut msg = vec![0x01, 0x01];
     msg.extend_from_slice(&guest_station.to_le_bytes());
@@ -425,10 +427,10 @@ fn introduction_datagram(
     let payload = netz_packet(0x01, &msg[1..]);
     encode_packet(
         DATA,
-        FLAG_HAS_SIZE,
+        FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
         session,
         signature,
-        0,
+        sequence,
         [0; 4],
         0,
         &payload,
@@ -542,6 +544,11 @@ struct Peer {
     /// TYPE01-third introduction (see `pending_introduction` on
     /// the station) must carry to land in the host->guest session.
     host_guest_session: Option<(u8, [u8; 4])>,
+    /// Last reliable DATA sequence tapped from the host->guest
+    /// session: the reliable stream the host writes toward this
+    /// peer. The injected TYPE01-third introduction rides it at
+    /// last+2 (see `introduction_datagram`).
+    host_guest_last_seq: Option<u16>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -685,6 +692,7 @@ impl Peer {
             clock_base: None,
             host_clock_base: None,
             host_guest_session: None,
+            host_guest_last_seq: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -908,6 +916,16 @@ impl FakeStation {
                     packet.session,
                     crate::hex(&packet.signature)
                 );
+            }
+            // Track the host's reliable sequence in this session
+            // (bare ACKs share DATA sequence numbers, so they do
+            // not count): the introduction injection rides two
+            // ahead of the last tapped sequence.
+            if packet.kind == DATA
+                && packet.flags & FLAG_RELIABLE != 0
+                && packet.flags & FLAG_ACK == 0
+            {
+                peer.host_guest_last_seq = Some(packet.sequence);
             }
             for m in netz_messages(&packet.payload).unwrap_or_default() {
                 if m.len() >= 25 && m[0] == 0x0A {
@@ -3690,16 +3708,18 @@ impl FakeStation {
                 .copied()
                 .find(|pid| Some(*pid) != host_pid);
             if let Some(guest_pid) = guest_pid {
-                let session = self
+                let tapped = self
                     .peers
                     .get(&guest_pid)
-                    .and_then(|peer| peer.host_guest_session);
-                if session.is_none() {
+                    .map(|peer| (peer.host_guest_session, peer.host_guest_last_seq));
+                let (session, last_seq) = tapped.unwrap_or_default();
+                if session.is_none() || last_seq.is_none() {
                     log_debug!(
-                        "Stand-in: TYPE01-third introduction pending but no tapped host->guest session for PID {guest_pid} yet"
+                        "Stand-in: TYPE01-third introduction pending but host->guest addressing/sequence for PID {guest_pid} not tapped yet"
                     );
                 }
-                if let Some((session, signature)) = session {
+                if let (Some((session, signature)), Some(last_seq)) = (session, last_seq) {
+                    let sequence = last_seq.wrapping_add(2);
                     let datagram = introduction_datagram(
                         guest_station,
                         host_station,
@@ -3707,9 +3727,10 @@ impl FakeStation {
                         &tail,
                         session,
                         signature,
+                        sequence,
                     );
                     log_info!(
-                        "Stand-in: injected TYPE01-third introduction toward PID {guest_pid} (guest station {guest_station:#x})"
+                        "Stand-in: injected TYPE01-third introduction toward PID {guest_pid} (guest station {guest_station:#x}, reliable seq {sequence})"
                     );
                     out.push((guest_pid, datagram));
                     self.introduction_sent = true;
@@ -4352,7 +4373,8 @@ mod tests {
         // The injected TYPE01-third: ver-01 JOIN_RESPONSE with
         // A = guest, B = host, third = us, the host's URL tail
         // cloned, in the tapped host->guest session addressing,
-        // unreliable so it consumes no reliable sequence number.
+        // reliable at the tapped stream's next-but-one sequence
+        // (an unreliable attempt was ignored by the guest).
         let mut tail = vec![3, 0, 0, 0, 9, 0];
         tail.extend_from_slice(b"fake-url\0");
         let datagram = introduction_datagram(
@@ -4362,13 +4384,15 @@ mod tests {
             &tail,
             166,
             [9, 8, 7, 6],
+            41,
         );
         let (packet, rest) = parse_packet(&datagram).expect("packet");
         assert!(rest.is_empty());
         assert_eq!(packet.kind, DATA);
         assert_eq!(packet.session, 166);
         assert_eq!(packet.signature, [9, 8, 7, 6]);
-        assert_eq!(packet.flags & FLAG_RELIABLE, 0);
+        assert_ne!(packet.flags & FLAG_RELIABLE, 0);
+        assert_eq!(packet.sequence, 41);
         let msgs = netz_messages(&packet.payload).expect("messages");
         assert_eq!(msgs.len(), 1);
         let m = &msgs[0];
@@ -4402,6 +4426,20 @@ mod tests {
             fake.peers[&1005].host_guest_session,
             Some((166, [9, 8, 7, 6]))
         );
+        // An unreliable packet records no reliable sequence.
+        assert_eq!(fake.peers[&1005].host_guest_last_seq, None);
+        let reliable = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            166,
+            [9, 8, 7, 6],
+            9,
+            [0; 4],
+            0,
+            &payload,
+        );
+        fake.note_host_guest_clock(1000, 1005, &reliable, Instant::now());
+        assert_eq!(fake.peers[&1005].host_guest_last_seq, Some(9));
     }
 
     #[test]
