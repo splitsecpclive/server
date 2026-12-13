@@ -2621,6 +2621,12 @@ impl FakeStation {
                         // so hand the slot to the AI (see `ai_slot`).
                         self.send_ai_slot_flip(pid, now, out);
                     }
+                    if value == 7 || value == 8 {
+                        // Placed: a real guest waits for every car's
+                        // placed event before stepping to 8 (see
+                        // `send_placed_event`).
+                        self.send_placed_event(pid, now, out);
+                    }
                     if value == 9 {
                         // After the echo above: quit the race
                         // (peer state 2, stay in the room - see
@@ -3061,6 +3067,38 @@ impl FakeStation {
     /// owner's car updates go out (match 268), not on the host's
     /// copy. Sent from the owner bundle onward (`tick`), and in a
     /// burst at race load before the quit (`start_race`).
+    /// The car-state placed event (kind `0x67`, state 3) for our
+    /// slot, cloned from captures (match 346: header word
+    /// `04 10 00 00`, sender station handle, our cDOMessages
+    /// (class 23) handle as target, method 15). A real guest does
+    /// not step from peer state 7 to 8 (countdown) until every
+    /// car's placed event has arrived; the host sends its own and
+    /// its AI cars', but our slot stays human host-side (the flip
+    /// does not register there), so with no placed event from us
+    /// the guest stalled ~5 s at 7 and the load aborted 8 -> 12
+    /// (lobbies 36-38, 2026-12-13). Car index is our station
+    /// number minus one, as in the captures (host car 0, ours 2).
+    fn send_placed_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let station = self.station_of(pid);
+        let car_index = (station & 0xFF).saturating_sub(1);
+        let (counter, clock) = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            (peer.next_counter(), peer.clock(now))
+        };
+        let mut m = vec![0x0a];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&[0x04, 0x10, 0, 0]);
+        m.extend_from_slice(&station.to_le_bytes());
+        m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
+        m.extend_from_slice(&15u16.to_le_bytes());
+        m.push(0x67);
+        m.extend_from_slice(&12u16.to_le_bytes());
+        m.extend_from_slice(&car_index.to_le_bytes());
+        m.extend_from_slice(&3u32.to_le_bytes());
+        m.extend_from_slice(&clock.to_le_bytes());
+        self.send_bundle(pid, &[m], now, out);
+    }
+
     fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let (car, state) = {
             let peer = &self.peers[&pid];

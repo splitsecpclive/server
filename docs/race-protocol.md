@@ -423,9 +423,9 @@ by their vtables, `game-internals.md`) hold these handles:
 | 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
 | 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |
 | 27 | `0x06C00007` | `cATVNetDORoomState`, one, the host's | `0x02`, 103 bytes: the AI seed, every slot's object handles, a `deadbeef` marker and a counter (below) |
-| 28 | `0x0700xxxx` | `cATVNetDOPeerGameState`, one per game | `0x02`, 7 bytes: one byte that counts up (3, 4, 6, 7 seen) |
+| 28 | `0x0700xxxx` | `cATVNetDOPeerGameState`, one per game | `0x02`, 7 bytes: one byte that counts up (2, 3, 4, 6, 7, 8, 9, 10, 11 seen; 12 at a load abort, below) |
 | 29 | `0x0740xxxx` | `cATVNetDOPlayerUpdater`, one per car | `0x02`, 29 bytes: the car update above |
-| 30 | `0x0780xxxx` | `cATVNetDOPhysicsObjectUpdater`, one in a race | none seen |
+| 30 | `0x0780xxxx` | `cATVNetDOPhysicsObjectUpdater`, one in a race | 27-byte create at race setup (host, peer state 3) |
 | 31 | `0x07C0xxxx` | `cATVNetDONemesisTruckUpdater`, eight in a Race-mode race | listed in the room state |
 | 33 | `0x0840xxxx` | `cATVNetDOGameModeUpdater`, one per car | `0x02`, 22 bytes: below |
 
@@ -652,8 +652,12 @@ NetZ farewell message was seen.
 
 Peer state (`cATVNetDSPeerStateData`, one byte, **Confirmed** values;
 meaning **Likely**): 2 lobby, 3 race setup, 4 setup, 6 setup, 7 ready,
-8 countdown, 9 racing, 10 finishing, 11 results counted, back to 2. The
-host steps first each time by a few tens of milliseconds.
+8 countdown, 9 racing, 10 finishing, 11 results counted, back to 2. 12
+is **Likely** aborted/disconnected: seen only when a load gather times
+out (both real peers step 8 -> 12 and return to the main menu with
+`network connection lost` - three-station combined tests, lobbies 36-38,
+2026-12-13). 0, 1 and 5 have not been seen on the wire. The host steps
+first each time by a few tens of milliseconds.
 
 ### What a stand-in station must do
 
@@ -676,7 +680,10 @@ listing), it must, per real station:
   once the host has finalized its slot (the long car create and the
   host's slot broadcast) and peer state 4 has been echoed, send the
   owner's bundle of step 8 in its own handles, with fresh handle
-  indices each race in the lobby. Echoing the host's handles back
+  indices each race in the lobby. At peer states 7 and 8 it also sends its
+  car-state placed event (kind `0x67`, state 3) for its slot: a real guest
+  waits for every car's placed event before stepping to 8, and without ours
+  the load gather aborts 8 -> 12 (lobbies 36-38). Echoing the host's handles back
   loops the host's setup until its timeout. At race end echo each
   host slot update twice with the local byte clear (step 12) as well
   as acking the migrations: without the echoes the next race's setup
