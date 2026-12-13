@@ -664,14 +664,6 @@ impl Peer {
     fn my_index(&self) -> u32 {
         (self.my_station & 0xFF).saturating_sub(1)
     }
-
-    fn station_word(&self) -> u16 {
-        match self.my_station & 0xFF {
-            1 => 0x083C,
-            2 => 0x043C,
-            _ => 0x023C,
-        }
-    }
 }
 
 pub struct FakeStation {
@@ -3082,8 +3074,10 @@ impl FakeStation {
     /// (target handle in this session's numbering). The method ID is fixed by the class
     /// registration (AdjustTime 11, SyncRequest 12, SyncResponse 13 —
     /// read from the retail executable's `_DOC_SessionClock` constructor,
-    /// confirmed by captures); it does not vary by station. Only the
-    /// Flags word's station bit and the Source station vary.
+    /// confirmed by captures); it does not vary by station. The
+    /// Flags word is fixed per method (0x043C request, 0x083C
+    /// response in all captures, both stations); only the Source
+    /// station varies.
     fn clock_packet(&mut self, pid: u32, now: Instant) -> Vec<u8> {
         // The SessionClock handle in this session's numbering (mid
         // byte = our station - 1), as the peer addresses it: a
@@ -3097,7 +3091,7 @@ impl FakeStation {
         let clock = peer.clock(now);
         let mut body = Vec::new();
         body.extend_from_slice(&counter.to_le_bytes());
-        body.extend_from_slice(&peer.station_word().to_le_bytes());
+        body.extend_from_slice(&0x043Cu16.to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&peer.my_station.to_le_bytes());
         body.extend_from_slice(&target.to_le_bytes());
@@ -3115,7 +3109,7 @@ impl FakeStation {
         let clock = peer.clock(now);
         let mut body = Vec::new();
         body.extend_from_slice(&counter.to_le_bytes());
-        body.extend_from_slice(&peer.station_word().to_le_bytes());
+        body.extend_from_slice(&0x083Cu16.to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&peer.my_station.to_le_bytes());
         body.extend_from_slice(&target.to_le_bytes());

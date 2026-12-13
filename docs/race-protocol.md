@@ -129,7 +129,7 @@ clock settles only when every station's pulses are answered. Body
 | Bytes | Field |
 |---|---|
 | 2 | RMC counter, counting up per sender |
-| 4 | Flags: `0x3c` plus one bit per station slot counting down from bit 11 (`0x083c` for slot 0, `0x043c` for slot 1 — **Likely**; a third slot's bit is extrapolated) |
+| 4 | Flags: `0x3c` base plus a method bit: `0x043c` on SyncRequest, `0x083c` on SyncResponse, in every capture from both stations (38k samples, 2026-12-13) |
 | 4 | Source station handle |
 | 4 | Target object `0x04800003` (the SessionClock object) |
 | 2 | Method ID: 12 SyncRequest, 13 SyncResponse (11 AdjustTime, never seen between games) |
