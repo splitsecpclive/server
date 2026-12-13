@@ -470,6 +470,10 @@ struct Peer {
     /// every established IDGenerator (class 5) object has been answered.
     kind0_answers_sent: usize,
     kind0_from_peer_done: bool,
+    /// The joining guest's slot (class 26) create has arrived -
+    /// possibly in the same bundle as its kind-0 events, before
+    /// the flush below sets `kind0_from_peer_done`.
+    guest_slot_seen: bool,
     /// UPD+RESP answers queued during one inbound bundle, flushed
     /// as a single bundle when the bundle ends (as the host's
     /// answer bundle goes out).
@@ -598,6 +602,7 @@ impl Peer {
             established_cls5: Vec::new(),
             kind0_answers_sent: 0,
             kind0_from_peer_done: false,
+            guest_slot_seen: false,
             pending_answers: Vec::new(),
             peer_state: 0,
             clock_base: None,
@@ -1358,6 +1363,7 @@ impl FakeStation {
         }
         // Kind-0 answers queued by `on_kind0_event` go out as one
         // bundle when the inbound bundle ends, as the host's do.
+        let mut guest_slot_now = false;
         let pending = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             let pending = std::mem::take(&mut peer.pending_answers);
@@ -1367,6 +1373,7 @@ impl FakeStation {
                 && !peer.kind0_from_peer_done
             {
                 peer.kind0_from_peer_done = true;
+                guest_slot_now = peer.guest_slot_seen && !peer.creates_sent;
                 log_info!(
                     "Stand-in: answered {} kind-0 events from PID {pid}; waiting for its objects",
                     peer.kind0_answers_sent
@@ -1376,6 +1383,16 @@ impl FakeStation {
         };
         if !pending.is_empty() {
             self.send_bundle(pid, &pending, now, out);
+        }
+        if guest_slot_now {
+            // The guest's slot create rode in the same bundle as
+            // its kind-0 events, before the flush set
+            // `kind0_from_peer_done`, so `on_create` could not
+            // trigger yet (lobby 32).
+            log_info!(
+                "Stand-in: PID {pid}'s slot arrived with its kind-0 events; sending our objects"
+            );
+            self.send_own_objects(pid, now, out);
         }
     }
 
@@ -1453,17 +1470,16 @@ impl FakeStation {
                     ack.extend_from_slice(&b.to_le_bytes());
                     ack.extend_from_slice(&a.to_le_bytes());
                     respond.push(ack);
-                    // Both class-0 creates in this bundle carry
-                    // handle index 1, and a real joiner outcomes
-                    // each by that index (capture 235403: OUTCOME
-                    // 1, OUTCOME 1). A running counter (1, 2) was
-                    // tolerated by a PC host but left a ThinkPad
-                    // host parked after its Station create, the
-                    // rest of its lobby objects unsent (lobbies
-                    // 30/31, 2026-12-13).
-                    for _ in 0..2 {
-                        respond.push(vec![0x08, 1, 0, 1, 0, 6, 0]);
-                    }
+                    // The two class-0 creates that follow in this
+                    // bundle are outcomed by handle index in
+                    // `on_create`, as a real joiner does (capture
+                    // 235403: OUTCOME 1, OUTCOME 1 for index-1
+                    // handles). Outcomes by any other counter
+                    // leave the host parked after its Station
+                    // create - a third station's class-0 handles
+                    // carry a higher index (17 in lobby 32), so
+                    // the index must come from the handles
+                    // themselves (lobbies 30-32, 2026-12-13).
                 }
                 if third != 0 && third != a {
                     self.third_station = Some(third);
@@ -1569,6 +1585,12 @@ impl FakeStation {
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.objects.insert(handle, (class, master));
+            if class == CLASS_ROOT_DO && matches!(subtype, 1 | 3) && peer.peer_state < 3 {
+                // Join phase: outcome each class-0 registration
+                // by its handle index, as a real joiner does (see
+                // the TYPE01 arm).
+                ack_counter = Some((handle & 0xFF) as u16);
+            }
             if subtype == 1 && class == CLASS_ROOT_DO && peer.peer_state >= 3 {
                 // The host's subtype-1 migration registrations at
                 // its gather step (peer state 6 to 7): a real guest
@@ -1610,12 +1632,16 @@ impl FakeStation {
             // kind-0 events: our own objects follow now, as the
             // host's slot objects follow a joiner's creates in a
             // captured exchange (host line 33 after guest line 31).
-            if class == CLASS_PLAYER_DO_HANDLES
-                && peer.established_sent
-                && peer.kind0_from_peer_done
-                && !peer.creates_sent
-            {
-                guest_slot_now = true;
+            if class == CLASS_PLAYER_DO_HANDLES && peer.established_sent {
+                // Recorded even before the kind-0 answers flush
+                // sets `kind0_from_peer_done` (the guest's slot
+                // create can ride in the same bundle as its
+                // kind-0 events, lobby 32): the flush then sends
+                // our objects.
+                peer.guest_slot_seen = true;
+                if peer.kind0_from_peer_done && !peer.creates_sent {
+                    guest_slot_now = true;
+                }
             }
             // The room-state seed (lobby-open stamp, stream offset 0)
             // and the game-setup difficulty (first stream byte) ride
