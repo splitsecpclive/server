@@ -3205,11 +3205,15 @@ impl FakeStation {
             // (peer state 6) and while racing, so the car is
             // already under the track before the race loads and
             // stays there; `start_race` quits the session at
-            // peer state 9. Skipped when the slot is handed to
-            // the AI (`ai_slot`), so any takeover is the host's.
+            // peer state 9. In AI mode (`ai_slot`) they are
+            // skipped until peer state 7: a real guest waits for
+            // every car's placed updates before stepping to 8,
+            // and with none coming from us it stalled at 7 until
+            // the host's load gather aborted (lobbies 36/37,
+            // both games "network connection lost" at 8 -> 12).
             let cars_due = {
                 let peer = &self.peers[&pid];
-                !self.ai_slot
+                (!self.ai_slot || peer.peer_state >= 7)
                     && (peer.racing || peer.own_setup_sent)
                     && peer.own_car != 0
                     && now.duration_since(peer.last_cars) >= CARS_EVERY
