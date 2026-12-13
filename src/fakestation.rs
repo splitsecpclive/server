@@ -479,6 +479,11 @@ struct Peer {
     /// answer bundle goes out).
     pending_answers: Vec<Vec<u8>>,
     peer_state: u8,
+    /// A non-host peer's clock base, re-adopted from its latest
+    /// SyncRequest (see the adoption in `on_netz`): toward a guest
+    /// we present its own frame, continuously, so load pauses in
+    /// its clock cannot drift ours ahead of it.
+    clock_base: Option<(u32, Instant)>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -619,6 +624,7 @@ impl Peer {
             guest_slot_seen: false,
             pending_answers: Vec::new(),
             peer_state: 0,
+            clock_base: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -645,6 +651,17 @@ impl Peer {
             last_clock: now,
             last_cars: now,
             created: now,
+        }
+    }
+
+    /// This peer's clock (the guest frame, continuously adopted
+    /// from its SyncRequests - see `on_netz`): counted at wall rate
+    /// from the last adopted value, or from when the peer was first
+    /// seen until the first adoption.
+    fn clock(&self, now: Instant) -> u32 {
+        match self.clock_base {
+            Some((value, at)) => value.wrapping_add(now.duration_since(at).as_millis() as u32),
+            None => now.duration_since(self.created).as_millis() as u32,
         }
     }
 
@@ -716,18 +733,14 @@ pub struct FakeStation {
     /// When this station was created (or last cleared): the fallback
     /// clock epoch before the host's clock is adopted.
     created: Instant,
-    /// The single station clock, adopted once from the room host's
-    /// first SyncRequest and used toward every peer. Per-peer
-    /// adoption let the guest's pooled clock-offset estimate be
-    /// poisoned by our guest-frame answers (its offset toward us
-    /// differed from its offset toward the host by tens of
-    /// seconds, freezing its elimination timer at 0 in lobby 43:
-    /// our mirrored stage-1 expiry, in a frame adopted from the
-    /// guest long before and counted at wall rate through its
-    /// load pauses, was already past when it arrived). One
-    /// host-frame clock makes our answers to the guest consistent
-    /// with the host session's, which is the frame its timer
-    /// events come in. Reset by `clear_peers`.
+    /// The station clock toward the room host, adopted once from
+    /// its first SyncRequest. (Toward a guest we present the
+    /// guest's own continuously adopted clock instead: the host
+    /// keeps a separate clock epoch per session, so this adopted
+    /// value is the host->fake session's frame, ~13 s off its
+    /// host->guest frame - presenting it to the guest jumped its
+    /// pooled clock back 13 s and aborted its load, lobby 44.
+    /// Reset by `clear_peers`.)
     clock_base: Option<(u32, Instant)>,
 }
 
@@ -760,6 +773,23 @@ impl FakeStation {
         match self.clock_base {
             Some((value, at)) => value.wrapping_add(now.duration_since(at).as_millis() as u32),
             None => now.duration_since(self.created).as_millis() as u32,
+        }
+    }
+
+    /// The clock presented toward a peer: the adopted host clock
+    /// toward the room host, the peer's own continuously adopted
+    /// clock toward a guest. The host keeps a separate clock epoch
+    /// per session, so the host clock adopted on our host session
+    /// is ~13 s off the host's clock in its guest session (lobby
+    /// 44: the guest's clock jumped back 13 s as our pulses pooled,
+    /// then aborted); toward the guest only its own frame is safe,
+    /// and continuous adoption keeps it from drifting through its
+    /// load pauses (lobby 43's frozen elimination timer).
+    fn clock_for(&self, pid: u32, now: Instant) -> u32 {
+        if self.room_host_pid == Some(pid) || self.host_pid == Some(pid) {
+            self.station_clock(now)
+        } else {
+            self.peers[&pid].clock(now)
         }
     }
 
@@ -1406,23 +1436,29 @@ impl FakeStation {
                         if station != 0 && station != MY_STATION && station != peer.my_station {
                             peer.peer_station = station;
                         }
-                        // Adopt the room host's clock once, from its
-                        // first SyncRequest, as the single station
-                        // clock toward every peer (see `clock_base`).
-                        // Per-peer adoption (replaced 2026-12-13)
-                        // answered the guest in a frame adopted
-                        // from the guest itself long before and
-                        // counted at wall rate through its load
-                        // pauses, so its pooled offset estimate was
-                        // poisoned by tens of seconds and its
-                        // elimination timer froze at 0 (lobby 43).
-                        // Re-adopting on every pulse also jumped
-                        // our clock mid-session (lobby 10 era).
-                        if method == CLOCK_SYNC_REQUEST
-                            && self.clock_base.is_none()
-                            && (self.room_host_pid == Some(pid) || self.host_pid == Some(pid))
-                        {
-                            self.clock_base = Some((clock, now));
+                        // Clock adoption by role. Toward the room
+                        // host: adopt its clock once, from its first
+                        // SyncRequest, as the station clock (re-
+                        // adopting on every pulse jumped our clock
+                        // mid-session, lobby 10 era). Toward a guest:
+                        // adopt the guest's clock on EVERY
+                        // SyncRequest, so toward it we always present
+                        // its current frame (offset ~0) - adopting
+                        // once and counting at wall rate drifted
+                        // tens of seconds ahead through its load
+                        // pauses and froze its elimination timer at
+                        // 0 (lobby 43), while presenting the host's
+                        // adopted clock instead used the wrong
+                        // per-session epoch and jumped its clock
+                        // back 13 s (lobby 44).
+                        if method == CLOCK_SYNC_REQUEST {
+                            if self.room_host_pid == Some(pid) || self.host_pid == Some(pid) {
+                                if self.clock_base.is_none() {
+                                    self.clock_base = Some((clock, now));
+                                }
+                            } else {
+                                peer.clock_base = Some((clock, now));
+                            }
                         }
                         if method == CLOCK_SYNC_REQUEST {
                             let packet = self.sync_response_packet(pid, echoed, now);
@@ -2688,10 +2724,15 @@ impl FakeStation {
     /// 1 s after peer state 4 so the host's batch has finished;
     /// or the host created our slot objects a little while ago
     /// (200 ms grace so a finalize step, when it comes, still goes
-    /// first); or this peer is an established guest, 1 s after its
-    /// peer-state-4 echo - no host creates ever arrive on a guest
-    /// session to trigger it, and without our bundle the guest
-    /// waits at 4 while the host's gather resets (lobby 35).
+    /// first); or 1 s after this peer's peer-state-4 echo, for
+    /// any peer - no host creates ever arrive on a guest session
+    /// to trigger it, and without our bundle the guest waits at 4
+    /// while the host's gather resets (lobby 35). This fallback
+    /// used to require the peer to be marked established (or a
+    /// rematch), but that flag is lost if the peer's record is
+    /// replaced mid-session, and lobby 44's guest bundle then
+    /// never sent at all (gather abort 8 -> 12): the 1 s delay
+    /// alone keeps the host's batch safe on race 1 too.
     /// `tick` calls this too, for the delayed trigger.
     fn maybe_send_own_setup(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let ready = {
@@ -2699,10 +2740,9 @@ impl FakeStation {
             !peer.own_setup_sent
                 && (4..=6).contains(&peer.peer_state)
                 && (peer.slot_finalized
-                    || ((peer.own_car != 0 || peer.established_sent)
-                        && peer
-                            .setup4_at
-                            .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1)))
+                    || peer
+                        .setup4_at
+                        .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1))
                     || (peer.host_slot_objects
                         && peer.slot_objects_at.is_some_and(|at| {
                             now.duration_since(at) >= Duration::from_millis(200)
@@ -2863,31 +2903,30 @@ impl FakeStation {
                     if value == 9 {
                         // Kind-0x69 stage-1 toward a guest, AFTER
                         // the host's stage-1 (sent at its load in
-                        // the host frame). Ours carries the single
-                        // station clock, adopted from the host's
-                        // first SyncRequest, so it is the same frame
-                        // as the host's event (and as the offset the
-                        // guest measures from our SyncResponses):
-                        // the guest's timer subtracts its synced
-                        // clock from the stage expiry, and a
-                        // consistent frame makes the remaining time
-                        // agree with the host's. The earlier
-                        // guest-frame mirror (peer clock adopted
-                        // from the guest) froze its timer at 0 in
-                        // lobby 43. Ours goes last; the stage-2
-                        // mirror is scheduled behind the host's own
-                        // phase boundary (`tick`). The session
-                        // stays up (we quit by peer-state, not
-                        // disconnect), so the guest receives it.
+                        // the host->guest session's frame). Ours
+                        // carries the guest's own current clock
+                        // (continuously adopted, see `on_netz`): the
+                        // stage expiry is then guest-now + 60 s in
+                        // the frame the guest subtracts in, so its
+                        // timer starts at 60. (Adopt-once guest
+                        // framing drifted through load pauses and
+                        // froze it at 0, lobby 43; the host-frame
+                        // adopted clock used the wrong per-session
+                        // epoch and jumped it back 13 s, lobby 44.)
+                        // Ours goes last; the stage-2 mirror is
+                        // scheduled behind the host's own phase
+                        // boundary (`tick`). The session stays up
+                        // (we quit by peer-state, not disconnect),
+                        // so the guest receives it.
                         if self.room_host_pid != Some(pid) {
-                            let station_clock = self.station_clock(now);
+                            let guest_clock = self.peers[&pid].clock(now);
                             let clock = {
                                 let peer = self.peers.get_mut(&pid).expect("peer");
                                 if peer.kind69_sent {
                                     None
                                 } else {
                                     peer.kind69_sent = true;
-                                    Some(station_clock)
+                                    Some(guest_clock)
                                 }
                             };
                             if let Some(clock) = clock {
@@ -3275,7 +3314,7 @@ impl FakeStation {
         // times out: the +30 s ack, missing row and load abort in
         // combined lobbies, 2026-12-13).
         let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
-        let clock = self.station_clock(now);
+        let clock = self.clock_for(pid, now);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
         let mut body = Vec::new();
@@ -3293,7 +3332,7 @@ impl FakeStation {
     /// the peer's clock echoed, our own clock, and zero.
     fn sync_response_packet(&mut self, pid: u32, echoed: u64, now: Instant) -> Vec<u8> {
         let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
-        let clock = self.station_clock(now);
+        let clock = self.clock_for(pid, now);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
         let mut body = Vec::new();
@@ -3356,7 +3395,7 @@ impl FakeStation {
     fn send_placed_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
         let car_index = (station & 0xFF).saturating_sub(1);
-        let clock = self.station_clock(now);
+        let clock = self.clock_for(pid, now);
         let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.next_counter()
@@ -3440,7 +3479,7 @@ impl FakeStation {
             }
             (
                 peer.own_car,
-                Self::parked_state(peer, self.station_clock(now)),
+                Self::parked_state(peer, self.clock_for(pid, now)),
             )
         };
         let payload = bundle(&[self.update_message(car, 1, &state)]);
@@ -3993,6 +4032,45 @@ mod tests {
             fake.station_clock(t0 + Duration::from_secs(4)),
             123_456 + 4_000
         );
+    }
+
+    #[test]
+    fn guest_clock_readopts_on_every_pulse() {
+        // Toward a guest we present its own frame, re-adopted on
+        // every SyncRequest, so a pause in its clock (wall time
+        // passing during loading while its clock stands still)
+        // cannot drift ours ahead of it (lobby 43 frozen timer),
+        // and the host session's separate epoch never leaks in
+        // (lobby 44's -13 s jump).
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        fake.want_peer(1005, None, String::new());
+        let t0 = Instant::now();
+        let sync_request = |clock: u64| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&0x043Cu16.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&0x00C0_0002u32.to_le_bytes());
+            body.extend_from_slice(&0x0480_0003u32.to_le_bytes());
+            body.extend_from_slice(&CLOCK_SYNC_REQUEST.to_le_bytes());
+            body.extend_from_slice(&clock.to_le_bytes());
+            netz_packet(0x0A, &body)
+        };
+        let mut out = Vec::new();
+        fake.on_netz(1005, sync_request(500_000), t0, &mut out);
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(2)), 502_000);
+        // 10 s of wall time pass (loading) while the guest clock
+        // advances only 5 s; re-adoption keeps us with it.
+        fake.on_netz(
+            1005,
+            sync_request(505_000),
+            t0 + Duration::from_secs(10),
+            &mut out,
+        );
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(12)), 507_000);
+        let packet = fake.clock_packet(1005, t0 + Duration::from_secs(12));
+        assert_eq!(u64_at(&packet, 21), Some(507_000));
     }
 
     #[test]
