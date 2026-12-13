@@ -515,6 +515,12 @@ struct Peer {
     /// guest both at load (captured 2026-12-13), and without them
     /// the guest's load gather aborts its fake slot 8 -> 12.
     load_events_sent: bool,
+    /// Kind-0x69 stage-1 event sent toward a guest in this attempt
+    /// (at peer state 9, after the host's own stage-1 - see the
+    /// state-9 handling), and the stage-2 mirror scheduled behind
+    /// it: `(guest-frame stage clock, send-at instant)`.
+    kind69_sent: bool,
+    kind69_stage2: Option<(u32, Instant)>,
     /// Delayed slot updates toward a guest: the owner bundle's
     /// creates go out first and the slot/peer-state updates
     /// 500 ms later, with slot-only repeats behind them (see
@@ -625,6 +631,8 @@ impl Peer {
             setup4_at: None,
             own_setup_sent: false,
             load_events_sent: false,
+            kind69_sent: false,
+            kind69_stage2: None,
             pending_slot_upd: Vec::new(),
             last_own_setup_at: None,
             own_idx33: 1,
@@ -1380,7 +1388,20 @@ impl FakeStation {
                         if station != 0 && station != MY_STATION && station != peer.my_station {
                             peer.peer_station = station;
                         }
-                        peer.clock_base = Some((clock, now));
+                        // Adopt the peer's clock once, from its first
+                        // SyncRequest, then count at wall rate from
+                        // there. Re-adopting on every pulse - and on
+                        // SyncResponse echoes of our own clock -
+                        // jumped our clock mid-session (the guest
+                        // activates its session ~30 s in with a
+                        // differently-based clock, and every later
+                        // pulse re-based ours again), which skewed
+                        // the clock values in the events we mirror
+                        // to it. A real station keeps its own epoch;
+                        // sync is by measured offset, not adoption.
+                        if method == CLOCK_SYNC_REQUEST && peer.clock_base.is_none() {
+                            peer.clock_base = Some((clock, now));
+                        }
                         if method == CLOCK_SYNC_REQUEST {
                             let packet = self.sync_response_packet(pid, echoed, now);
                             self.send_unreliable(pid, &packet, out);
@@ -2697,6 +2718,8 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
+                        peer.kind69_sent = false;
+                        peer.kind69_stage2 = None;
                         peer.pending_slot_upd.clear();
                         peer.own_gamemode = 0;
                         peer.host_copy_handles.clear();
@@ -2723,6 +2746,8 @@ impl FakeStation {
                         peer.setup4_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
+                        peer.kind69_sent = false;
+                        peer.kind69_stage2 = None;
                         peer.pending_slot_upd.clear();
                         peer.host_copy_handles.clear();
                         peer.racing = false;
@@ -2744,7 +2769,10 @@ impl FakeStation {
                     // both for our car at peer state 7, before it
                     // steps to 8: without them its load gather
                     // aborts 8 -> 12 (lobbies 19/21). The host gets
-                    // neither: it places our car itself.
+                    // neither: it places our car itself. The
+                    // kind-0x69 timer event is NOT sent here: it
+                    // goes at peer state 9 (below), after the host's
+                    // own stage-1, for clock-frame reasons.
                     if value == 7 && self.room_host_pid != Some(pid) {
                         let send = {
                             let peer = self.peers.get_mut(&pid).expect("peer");
@@ -2755,7 +2783,6 @@ impl FakeStation {
                         if send {
                             self.send_race_progress_event(pid, now, out);
                             self.send_placed_event(pid, now, out);
-                            self.send_kind69_event(pid, now, out);
                         }
                     }
                     // Not handing the slot to the AI at peer state 7
@@ -2766,6 +2793,40 @@ impl FakeStation {
                     // from the host's and it aborted 8 -> 12 at load
                     // (lobby 6, 2026-12-13).
                     if value == 9 {
+                        // Kind-0x69 stage-1 toward a guest, in the
+                        // guest's own clock frame and AFTER the
+                        // host's stage-1 (host frame, sent at its
+                        // load): the guest's elimination timer
+                        // derives its remaining time from the stage
+                        // clock subtracted in its own frame, so the
+                        // host-frame event alone leaves it offset by
+                        // the host/guest clock-epoch gap (3-5 s,
+                        // fluctuating with sync corrections -
+                        // lobbies 35-39). Ours goes last; the
+                        // stage-2 mirror is scheduled behind the
+                        // host's own phase boundary (`tick`). The
+                        // session stays up (we quit by peer-state,
+                        // not disconnect), so the guest receives it.
+                        if self.room_host_pid != Some(pid) {
+                            let clock = {
+                                let peer = self.peers.get_mut(&pid).expect("peer");
+                                if peer.kind69_sent {
+                                    None
+                                } else {
+                                    peer.kind69_sent = true;
+                                    Some(peer.clock(now))
+                                }
+                            };
+                            if let Some(clock) = clock {
+                                self.send_kind69_event(pid, clock, 60_000, now, out);
+                                if let Some(peer) = self.peers.get_mut(&pid) {
+                                    peer.kind69_stage2 = Some((
+                                        clock.wrapping_add(60_000),
+                                        now + Duration::from_millis(60_250),
+                                    ));
+                                }
+                            }
+                        }
                         // After the echo above: quit the race
                         // (peer state 2, stay in the room - see
                         // `start_race`). The echo bundle above
@@ -3261,16 +3322,26 @@ impl FakeStation {
         self.send_bundle(pid, &[m], now, out);
     }
 
-    /// The host's kind-0x69 countdown/timer event, stage 1 (36
-    /// bytes, captured 2026-12-13: header word `04 10 00 00`,
-    /// sender station, sender cDOMessages handle, method 15,
-    /// body length 16, body `[0][clock][60000][-1]`), sent
-    /// toward a guest at peer state 7 after the placed burst.
-    fn send_kind69_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+    /// The host's kind-0x69 countdown/timer event (36 bytes,
+    /// captured 2026-12-13: header word `04 10 00 00`, sender
+    /// station, sender cDOMessages handle, method 15, body length
+    /// 16, body `[0][clock][duration][-1]`; stage 1 duration
+    /// 60000, stage 2 = 20000 at stage-1 clock + 60000). Toward a
+    /// guest we send it in the guest's clock frame (see the
+    /// peer-state-9 handling), stage 1 at load and stage 2
+    /// scheduled 250 ms behind the host's phase boundary.
+    fn send_kind69_event(
+        &mut self,
+        pid: u32,
+        clock: u32,
+        duration: u32,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) {
         let station = self.station_of(pid);
-        let (counter, clock) = {
+        let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
-            (peer.next_counter(), peer.clock(now))
+            peer.next_counter()
         };
         let mut m = vec![0x0a];
         m.extend_from_slice(&counter.to_le_bytes());
@@ -3282,7 +3353,7 @@ impl FakeStation {
         m.extend_from_slice(&16u16.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes());
         m.extend_from_slice(&clock.to_le_bytes());
-        m.extend_from_slice(&60_000u32.to_le_bytes());
+        m.extend_from_slice(&duration.to_le_bytes());
         m.extend_from_slice(&(-1i32).to_le_bytes());
         self.send_bundle(pid, &[m], now, out);
     }
@@ -3424,6 +3495,22 @@ impl FakeStation {
                 }
                 let packet = self.clock_packet(pid, now);
                 self.send_unreliable(pid, &packet, &mut out);
+            }
+            // Kind-0x69 stage-2 mirror toward a guest, due 250 ms
+            // after the host's phase boundary (see the state-9
+            // handling): guest-frame clock, 20000 duration.
+            let stage2_clock = {
+                let peer = self.peers.get_mut(&pid).expect("peer");
+                match peer.kind69_stage2 {
+                    Some((clock, at)) if now >= at => {
+                        peer.kind69_stage2 = None;
+                        Some(clock)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(clock) = stage2_clock {
+                self.send_kind69_event(pid, clock, 20_000, now, &mut out);
             }
             // Delayed setup trigger (see `maybe_send_own_setup`).
             self.maybe_send_own_setup(pid, now, &mut out);
