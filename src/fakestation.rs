@@ -2623,10 +2623,12 @@ impl FakeStation {
                     // combined lobby the guest's slot state diverged
                     // from the host's and it aborted 8 -> 12 at load
                     // (lobby 6, 2026-12-13).
-                    if value == 7 {
-                        // Placed: a real guest waits for every car's
-                        // placed event before stepping to 8 (see
-                        // `send_placed_event`).
+                    if value == 8 {
+                        // Placed, after the owner bundle: a real guest
+                        // processes this session's messages in bursts
+                        // (flushed at load), so the placement must
+                        // queue after our car/gamemode creates, not
+                        // before them (see `send_placed_event`).
                         self.send_placed_event(pid, now, out);
                     }
                     if value == 9 {
@@ -3074,14 +3076,14 @@ impl FakeStation {
     /// The car-state placed event (kind `0x67`, state 3) for our
     /// slot, cloned from captures (match 346: header word
     /// `04 10 00 00`, sender station handle, our cDOMessages
-    /// (class 23) handle as target, method 15). A real guest does
-    /// not step from peer state 7 to 8 (countdown) until every
-    /// car's placed event has arrived; the host sends its own and
-    /// its AI cars', but our slot stays human host-side (the flip
-    /// does not register there), so with no placed event from us
-    /// the guest stalled ~5 s at 7 and the load aborted 8 -> 12
-    /// (lobbies 36-38, 2026-12-13). Car index is our station
-    /// number minus one, as in the captures (host car 0, ours 2).
+    /// (class 23) handle as target, method 15). Sent at peer state
+    /// 8, after the owner bundle: a real guest processes this
+    /// session's queued messages in bursts flushed at load, and a
+    /// placement queued before our car/gamemode creates aborted
+    /// its load 8 -> 12 (lobby 7, 2026-12-13; with no placement at
+    /// all the guest stalled ~5 s at 7 in lobbies 36-38). Car index
+    /// is our station number minus one, as in the captures (host
+    /// car 0, ours 2).
     fn send_placed_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
         let car_index = (station & 0xFF).saturating_sub(1);

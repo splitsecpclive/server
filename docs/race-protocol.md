@@ -680,10 +680,12 @@ listing), it must, per real station:
   once the host has finalized its slot (the long car create and the
   host's slot broadcast) and peer state 4 has been echoed, send the
   owner's bundle of step 8 in its own handles, with fresh handle
-  indices each race in the lobby. At peer state 7 it also sends its
-  car-state placed event (kind `0x67`, state 3) for its slot: a real guest
-  waits for every car's placed event before stepping to 8, and without ours
-  the load gather aborts 8 -> 12 (lobbies 36-38). Echoing the host's handles back
+  indices each race in the lobby. At peer state 8, after the owner bundle,
+  it also sends its car-state placed event (kind `0x67`, state 3) for its
+  slot: a real guest processes this session's queued messages in bursts
+  flushed at load, so the placement must queue after our car/gamemode
+  creates — before them it aborts 8 -> 12 at load (lobby 7), and with none
+  at all the guest stalls at 7 (lobbies 36-38). Echoing the host's handles back
   loops the host's setup until its timeout. At race end echo each
   host slot update twice with the local byte clear (step 12) as well
   as acking the migrations: without the echoes the next race's setup
