@@ -859,6 +859,12 @@ impl FakeStation {
         for packet in packets {
             let peer = self.peer_mut(from_pid, now);
             peer.addr = Some(from);
+            // A datagram on our port proves the peer's session exists
+            // on its side. After `clear_peers` (a re-seed) the tunnel
+            // may never re-ask for this peer (`want_peer` fires from
+            // `port()`), so mark it wanted here or `tick` never
+            // initiates to a guest that keeps its old session.
+            peer.want = true;
             self.apply_packet(from_pid, packet, now, &mut out);
         }
         out
