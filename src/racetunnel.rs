@@ -86,6 +86,11 @@ struct Table {
     fakes: HashMap<u32, crate::fakestation::FakeStation>,
     /// Decoded races under way, for whoever watches them live (`live.rs`).
     live: Arc<crate::live::LiveHub>,
+    /// The address players are told, and the first tunnel port (from
+    /// `RaceTunnel::new`): the forward path needs both to spot the local
+    /// player's direct address in the station data it relays.
+    ip: Option<Ipv4Addr>,
+    first: u16,
 }
 
 #[derive(Default)]
@@ -872,6 +877,8 @@ impl RaceTunnel {
             table: Arc::new(Mutex::new(Table {
                 capture,
                 replay_dir,
+                ip: Some(ip),
+                first: first_port,
                 ..Table::default()
             })),
         }
@@ -1355,11 +1362,241 @@ fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation
 }
 
 /// Runs until the port is freed, which closes the socket.
+/// The port on which `viewer` reaches `target`, opening it (and spawning its
+/// forward thread) if needed. Mirrors `RaceTunnel::open` for the forward
+/// path, which has only the table; `None` when either player is not signed
+/// in or no port is left.
+fn ensure_pair_port(
+    table: &mut Table,
+    shared: &Arc<Mutex<Table>>,
+    viewer: u32,
+    target: u32,
+) -> Option<u16> {
+    if let Some(port) = table.ports.get(&(viewer, target)) {
+        return Some(port.number);
+    }
+    let known = |pid: u32| table.players.contains_key(&pid) || table.fakes.contains_key(&pid);
+    if !known(viewer) || !known(target) {
+        return None;
+    }
+    if table.ports.keys().filter(|key| key.0 == viewer).count() >= MAX_PORTS_EACH {
+        return None;
+    }
+    let end = table.first.saturating_add(MAX_PORTS);
+    for number in table.first..end {
+        if table.ports.values().all(|port| port.number != number) {
+            let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, number)) else {
+                continue;
+            };
+            if socket.set_read_timeout(Some(CHECK)).is_err() {
+                continue;
+            }
+            let Ok(receiver) = socket.try_clone() else {
+                continue;
+            };
+            table.ports.insert(
+                (viewer, target),
+                Port {
+                    socket,
+                    number,
+                    seen: None,
+                    packets: 0,
+                    packet_limit: Buckets::new(PACKETS, PACKETS),
+                    byte_limit: Buckets::new(BYTES, BYTES),
+                },
+            );
+            let shared = Arc::clone(shared);
+            thread::spawn(move || forward(receiver, shared, (viewer, target), number));
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut at = 0;
+    while at + needle.len() <= haystack.len() {
+        if &haystack[at..at + needle.len()] == needle {
+            out.extend_from_slice(replacement);
+            at += needle.len();
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    out.extend_from_slice(&haystack[at..]);
+    out
+}
+
+/// One NetZ payload with `needle` retargeted, rebuilt as a bundle, or `None`
+/// (leave the datagram alone) when it is not a whole bundle: a rewrite must
+/// never corrupt framing.
+fn rewrite_netz(payload: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 6 || payload[4] != 0x0F {
+        return None;
+    }
+    if u32::from_le_bytes(payload[..4].try_into().ok()?) as usize + 5 != payload.len() {
+        return None;
+    }
+    if crate::prudp::checksum_with(0, &payload[..payload.len() - 1]) != payload[payload.len() - 1] {
+        return None;
+    }
+    let body = &payload[5..payload.len() - 1];
+    let mut messages: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    loop {
+        if at + 4 > body.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(body[at..at + 4].try_into().ok()?) as usize;
+        at += 4;
+        if len == 0 {
+            break;
+        }
+        if at + len > body.len() {
+            return None;
+        }
+        messages.push(replace_all(&body[at..at + len], needle, replacement));
+        at += len;
+    }
+    if at != body.len() {
+        return None;
+    }
+    let mut body = Vec::new();
+    for message in &messages {
+        body.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        body.extend_from_slice(message);
+    }
+    body.extend_from_slice(&0u32.to_le_bytes());
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
+    out.push(0x0F);
+    out.extend_from_slice(&body);
+    let sum = crate::prudp::checksum_with(0, &out);
+    out.push(sum);
+    Some(out)
+}
+
+/// Station data naming the player on this host (their signed-in address is
+/// this tunnel's own IP, port 9103) by that direct address is retargeted to
+/// the tunnel port the receiver reaches them on, so the receiver's game
+/// opens the session through the tunnel instead of directly: games ignore
+/// direct sessions from peers they have no station for yet, and this player
+/// never gets a station for the sender that way (seen 2026-12-13: a local
+/// game never named its two guests, who duly never sent their setup bundles
+/// and no race with them started). Datagrams to or from that player are left
+/// alone (their own streams name the others), as is anything not a whole
+/// unfragmented bundle.
+fn rewrite_local_direct(
+    datagram: &[u8],
+    table: &mut Table,
+    shared: &Arc<Mutex<Table>>,
+    viewer: u32,
+    target: u32,
+) -> Option<Vec<u8>> {
+    // Station data is the only traffic this large that carries addresses;
+    // skip the scan on the flood of car packets.
+    if datagram.len() < 80 {
+        return None;
+    }
+    let ip = table.ip?;
+    let pc = table
+        .players
+        .iter()
+        .find(|(_, addr)| addr.ip() == ip && addr.port() == 9103)
+        .map(|(&pid, _)| pid)?;
+    if viewer == pc || target == pc {
+        return None;
+    }
+    let needle = format!("address={ip};port=9103").into_bytes();
+    if !contains(datagram, &needle) {
+        return None;
+    }
+    let pair = ensure_pair_port(table, shared, target, pc)?;
+    let replacement = format!("address={ip};port={pair}").into_bytes();
+    let mut out = Vec::with_capacity(datagram.len() + 16);
+    let mut at = 0;
+    while at < datagram.len() {
+        if at + 11 > datagram.len() || datagram[at] != 0x11 || datagram[at + 1] != 0x11 {
+            return None;
+        }
+        let kind = datagram[at + 2] & 0x7;
+        let flags = datagram[at + 2] >> 3;
+        let mut head = at + 10;
+        if kind == crate::prudp::TYPE_SYN || kind == crate::prudp::TYPE_CONNECT {
+            head += 4;
+        } else if kind == crate::prudp::TYPE_DATA {
+            head += 1;
+        }
+        let fragment = if kind == crate::prudp::TYPE_DATA {
+            datagram[head - 1]
+        } else {
+            0
+        };
+        let (size, sized) = if flags & 0x8 != 0 {
+            if head + 2 > datagram.len() {
+                return None;
+            }
+            (
+                usize::from(u16::from_le_bytes(
+                    datagram[head..head + 2].try_into().ok()?,
+                )),
+                true,
+            )
+        } else {
+            (datagram.len().checked_sub(head + 1)?, false)
+        };
+        if sized {
+            head += 2;
+        }
+        if head + size + 1 > datagram.len() {
+            return None;
+        }
+        if crate::prudp::checksum_with(0, &datagram[at..head + size]) != datagram[head + size] {
+            return None;
+        }
+        let payload = &datagram[head..head + size];
+        let new_payload = if kind == crate::prudp::TYPE_DATA {
+            if fragment != 0 {
+                return None;
+            }
+            if contains(payload, &needle) {
+                rewrite_netz(payload, &needle, &replacement)?
+            } else {
+                payload.to_vec()
+            }
+        } else {
+            payload.to_vec()
+        };
+        let start = out.len();
+        if sized {
+            out.extend_from_slice(&datagram[at..head - 2]);
+            out.extend_from_slice(&(new_payload.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&datagram[at..head]);
+        }
+        out.extend_from_slice(&new_payload);
+        let sum = crate::prudp::checksum_with(0, &out[start..]);
+        out.push(sum);
+        at = head + size + 1;
+    }
+    if at != datagram.len() {
+        return None;
+    }
+    Some(out)
+}
+
 fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number: u16) {
     let (viewer, target) = key;
     let mut buffer = [0; 65535];
     loop {
         let received = socket.recv_from(&mut buffer);
+        let shared = Arc::clone(&table);
         let mut table = table.lock().expect("tunnel lock");
         if table
             .ports
@@ -1452,13 +1689,19 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
             send_fake_outs(&mut table, fake_pid, outs);
             continue;
         }
+        // Station data naming the local player by their direct address is
+        // retargeted to the tunnel port the receiver reaches them on (see
+        // `rewrite_local_direct`); everything else passes as it is.
+        let rewritten =
+            rewrite_local_direct(&buffer[..length], &mut table, &shared, viewer, target);
+        let outgoing: &[u8] = rewritten.as_deref().unwrap_or(&buffer[..length]);
         let fallback = table.players.get(&target).copied();
         let back = table.ports.get(&(target, viewer));
         let Some((back, destination)) = back.and_then(|b| Some((b, b.seen.or(fallback)?))) else {
             metrics::dropped("reason=\"no_destination\"");
             continue;
         };
-        let result = back.socket.send_to(&buffer[..length], destination);
+        let result = back.socket.send_to(outgoing, destination);
         metrics::sent(metrics::RACE_TUNNEL, &result);
         metrics::observe(
             "splitsecpc_tunnel_forward_seconds",
@@ -1583,6 +1826,76 @@ mod tests {
         out.extend(list);
         out.push(0);
         out
+    }
+
+    /// Station data naming the player on this host by their direct address
+    /// is retargeted to the receiver's tunnel port, with both checksums
+    /// still good; streams to or from that player are left alone.
+    #[test]
+    fn local_direct_address_in_station_data_is_retargeted_to_the_tunnel() {
+        let ip = Ipv4Addr::new(192, 0, 2, 30);
+        let mut table = Table {
+            ip: Some(ip),
+            first: 31200,
+            ..Table::default()
+        };
+        // PID 1 is the game on this host, PID 2 a guest, PID 3 the host.
+        table.players.insert(1, SocketAddr::from((ip, 9103)));
+        table
+            .players
+            .insert(2, SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 9103)));
+        table
+            .players
+            .insert(3, SocketAddr::from((Ipv4Addr::new(192, 0, 2, 3), 9103)));
+        let shared = Arc::new(Mutex::new(Table::default()));
+        // A station-data update for PID 1, as a guest's game sends it: a
+        // tunnel address, then the direct one on this host.
+        let tunnel_url = format!("prudp:/address={ip};port=31200;sid=1");
+        let direct_url = format!("prudp:/address={ip};port=9103");
+        let mut body = vec![0x01u8];
+        for url in [&tunnel_url, &direct_url] {
+            body.extend_from_slice(&(url.len() as u16).to_le_bytes());
+            body.extend_from_slice(url.as_bytes());
+        }
+        body.extend_from_slice(&[0, 1, 0, 0, 0]);
+        let mut message = vec![0x02u8, 2, 0, 0, 0, 1];
+        message.extend_from_slice(&body);
+        let mut list = Vec::new();
+        list.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        list.extend_from_slice(&message);
+        list.extend_from_slice(&0u32.to_le_bytes());
+        let mut payload = (list.len() as u32 + 1).to_le_bytes().to_vec();
+        payload.push(0x0f);
+        payload.extend_from_slice(&list);
+        let sum = crate::prudp::checksum_with(0, &payload);
+        payload.push(sum);
+        let datagram = packet(&payload);
+        assert!(datagram.len() >= 80);
+
+        let out = rewrite_local_direct(&datagram, &mut table, &shared, 3, 2)
+            .expect("station data should be retargeted");
+        let pair = table.ports[&(2, 1)].number;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(&format!("address={ip};port={pair}")),
+            "retargeted tunnel url in: {text}"
+        );
+        assert!(!text.contains(&format!("address={ip};port=9103")));
+        // Both checksums still good: the PRUDP packet's (last byte) and the
+        // NetZ payload's (the byte before it).
+        assert_eq!(
+            crate::prudp::checksum_with(0, &out[..out.len() - 1]),
+            out[out.len() - 1]
+        );
+        let plen = u16::from_le_bytes(out[11..13].try_into().unwrap()) as usize;
+        let netz = &out[13..13 + plen];
+        assert_eq!(
+            crate::prudp::checksum_with(0, &netz[..netz.len() - 1]),
+            netz[netz.len() - 1]
+        );
+        // The local player's own streams are left alone.
+        assert!(rewrite_local_direct(&datagram, &mut table, &shared, 1, 2).is_none());
+        assert!(rewrite_local_direct(&datagram, &mut table, &shared, 3, 1).is_none());
     }
 
     #[test]
