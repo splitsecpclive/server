@@ -389,6 +389,52 @@ fn encode_packet(
     out
 }
 
+/// The injected TYPE01-third introduction: a ver-01 JOIN_RESPONSE
+/// as the room host sends it to a joining station when a third
+/// station is already present (`01 01 <A> <B> <01 00> <third>
+/// <URL dataset tail>`, captures 2026-12-12/13: the host to the
+/// stand-in at lobby 62 was 149 bytes with the host's own URL
+/// list as the tail). Built here with A = the guest, B = the
+/// host, third = us, and the tail cloned from the host's mapping
+/// to us, then wrapped as an *unreliable* DATA packet in the
+/// host->guest session (session byte and signature tapped from
+/// the host's own packets): reliability would consume a sequence
+/// number in the host's reliable stream and collide with its
+/// next real packet. A genuine three-station host sends this to
+/// the guest at join and the guest opens its session to the
+/// third station at once; our host never does (capture-mined
+/// 2026-12-13: no TYPE01-third in host->guest traffic ever), so
+/// the guest otherwise activates our session only ~30 s after
+/// the burst, near its countdown zero. Injecting it at seed
+/// time is the ack-gate experiment: success is the guest's SYN
+/// to us (and its FETCH ack of our burst) within seconds.
+fn introduction_datagram(
+    guest_station: u32,
+    host_station: u32,
+    fake_station: u32,
+    tail: &[u8],
+    session: u8,
+    signature: [u8; 4],
+) -> Vec<u8> {
+    let mut msg = vec![0x01, 0x01];
+    msg.extend_from_slice(&guest_station.to_le_bytes());
+    msg.extend_from_slice(&host_station.to_le_bytes());
+    msg.extend_from_slice(&[0x01, 0x00]);
+    msg.extend_from_slice(&fake_station.to_le_bytes());
+    msg.extend_from_slice(tail);
+    let payload = netz_packet(0x01, &msg[1..]);
+    encode_packet(
+        DATA,
+        FLAG_HAS_SIZE,
+        session,
+        signature,
+        0,
+        [0; 4],
+        0,
+        &payload,
+    )
+}
+
 struct Unacked {
     datagram: Vec<u8>,
     sent: Instant,
@@ -490,6 +536,12 @@ struct Peer {
     /// presented toward the guest, so its pooled offset estimate
     /// sees one consistent host frame across both sessions.
     host_clock_base: Option<(u32, Instant)>,
+    /// Session byte and signature field of the room host's packets
+    /// to this peer, tapped by the tunnel alongside the clock
+    /// (`note_host_guest_clock`): the addressing the injected
+    /// TYPE01-third introduction (see `pending_introduction` on
+    /// the station) must carry to land in the host->guest session.
+    host_guest_session: Option<(u8, [u8; 4])>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -632,6 +684,7 @@ impl Peer {
             peer_state: 0,
             clock_base: None,
             host_clock_base: None,
+            host_guest_session: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -716,6 +769,13 @@ pub struct FakeStation {
     /// (`0x01` at offset 12, when present): the other peer's
     /// station number as the host numbers it.
     third_station: Option<u32>,
+    /// TYPE01-third introduction injection, pending: the guest
+    /// station, host station, our station and the host URL tail
+    /// from the host's ver-01-long mapping to us, waiting for the
+    /// tapped host->guest session addressing. Sent once per
+    /// gathering (see `introduction_datagram`).
+    pending_introduction: Option<(u32, u32, u32, Vec<u8>)>,
+    introduction_sent: bool,
     /// The peer that owns the room state (it sent the class-27
     /// create): the lobby host. Toward it we are the joiner;
     /// toward anyone else we may have to act established.
@@ -761,6 +821,8 @@ impl FakeStation {
             cls0_sub3_template: None,
             cls0_sub1_template: None,
             third_station: None,
+            pending_introduction: None,
+            introduction_sent: false,
             room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
@@ -834,6 +896,14 @@ impl FakeStation {
         };
         let mut rest = datagram;
         while let Some((packet, tail)) = parse_packet(rest) {
+            // Record the host->guest session addressing from the
+            // first DATA packet seen (session byte and the header
+            // signature, which carries the guest's own): the
+            // injected TYPE01-third introduction must land in
+            // exactly this session.
+            if packet.kind == DATA && peer.host_guest_session.is_none() {
+                peer.host_guest_session = Some((packet.session, packet.signature));
+            }
             for m in netz_messages(&packet.payload).unwrap_or_default() {
                 if m.len() >= 25 && m[0] == 0x0A {
                     let method = u16_at(&m, 15).unwrap_or(0);
@@ -949,6 +1019,8 @@ impl FakeStation {
         self.cls0_sub3_template = None;
         self.cls0_sub1_template = None;
         self.third_station = None;
+        self.pending_introduction = None;
+        self.introduction_sent = false;
         self.room_host_pid = None;
         // A new gathering has a new host process (and a new clock
         // epoch): forget the adopted clock with the peers.
@@ -1682,6 +1754,18 @@ impl FakeStation {
                     log_info!(
                         "Stand-in: station mapping from PID {pid}: ours={a:#x} theirs={b:#x} third={third:#x}"
                     );
+                    // The host's ver-01-long mapping to us (with
+                    // its URL tail): queue the TYPE01-third
+                    // introduction toward the guest (see
+                    // `introduction_datagram`), sent from tick
+                    // once the tapped host->guest session
+                    // addressing is known.
+                    if message.len() > 16
+                        && b == (CLASS_STATION << 22) | 1
+                        && !self.introduction_sent
+                    {
+                        self.pending_introduction = Some((third, b, a, message[16..].to_vec()));
+                    }
                 }
                 // Station 1 in the host's numbering is the lobby
                 // host: record it now, not only when its class-27
@@ -3582,6 +3666,43 @@ impl FakeStation {
     /// car updates. Called from the tunnel's receive timeouts.
     pub fn tick(&mut self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
+        // TYPE01-third introduction injection (see
+        // `introduction_datagram`): once the host's mapping to us
+        // named the guest as third station and the tunnel has
+        // tapped the host->guest session addressing, send the
+        // guest the introduction the host never sends, once.
+        if let Some((guest_station, host_station, fake_station, tail)) =
+            self.pending_introduction.clone()
+        {
+            let host_pid = self.room_host_pid.or(self.host_pid);
+            let guest_pid = self
+                .order
+                .iter()
+                .copied()
+                .find(|pid| Some(*pid) != host_pid);
+            if let Some(guest_pid) = guest_pid {
+                let session = self
+                    .peers
+                    .get(&guest_pid)
+                    .and_then(|peer| peer.host_guest_session);
+                if let Some((session, signature)) = session {
+                    let datagram = introduction_datagram(
+                        guest_station,
+                        host_station,
+                        fake_station,
+                        &tail,
+                        session,
+                        signature,
+                    );
+                    log_info!(
+                        "Stand-in: injected TYPE01-third introduction toward PID {guest_pid} (guest station {guest_station:#x})"
+                    );
+                    out.push((guest_pid, datagram));
+                    self.introduction_sent = true;
+                    self.pending_introduction = None;
+                }
+            }
+        }
         for pid in self.order.clone() {
             if !self.peers.contains_key(&pid) {
                 continue;
@@ -4208,6 +4329,63 @@ mod tests {
         // The reverse direction is not a host->guest tap.
         fake.note_host_guest_clock(1005, 1000, &datagram, t0 + Duration::from_secs(14));
         assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(15)), 893_000);
+    }
+
+    #[test]
+    fn introduction_datagram_carries_the_third_station() {
+        // The injected TYPE01-third: ver-01 JOIN_RESPONSE with
+        // A = guest, B = host, third = us, the host's URL tail
+        // cloned, in the tapped host->guest session addressing,
+        // unreliable so it consumes no reliable sequence number.
+        let mut tail = vec![3, 0, 0, 0, 9, 0];
+        tail.extend_from_slice(b"fake-url\0");
+        let datagram = introduction_datagram(
+            0x00C0_0002,
+            0x00C0_0001,
+            0x00C0_0003,
+            &tail,
+            166,
+            [9, 8, 7, 6],
+        );
+        let (packet, rest) = parse_packet(&datagram).expect("packet");
+        assert!(rest.is_empty());
+        assert_eq!(packet.kind, DATA);
+        assert_eq!(packet.session, 166);
+        assert_eq!(packet.signature, [9, 8, 7, 6]);
+        assert_eq!(packet.flags & FLAG_RELIABLE, 0);
+        let msgs = netz_messages(&packet.payload).expect("messages");
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m[0], 0x01);
+        assert_eq!(m[1], 0x01);
+        assert_eq!(u32_at(m, 2), Some(0x00C0_0002));
+        assert_eq!(u32_at(m, 6), Some(0x00C0_0001));
+        assert_eq!(u32_at(m, 12), Some(0x00C0_0003));
+        assert_eq!(&m[16..], &tail[..]);
+    }
+
+    #[test]
+    fn host_guest_tap_records_the_session_addressing() {
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        fake.want_peer(1005, None, String::new());
+        fake.room_host_pid = Some(1000);
+        let payload = netz_packet(0x02, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let datagram = encode_packet(
+            DATA,
+            FLAG_HAS_SIZE,
+            166,
+            [9, 8, 7, 6],
+            3,
+            [0; 4],
+            0,
+            &payload,
+        );
+        fake.note_host_guest_clock(1000, 1005, &datagram, Instant::now());
+        assert_eq!(
+            fake.peers[&1005].host_guest_session,
+            Some((166, [9, 8, 7, 6]))
+        );
     }
 
     #[test]
