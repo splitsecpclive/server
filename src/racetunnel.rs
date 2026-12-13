@@ -1416,6 +1416,15 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         if !table.fakes.contains_key(&viewer) {
             table.watch(viewer, &buffer[..length], now);
         }
+        // Stand-in clock tap: let each stand-in station learn the
+        // room host's clock in its session with the guest (the
+        // frame the guest pools its offset from); see
+        // FakeStation::note_host_guest_clock. Real->real only.
+        if !table.fakes.contains_key(&viewer) && !table.fakes.contains_key(&target) {
+            for fake in table.fakes.values_mut() {
+                fake.note_host_guest_clock(viewer, target, &buffer[..length], now);
+            }
+        }
         // Ports to or from a stand-in station are answered by it, not
         // forwarded: the real peer sees a station on the other end.
         let fake_pid = [key.0, key.1]

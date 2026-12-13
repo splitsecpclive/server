@@ -484,6 +484,12 @@ struct Peer {
     /// we present its own frame, continuously, so load pauses in
     /// its clock cannot drift ours ahead of it.
     clock_base: Option<(u32, Instant)>,
+    /// The room host's clock in its session with this peer, tapped
+    /// by the tunnel from the host's SyncRequests to the guest
+    /// (`note_host_guest_clock`): when present, this is the frame
+    /// presented toward the guest, so its pooled offset estimate
+    /// sees one consistent host frame across both sessions.
+    host_clock_base: Option<(u32, Instant)>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -625,6 +631,7 @@ impl Peer {
             pending_answers: Vec::new(),
             peer_state: 0,
             clock_base: None,
+            host_clock_base: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -789,7 +796,57 @@ impl FakeStation {
         if self.room_host_pid == Some(pid) || self.host_pid == Some(pid) {
             self.station_clock(now)
         } else {
-            self.peers[&pid].clock(now)
+            let peer = &self.peers[&pid];
+            match peer.host_clock_base {
+                Some((value, at)) => value.wrapping_add(now.duration_since(at).as_millis() as u32),
+                None => peer.clock(now),
+            }
+        }
+    }
+
+    /// Tap a datagram the room host sent a guest (the tunnel calls
+    /// this for every real->real datagram): if it carries the
+    /// host's SessionClock SyncRequest from the host->guest
+    /// session, remember that clock on the guest peer's
+    /// `host_clock_base` - the frame `clock_for` then presents
+    /// toward the guest. The host keeps a separate clock epoch
+    /// per session, so only this tapped frame pools consistently
+    /// with the guest's host-session offset: presenting our own
+    /// adopted host clock (host->fake epoch) jumped the guest's
+    /// pooled clock back 13 s in lobby 44, presenting its own
+    /// frame (offset ~0) jumped its countdown +8 s in lobby 47
+    /// when our pulses started pooling. Lone clock pulses are
+    /// small; larger datagrams are bundles and skipped.
+    pub fn note_host_guest_clock(
+        &mut self,
+        host_pid: u32,
+        guest_pid: u32,
+        datagram: &[u8],
+        now: Instant,
+    ) {
+        if self.room_host_pid != Some(host_pid) || datagram.len() > 256 {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(&guest_pid) else {
+            return;
+        };
+        let mut rest = datagram;
+        while let Some((packet, tail)) = parse_packet(rest) {
+            for m in netz_messages(&packet.payload).unwrap_or_default() {
+                if m.len() >= 25 && m[0] == 0x0A {
+                    let method = u16_at(&m, 15).unwrap_or(0);
+                    let target = u32_at(&m, 11).unwrap_or(0);
+                    if method == CLOCK_SYNC_REQUEST && (target >> 22) == CLASS_SESSION_CLOCK {
+                        if let Some(clock) = u32_at(&m, 17) {
+                            peer.host_clock_base = Some((clock, now));
+                        }
+                    }
+                }
+            }
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
         }
     }
 
@@ -1472,6 +1529,11 @@ impl FakeStation {
         for message in &messages {
             self.on_message(pid, message, now, out);
         }
+        // Setup trigger evaluated on datagrams too, not only on
+        // tick timeouts: a guest racing 4 -> 7 in ~100 ms passes
+        // the fallback window between sparse timeouts while load
+        // traffic keeps every port busy (lobby 47 stuck at 7).
+        self.maybe_send_own_setup(pid, now, out);
         // Kind-0 answers queued by `on_kind0_event` go out as one
         // bundle when the inbound bundle ends, as the host's do.
         let mut guest_slot_now = false;
@@ -2614,12 +2676,14 @@ impl FakeStation {
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let (gamemode, car) = {
             let peer = self.peers.get_mut(&pid).expect("peer");
-            // State 6 included: with valid join-time slot refs a
-            // guest now steps to 6 on its own (mirroring its host
-            // session) before our trigger fires, and gating it out
-            // here skipped the bundle entirely (lobby 42 gather
-            // abort). The creates are still what its gather needs.
-            if peer.own_setup_sent || !(4..=6).contains(&peer.peer_state) {
+            // States 6-7 included: with valid join-time slot refs
+            // a guest steps to 6, then 7, on its own (mirroring its
+            // host session) within ~100 ms of state 4 - before the
+            // 1 s fallback elapses - and gating them out here
+            // skipped the bundle entirely (lobbies 42 and 47:
+            // guest stuck at 7, host waiting at load). The creates
+            // are still what its gather needs.
+            if peer.own_setup_sent || !(4..=7).contains(&peer.peer_state) {
                 return;
             }
             // Fresh handle indices per attempt, as a real owner's
@@ -2738,7 +2802,7 @@ impl FakeStation {
         let ready = {
             let peer = &self.peers[&pid];
             !peer.own_setup_sent
-                && (4..=6).contains(&peer.peer_state)
+                && (4..=7).contains(&peer.peer_state)
                 && (peer.slot_finalized
                     || peer
                         .setup4_at
@@ -2904,22 +2968,27 @@ impl FakeStation {
                         // Kind-0x69 stage-1 toward a guest, AFTER
                         // the host's stage-1 (sent at its load in
                         // the host->guest session's frame). Ours
-                        // carries the guest's own current clock
-                        // (continuously adopted, see `on_netz`): the
-                        // stage expiry is then guest-now + 60 s in
-                        // the frame the guest subtracts in, so its
-                        // timer starts at 60. (Adopt-once guest
-                        // framing drifted through load pauses and
-                        // froze it at 0, lobby 43; the host-frame
-                        // adopted clock used the wrong per-session
-                        // epoch and jumped it back 13 s, lobby 44.)
+                        // carries the tapped host->guest session
+                        // clock (`clock_for`): the stage expiry is
+                        // then host-now + 60 s in the same frame as
+                        // the host's own event (and as the offset
+                        // the guest measures from our
+                        // SyncResponses), so its timer starts at 60
+                        // and stays pooled with the host session.
+                        // (Adopt-once guest framing drifted through
+                        // load pauses and froze it at 0, lobby 43;
+                        // the host->fake adopted clock used the
+                        // wrong per-session epoch and jumped it back
+                        // 13 s, lobby 44; the guest's own frame
+                        // jumped its countdown +8 s when our pulses
+                        // started pooling, lobby 47.)
                         // Ours goes last; the stage-2 mirror is
                         // scheduled behind the host's own phase
                         // boundary (`tick`). The session stays up
                         // (we quit by peer-state, not disconnect),
                         // so the guest receives it.
                         if self.room_host_pid != Some(pid) {
-                            let guest_clock = self.peers[&pid].clock(now);
+                            let guest_clock = self.clock_for(pid, now);
                             let clock = {
                                 let peer = self.peers.get_mut(&pid).expect("peer");
                                 if peer.kind69_sent {
@@ -4071,6 +4140,34 @@ mod tests {
         assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(12)), 507_000);
         let packet = fake.clock_packet(1005, t0 + Duration::from_secs(12));
         assert_eq!(u64_at(&packet, 21), Some(507_000));
+    }
+
+    #[test]
+    fn host_guest_clock_tap_sets_the_guest_frame() {
+        // The tunnel taps the host's SyncRequest clock from the
+        // host->guest session; presented toward the guest, that
+        // frame pools consistently with its host-session offset
+        // (no jump when our pulses start, lobby 47).
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        fake.want_peer(1005, None, String::new());
+        fake.room_host_pid = Some(1000);
+        let t0 = Instant::now();
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&0x043Cu16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&0x00C0_0001u32.to_le_bytes());
+        body.extend_from_slice(&0x0480_0003u32.to_le_bytes());
+        body.extend_from_slice(&CLOCK_SYNC_REQUEST.to_le_bytes());
+        body.extend_from_slice(&777_000u64.to_le_bytes());
+        let payload = netz_packet(0x0A, &body);
+        let datagram = encode_packet(DATA, FLAG_HAS_SIZE, 7, [1, 2, 3, 4], 1, [0; 4], 0, &payload);
+        fake.note_host_guest_clock(1000, 1005, &datagram, t0);
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(3)), 780_000);
+        // The reverse direction is not a host->guest tap.
+        fake.note_host_guest_clock(1005, 1000, &datagram, t0 + Duration::from_secs(4));
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(5)), 782_000);
     }
 
     #[test]
