@@ -10,8 +10,6 @@ cl /nologo /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%logdll.c" /Fo:"%OUT%\\" 
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 "%HERE%inject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\inject.exe"
 if errorlevel 1 exit /b 1
-cl /nologo /O2 /W4 "%HERE%inject_pid.c" /Fo:"%OUT%\\" /Fe:"%OUT%\inject_pid.exe"
-if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 "%HERE%testapp.c" /Fo:"%OUT%\\" /Fe:"%OUT%\testapp.exe"
 if errorlevel 1 exit /b 1
 dir /b "%OUT%"
