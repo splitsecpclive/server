@@ -1189,7 +1189,8 @@ impl Accounts for Database {
                 &[&lobby, &host, &mode, &visibility],
             )
             .map_err(error)?
-            .get(0);
+            .try_get(0)
+            .map_err(error)?;
         for pid in participants {
             let pid = i32::try_from(*pid).map_err(|e| e.to_string())?;
             transaction
