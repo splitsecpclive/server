@@ -515,10 +515,11 @@ struct Peer {
     /// guest both at load (captured 2026-12-13), and without them
     /// the guest's load gather aborts its fake slot 8 -> 12.
     load_events_sent: bool,
-    /// Delayed slot update toward a guest: the owner bundle's
+    /// Delayed slot updates toward a guest: the owner bundle's
     /// creates go out first and the slot/peer-state updates
-    /// 500 ms later (see `send_own_setup`).
-    pending_slot_upd: Option<(Vec<u8>, Instant)>,
+    /// 500 ms later, with slot-only repeats behind them (see
+    /// `send_own_setup`). `(stream, due, include_peer_state)`.
+    pending_slot_upd: Vec<(Vec<u8>, Instant, bool)>,
     /// When the owner's bundle last went out in this attempt: the
     /// host creating fresh car/game-mode objects at peer state 6
     /// (its retry loop, seen 2026-12-12 at a third race: the bundle
@@ -624,7 +625,7 @@ impl Peer {
             setup4_at: None,
             own_setup_sent: false,
             load_events_sent: false,
-            pending_slot_upd: None,
+            pending_slot_upd: Vec::new(),
             last_own_setup_at: None,
             own_idx33: 1,
             own_idx29: 1,
@@ -2554,9 +2555,31 @@ impl FakeStation {
             // aborts 8 -> 12). A real owner never hits this
             // because the host pre-creates its copies before the
             // bundle, so toward the host the bundle stays whole.
+            // A single 500 ms gap sufficed for a PC guest (lobby 26:
+            // slot refs populated, race loaded) but not the
+            // ThinkPad guest (lobby 34: row never valid in the
+            // lobby, abort 8 -> 12): its create-job queue drains
+            // slower, so the slot stream repeats slot-only at
+            // 1.5 s, 2.5 s and 4 s - an identical stream is
+            // idempotent on the guest, and the repeats land after
+            // the creates exist on its side regardless of drain
+            // speed (cleared if the attempt resets to state 2/3).
             self.send_bundle(pid, &messages, now, out);
             if let Some(peer) = self.peers.get_mut(&pid) {
-                peer.pending_slot_upd = Some((slot_stream, now + Duration::from_millis(500)));
+                peer.pending_slot_upd = vec![
+                    (slot_stream.clone(), now + Duration::from_millis(500), true),
+                    (
+                        slot_stream.clone(),
+                        now + Duration::from_millis(1500),
+                        false,
+                    ),
+                    (
+                        slot_stream.clone(),
+                        now + Duration::from_millis(2500),
+                        false,
+                    ),
+                    (slot_stream, now + Duration::from_millis(4000), false),
+                ];
             }
             return;
         }
@@ -2674,7 +2697,7 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
-                        peer.pending_slot_upd = None;
+                        peer.pending_slot_upd.clear();
                         peer.own_gamemode = 0;
                         peer.host_copy_handles.clear();
                     }
@@ -2700,7 +2723,7 @@ impl FakeStation {
                         peer.setup4_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
-                        peer.pending_slot_upd = None;
+                        peer.pending_slot_upd.clear();
                         peer.host_copy_handles.clear();
                         peer.racing = false;
                     }
@@ -3404,25 +3427,32 @@ impl FakeStation {
             }
             // Delayed setup trigger (see `maybe_send_own_setup`).
             self.maybe_send_own_setup(pid, now, &mut out);
-            // Delayed slot update toward a guest (see `send_own_setup`).
-            let mut pending = None;
+            // Delayed slot updates toward a guest (see
+            // `send_own_setup`): send every entry that is due,
+            // once per tick - the slot stream (idempotent) and,
+            // for the first entry only, the peer-state step to 6.
+            let mut due_stream: Option<Vec<u8>> = None;
+            let mut due_peer_state = false;
             if let Some(peer) = self.peers.get_mut(&pid) {
-                if peer
-                    .pending_slot_upd
-                    .as_ref()
-                    .is_some_and(|(_, due)| now >= *due)
-                {
-                    pending = peer.pending_slot_upd.take();
+                let mut future = Vec::new();
+                for (stream, due_at, peer_state) in peer.pending_slot_upd.drain(..) {
+                    if now >= due_at {
+                        due_stream.get_or_insert(stream);
+                        due_peer_state |= peer_state;
+                    } else {
+                        future.push((stream, due_at, peer_state));
+                    }
                 }
+                peer.pending_slot_upd = future;
             }
-            if let Some((stream, _)) = pending {
+            if let Some(stream) = due_stream {
                 let station = self.station_of(pid);
                 let slot = self.handle(station, CLASS_PLAYER_DO_HANDLES);
-                let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
-                let messages = vec![
-                    self.update_message(slot, 1, &stream),
-                    self.update_message(peer_game_state, 1, &[6]),
-                ];
+                let mut messages = vec![self.update_message(slot, 1, &stream)];
+                if due_peer_state {
+                    let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
+                    messages.push(self.update_message(peer_game_state, 1, &[6]));
+                }
                 self.send_bundle(pid, &messages, now, &mut out);
             }
             // Parked car updates from the owner bundle onward
