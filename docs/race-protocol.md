@@ -680,7 +680,7 @@ listing), it must, per real station:
   once the host has finalized its slot (the long car create and the
   host's slot broadcast) and peer state 4 has been echoed, send the
   owner's bundle of step 8 in its own handles, with fresh handle
-  indices each race in the lobby. At peer states 7 and 8 it also sends its
+  indices each race in the lobby. At peer state 7 it also sends its
   car-state placed event (kind `0x67`, state 3) for its slot: a real guest
   waits for every car's placed event before stepping to 8, and without ours
   the load gather aborts 8 -> 12 (lobbies 36-38). Echoing the host's handles back

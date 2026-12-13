@@ -2621,7 +2621,7 @@ impl FakeStation {
                         // so hand the slot to the AI (see `ai_slot`).
                         self.send_ai_slot_flip(pid, now, out);
                     }
-                    if value == 7 || value == 8 {
+                    if value == 7 {
                         // Placed: a real guest waits for every car's
                         // placed event before stepping to 8 (see
                         // `send_placed_event`).
