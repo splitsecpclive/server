@@ -826,7 +826,7 @@ impl FakeStation {
         datagram: &[u8],
         now: Instant,
     ) {
-        if self.room_host_pid != Some(host_pid) {
+        if self.room_host_pid != Some(host_pid) && self.host_pid != Some(host_pid) {
             return;
         }
         let Some(peer) = self.peers.get_mut(&guest_pid) else {
@@ -838,18 +838,29 @@ impl FakeStation {
                 if m.len() >= 25 && m[0] == 0x0A {
                     let method = u16_at(&m, 15).unwrap_or(0);
                     let target = u32_at(&m, 11).unwrap_or(0);
-                    if method == CLOCK_SYNC_REQUEST && (target >> 22) == CLASS_SESSION_CLOCK {
-                        if let Some(clock) = u32_at(&m, 17) {
-                            let first = peer.host_clock_base.is_none();
-                            peer.host_clock_base = Some((clock, now));
-                            if first {
-                                log_info!(
-                                    "Stand-in: tapped host->guest clock {clock} for PID {guest_pid} (first tap)"
-                                );
-                            } else {
-                                log_debug!(
-                                    "Stand-in: tapped host->guest clock {clock} for PID {guest_pid}"
-                                );
+                    // SyncRequest carries the host clock at 17;
+                    // SyncResponse (the host's answer to the guest's
+                    // own pulses, far more frequent) carries it as
+                    // its second argument at 25.
+                    let clock_at = match method {
+                        CLOCK_SYNC_REQUEST if m.len() >= 25 => Some(17),
+                        CLOCK_SYNC_RESPONSE if m.len() >= 37 => Some(25),
+                        _ => None,
+                    };
+                    if let Some(at) = clock_at {
+                        if (target >> 22) == CLASS_SESSION_CLOCK {
+                            if let Some(clock) = u32_at(&m, at) {
+                                let first = peer.host_clock_base.is_none();
+                                peer.host_clock_base = Some((clock, now));
+                                if first {
+                                    log_info!(
+                                        "Stand-in: tapped host->guest clock {clock} for PID {guest_pid} (first tap)"
+                                    );
+                                } else {
+                                    log_debug!(
+                                        "Stand-in: tapped host->guest clock {clock} for PID {guest_pid}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -4177,9 +4188,26 @@ mod tests {
         let datagram = encode_packet(DATA, FLAG_HAS_SIZE, 7, [1, 2, 3, 4], 1, [0; 4], 0, &payload);
         fake.note_host_guest_clock(1000, 1005, &datagram, t0);
         assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(3)), 780_000);
+        // The host's SyncResponse to a guest pulse carries the same
+        // host clock as its second argument - and host SyncRequests
+        // to the guest are rare, so tap those too.
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&0x083Cu16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&0x00C0_0001u32.to_le_bytes());
+        body.extend_from_slice(&0x0480_0103u32.to_le_bytes());
+        body.extend_from_slice(&CLOCK_SYNC_RESPONSE.to_le_bytes());
+        body.extend_from_slice(&111u64.to_le_bytes());
+        body.extend_from_slice(&888_000u64.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        let payload = netz_packet(0x0A, &body);
+        let datagram = encode_packet(DATA, FLAG_HAS_SIZE, 7, [1, 2, 3, 4], 2, [0; 4], 0, &payload);
+        fake.note_host_guest_clock(1000, 1005, &datagram, t0 + Duration::from_secs(10));
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(12)), 890_000);
         // The reverse direction is not a host->guest tap.
-        fake.note_host_guest_clock(1005, 1000, &datagram, t0 + Duration::from_secs(4));
-        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(5)), 782_000);
+        fake.note_host_guest_clock(1005, 1000, &datagram, t0 + Duration::from_secs(14));
+        assert_eq!(fake.clock_for(1005, t0 + Duration::from_secs(15)), 893_000);
     }
 
     #[test]
