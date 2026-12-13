@@ -2616,11 +2616,13 @@ impl FakeStation {
                     // setup bundle follows if the host has finalized
                     // our slot (match 268).
                     self.maybe_send_own_setup(pid, now, out);
-                    if value == 7 && self.ai_slot {
-                        // Ready: gate and slot population are done,
-                        // so hand the slot to the AI (see `ai_slot`).
-                        self.send_ai_slot_flip(pid, now, out);
-                    }
+                    // Not handing the slot to the AI at peer state 7
+                    // (`send_ai_slot_flip`): the host ignores the flip
+                    // (it latches `mStartedAsHumanPlayer` at slot-copy
+                    // creation) but a real guest applies it, so in a
+                    // combined lobby the guest's slot state diverged
+                    // from the host's and it aborted 8 -> 12 at load
+                    // (lobby 6, 2026-12-13).
                     if value == 7 {
                         // Placed: a real guest waits for every car's
                         // placed event before stepping to 8 (see
@@ -2823,7 +2825,9 @@ impl FakeStation {
     /// set, so the countdown gate — already passed — and slot
     /// population are unaffected). Sent at peer state 7, after
     /// the owner bundle registered the slot and the host
-    /// populated the AI slots.
+    /// populated the AI slots. Currently not called (see the
+    /// peer-state handler).
+    #[allow(dead_code)]
     fn send_ai_slot_flip(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
         let slot = self.handle(station, CLASS_PLAYER_DO_HANDLES);
