@@ -860,14 +860,25 @@ impl FakeStation {
             }
         }
         for packet in packets {
+            let serving = self.host_pid.is_some();
             let peer = self.peer_mut(from_pid, now);
             peer.addr = Some(from);
             // A datagram on our port proves the peer's session exists
             // on its side. After `clear_peers` (a re-seed) the tunnel
             // may never re-ask for this peer (`want_peer` fires from
             // `port()`), so mark it wanted here or `tick` never
-            // initiates to a guest that keeps its old session.
-            peer.want = true;
+            // initiates to a guest that keeps its old session. Only
+            // while this station serves a lobby (`host_pid` set by a
+            // `want_peer`): while idle after a clear, the games'
+            // resends of the dead lobby's reliable data arrive for
+            // ~30 s and would resurrect the peer; `tick` then
+            // initiated to a peer with no station mapping, whose
+            // zero-handle CONNECT the game dropped, leaving a
+            // half-open zombie (`my_syn_acked`, never announced)
+            // that blocked the next lobby's sync (lobbies 30-32,
+            // 2026-12-13). The allocation-side clear in
+            // `matchmaking` drops anything formed in between.
+            peer.want = serving;
             self.apply_packet(from_pid, packet, now, &mut out);
         }
         out
@@ -3807,5 +3818,38 @@ mod tests {
         );
         assert!(a.peers[&1000].announced, "A announced its stations");
         assert!(b.peers[&1007].announced, "B announced its stations");
+    }
+
+    #[test]
+    fn stray_datagrams_after_a_clear_do_not_resurrect_the_peer() {
+        // Lobbies 30-32 (2026-12-13): after `clear_peers` the games
+        // kept resending the dead lobby's reliable data to the
+        // stand-in's ports. Each datagram recreated the peer and
+        // marked it wanted, so `tick` initiated seconds later to
+        // a peer with no station mapping; the game's
+        // dropped zero-handle CONNECT left a half-open zombie that
+        // then blocked the next lobby. While idle (no `host_pid`)
+        // a datagram must not mark the peer wanted; a `want_peer`
+        // (this station seeded in a lobby) still initiates at once.
+        let addr: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.want_peer(1000, Some(addr), "prudp:/address=127.0.0.1;port=1".into());
+        fake.clear_peers();
+        let now = Instant::now();
+        let stale = encode_packet(DATA, FLAG_HAS_SIZE, 7, [0; 4], 5, [0; 4], 0, &[1, 2, 3]);
+        fake.on_datagram(1000, addr, &stale, now);
+        assert!(
+            !fake.peers[&1000].want,
+            "a stray datagram while idle does not mark the peer wanted"
+        );
+        let out = fake.tick(now + Duration::from_secs(10));
+        assert!(out.is_empty(), "nothing initiated toward a zombie peer");
+        assert!(!fake.peers[&1000].my_syn_sent);
+        // Seeded in a lobby again: the tunnel asks for the peer and
+        // initiation proceeds (hosts go first, immediately).
+        fake.want_peer(1000, Some(addr), "prudp:/address=127.0.0.1;port=1".into());
+        let out = fake.tick(now + Duration::from_secs(10));
+        assert!(!out.is_empty(), "wanted peer initiates");
+        assert!(fake.peers[&1000].my_syn_sent);
     }
 }

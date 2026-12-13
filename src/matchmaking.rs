@@ -1045,6 +1045,15 @@ impl Matchmaking {
             // The game resolves a participant's name through the player list;
             // a PID with no name is not counted as a player.
             self.names.insert(standin.pid, standin.name.clone());
+            // A pooled stand-in starts each lobby with no peer
+            // sessions: stray datagrams on its ports recreate peer
+            // state while it sits idle between lobbies (the games
+            // resend the previous lobby's data for a while), and a
+            // half-open session formed then blocks the fresh
+            // handshake this lobby needs (lobbies 30-32, 2026-12-13).
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.forget_standin(standin.pid);
+            }
             for other in &real {
                 self.notify(
                     *other,
