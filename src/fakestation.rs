@@ -2476,18 +2476,15 @@ impl FakeStation {
         let car_create_stream: [u8; 23] = [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 8, 0x20, 0x80, 0, 0, 0x7F, 0xFF, 0xFF,
         ];
-        // Toward the room host our creates are the owner's half of
-        // the pair. Toward a guest they are omitted: the host
-        // already sends the guest creates for these handles at
-        // setup, and ours (same handles, our master) queued in the
-        // guest's fake-session flush at load are the next abort
-        // suspect after the flip, parked updates, placed timing
-        // and the slot human byte were ruled out (lobbies 3-9).
-        let mut messages = Vec::new();
-        if self.room_host_pid == Some(pid) {
-            messages.push(self.create_message(pid, gamemode, &[0u8; 16]));
-            messages.push(self.create_message(pid, car, &car_create_stream));
-        }
+        // The creates go to every peer, as a real owner's do: the
+        // guest's load gather validates our slot's referenced
+        // objects in this session, so omitting them here left the
+        // gamemode/car refs dangling (lobbies 10-13; the host's own
+        // copies arriving over its session do not satisfy it).
+        let mut messages = vec![
+            self.create_message(pid, gamemode, &[0u8; 16]),
+            self.create_message(pid, car, &car_create_stream),
+        ];
         messages.extend([
             // (slot update and peer-state step follow)
             // Human, matching the join-time slot create: the host
