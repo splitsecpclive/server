@@ -2481,14 +2481,18 @@ impl FakeStation {
     /// 1 s after peer state 4 so the host's batch has finished;
     /// or the host created our slot objects a little while ago
     /// (200 ms grace so a finalize step, when it comes, still goes
-    /// first). `tick` calls this too, for the delayed trigger.
+    /// first); or this peer is an established guest, 1 s after its
+    /// peer-state-4 echo - no host creates ever arrive on a guest
+    /// session to trigger it, and without our bundle the guest
+    /// waits at 4 while the host's gather resets (lobby 35).
+    /// `tick` calls this too, for the delayed trigger.
     fn maybe_send_own_setup(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let ready = {
             let peer = &self.peers[&pid];
             !peer.own_setup_sent
                 && (4..=5).contains(&peer.peer_state)
                 && (peer.slot_finalized
-                    || (peer.own_car != 0
+                    || ((peer.own_car != 0 || peer.established_sent)
                         && peer
                             .setup4_at
                             .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1)))
