@@ -2265,7 +2265,35 @@ impl FakeStation {
         let chat_participant = self.handle(station, CLASS_NET_CHAT_PARTICIPANT);
         let player_stream = self.player_data_stream();
         let vehicle_stream = self.vehicle_data_stream(pid);
-        let slot_stream = self.slot_stream(0, 1, peer_game_state, setup, 0, true, &self.name);
+        // Reference the gamemode/car handles the setup bundle will
+        // create (per-peer indices, as in `send_own_setup`), not
+        // zero: a real joiner's join-time slot already names its
+        // planned objects, and the host introduces a station to
+        // the other peers only once its slot is valid in the host
+        // session - with zero refs the host never introduced us
+        // to the guest (no TYPE01-third in host->guest traffic,
+        // captured 2026-12-13), so the guest delayed its session
+        // to us by ~30 s (the ack gate) and showed no row until
+        // race setup. The objects themselves still arrive with
+        // the owner bundle at setup, which updates the refs to
+        // the then-current indices if an attempt was abandoned.
+        let (planned_gamemode, planned_car) = {
+            let peer = self.peers.get(&pid).expect("peer");
+            let mid = ((station & 0xFF) - 1) << 8;
+            (
+                (CLASS_GAME_MODE_UPDATER << 22) | mid | peer.own_idx33,
+                (CLASS_PLAYER_UPDATER << 22) | mid | peer.own_idx29,
+            )
+        };
+        let slot_stream = self.slot_stream(
+            planned_gamemode,
+            1,
+            peer_game_state,
+            setup,
+            planned_car,
+            true,
+            &self.name,
+        );
         // Captured order (match 171): station datasets first, then our
         // creates with the player-setup datasets right after its create,
         // all in one bundle; then the slot and peer-state updates.
