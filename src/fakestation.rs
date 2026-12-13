@@ -510,6 +510,11 @@ struct Peer {
     /// a real guest bundles after the host's finalize step).
     setup4_at: Option<Instant>,
     own_setup_sent: bool,
+    /// Load events (race-progress + car-state placed) sent toward a
+    /// guest in this attempt, at peer state 7: the host sends a
+    /// guest both at load (captured 2026-12-13), and without them
+    /// the guest's load gather aborts its fake slot 8 -> 12.
+    load_events_sent: bool,
     /// When the owner's bundle last went out in this attempt: the
     /// host creating fresh car/game-mode objects at peer state 6
     /// (its retry loop, seen 2026-12-12 at a third race: the bundle
@@ -614,6 +619,7 @@ impl Peer {
             slot_objects_at: None,
             setup4_at: None,
             own_setup_sent: false,
+            load_events_sent: false,
             last_own_setup_at: None,
             own_idx33: 1,
             own_idx29: 1,
@@ -2613,6 +2619,7 @@ impl FakeStation {
                         peer.host_slot_objects = false;
                         peer.slot_objects_at = None;
                         peer.own_setup_sent = false;
+                        peer.load_events_sent = false;
                         peer.own_gamemode = 0;
                         peer.host_copy_handles.clear();
                     }
@@ -2637,6 +2644,7 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.setup4_at = None;
                         peer.own_setup_sent = false;
+                        peer.load_events_sent = false;
                         peer.host_copy_handles.clear();
                         peer.racing = false;
                     }
@@ -2651,6 +2659,25 @@ impl FakeStation {
                     // setup bundle follows if the host has finalized
                     // our slot (match 268).
                     self.maybe_send_own_setup(pid, now, out);
+                    // At load the host sends a guest race-progress
+                    // and car-state placed events for every car
+                    // (captured 2026-12-13); toward a guest we mirror
+                    // both for our car at peer state 7, before it
+                    // steps to 8: without them its load gather
+                    // aborts 8 -> 12 (lobbies 19/21). The host gets
+                    // neither: it places our car itself.
+                    if value == 7 && self.room_host_pid != Some(pid) {
+                        let send = {
+                            let peer = self.peers.get_mut(&pid).expect("peer");
+                            let send = !peer.load_events_sent;
+                            peer.load_events_sent = true;
+                            send
+                        };
+                        if send {
+                            self.send_race_progress_event(pid, now, out);
+                            self.send_placed_event(pid, now, out);
+                        }
+                    }
                     // Not handing the slot to the AI at peer state 7
                     // (`send_ai_slot_flip`): the host ignores the flip
                     // (it latches `mStartedAsHumanPlayer` at slot-copy
@@ -2658,12 +2685,6 @@ impl FakeStation {
                     // combined lobby the guest's slot state diverged
                     // from the host's and it aborted 8 -> 12 at load
                     // (lobby 6, 2026-12-13).
-                    // No placed event (`send_placed_event` kept for
-                    // the record): with clocks fixed the guest steps
-                    // on the host's timer, and the host sends its own
-                    // placement for our car at load — ours may be a
-                    // conflicting duplicate (guest aborts 8 -> 12 at
-                    // load in every combined attempt, lobbies 3-12).
                     if value == 9 {
                         // After the echo above: quit the race
                         // (peer state 2, stay in the room - see
@@ -3134,6 +3155,25 @@ impl FakeStation {
         m.extend_from_slice(&car_index.to_le_bytes());
         m.extend_from_slice(&CAR_STATE_PLACED.to_le_bytes());
         m.extend_from_slice(&clock.to_le_bytes());
+        self.send_bundle(pid, &[m], now, out);
+    }
+
+    /// The race-progress load event (`EVENT_RACE_PROGRESS`, state
+    /// 1) the host sends a guest at load (21 bytes, captured
+    /// 2026-12-13): header word `0c 10 00 00`, sender station
+    /// handle, sender cDOMessages (class 23) handle as target,
+    /// method 15. Mirrored toward guests by `on_update` at peer
+    /// state 7, alongside `send_placed_event`.
+    fn send_race_progress_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let station = self.station_of(pid);
+        let counter = self.peers.get_mut(&pid).expect("peer").next_counter();
+        let mut m = vec![0x0a];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&[0x0c, 0x10, 0, 0]);
+        m.extend_from_slice(&station.to_le_bytes());
+        m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
+        m.extend_from_slice(&DOMESSAGES_PROCESS_MESSAGE.to_le_bytes());
+        m.extend_from_slice(&[EVENT_RACE_PROGRESS, 1, 0, 0]);
         self.send_bundle(pid, &[m], now, out);
     }
 
