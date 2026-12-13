@@ -367,6 +367,7 @@ standings vanished.
 | laps completed | `A+0x3C` |
 | 2 in both races seen, maybe the number of laps (not confirmed) | `A+0x8C` |
 | race time, seconds (also `A+0xC0` in hundredths) | `A+0xBC` |
+| power amount (0..100; the overlay logs its level, in thirds, on change) | `B+8`, `B = [[L+0xD0]+0x2C]` (cPowerBar output, vtable `0xBA8680`; component vtable `0xBA8644` at `L+0xD0`, its update `0x43D0F0`) |
 
 The distance rose with each car's driving (about 30–40 m/s). Ordering the
 cars by laps × lap length + distance matched the game's own ranking (the
@@ -587,6 +588,243 @@ the slot as AI (see the `mStartedAsHumanPlayer` latch in
 `race-protocol.md`) or give it the rival's livery. Note the rivals
 path is not taken online, so elite names there would be cosmetic
 publishing, not a pick the host would make.
+
+## Who drives a car: input streams and the control-mode byte
+
+**Read** (2026-12-13, retail build; all addresses below are past the
+SecuROM-encrypted range except `0x4BD0D0`, which is in it, so that one is
+approximate on the Steam build live). Every car slot's driving input comes
+from one of four *input streams*, held by the object at
+`cPlayerInput+0x20` (built by `0xABA6C0`):
+
+| Offset | Stream | `vtable[2]` |
+|---|---|---|
+| `+0x08` | `PlayerInput::cPlayerInputStream` (local human devices) | `0xABAE10` |
+| `+0x0C` | `PlayerInput::cAIInputStream` | `0xABB4C0` |
+| `+0x10` | `PlayerInput::cRemoteInputStream` (only created when the player record's type at `P+0` is 6 or 7) | `0xABB290` |
+| `+0x14` | `PlayerInput::cTrackTivityInputStream` | `0xABB4C0` (same as AI) |
+
+`+0x18` is the player record `P` and `+0x1C` a copy of the dword at
+`P+0xA8` taken at construction. Each stream is 12 bytes: vtable, a
+back-pointer to `P` (written when dispatched), and a data pointer at `+8`.
+The human stream polls the device singleton at `0xD646C8` into the output
+sample; the AI and Tracktivity streams merely copy the sample at
+`[stream+8]` into the output (`0x7CD550`), so the AI/trajectory code must
+already have computed that sample for the slot. Dispatch
+(`0xABA7A0`, called from `cPlayerInput::Update` at `0xAB9080`) picks the
+stream with `0xABA620`, sets `[stream+4] = holder+0x20`, calls
+`vtable[2](dt, holder+0x20, out)`, and if no stream is selected writes 3
+to the frame's `+0x4C` instead.
+
+### The control-mode byte, `P+0x6C`
+
+The selection is driven by the flags byte the overlay already reads
+("From the car to the update"). Decoded setters/getters (all `__thiscall`
+on `P`, in the `0x78F6xx` cluster):
+
+| Function | Effect |
+|---|---|
+| `0x78F6E0` | flags = (flags & ~0x2C) \| 0x42: local human (bits 1+6) |
+| `0x78F6F0` | flags = (flags & ~0x2A) \| 0x44: bits 2+6 |
+| `0x78F700`(x) | flags = (flags & ~0x26) \| 0x08 (bit 3, AI); `P+0xAC = x` |
+| `0x78F720` | flags = (flags & ~0x0E) \| 0x20 (bit 5) |
+| `0x78F730`(b) | b==1 clears bit 4, else sets bit 4 (remote/not locally controlled) |
+| `0x78F750`/`0x78F760`/`0x78F770`/`0x78F780`/`0x78F7A0`/`0x78F7C0` | getters: bits 1-2 / bits 2-3 / bit 5 / bit4==0 ("locally controlled") / bit 6 / bit 2 |
+| `0x78F6B0`(byte)/`0x78F6C0` | set/get a separate byte at `P+0xA8` |
+
+`0xABA620` (the selector) then chooses, for a locally controlled car
+(bit 4 clear): bit 5 → Tracktivity stream; else bits 2-3 → AI stream;
+else bits 1-2 → human stream; else none. For a remote-controlled car
+(bit 4 set) it chooses the remote stream, except that it chooses the AI
+stream when `P+0xA8` is non-zero and the frame byte at `+0x1A` is clear —
+so `P+0xA8` is a second "this slot is AI-driven here" latch, independent
+of the flags byte. The values seen live (`0x42` local human, `0x52`
+remote human, `0x08` local AI, `0x18` remote AI) are these bits combined.
+
+### Who re-decides it every frame
+
+`PlayerInput::cPlayerInputManager::Update` (`0xAB8640`, called from the
+run-state tick at `0x4B07C8`) runs the decision per slot, then calls
+`cPlayerInput::Update` (`0xAB9080`). Its settings block (the groups
+object `[S+0x134]`) carries: count at `+4`, the *local human* player ids
+at `+8` (dwords, filled by `0x78E490`), one flag byte per local player at
+`+0x10+i`, a hold timer at `+0x114`, a mode byte at `+0x118`, a data
+pointer at `+0x11C` (written by the caller from `[runstate+0x1A748]`) and
+a byte at `+0x120`. Per slot: if the slot is in the local-id list and its
+flag byte is set, the mode is forced to `0x44` (`0x78F6F0`) and the hold
+timer is reset to `+0x114`; if the flag is clear the timer counts down
+and at zero the mode returns to `0x42` (`0x78F6E0`) — so `0x44` is the
+"AI drives this human slot, then hand back after a short hold" mode. If
+the slot is not in the list, the mode byte decides instead: 0 → AI
+(`0x78F700`), non-zero → human (`0x78F6E0`), only on a change of the byte
+(kept at manager `+0x48`).
+
+In `0xAB9080` itself, for player types 6/7 the bit-4 state is maintained
+against slot ownership (the "now set to locally controlled" log, applying
+`0x78F730`). It also feeds the streams: when bits 2-3 are set it copies
+the frame's AI-data pointer into the AI stream (`0xABA690`:
+`[aiStream+8] = frame+4`'s pointee +0x10); and the Tracktivity mode is a
+latch driven by the frame byte at `+0x15` — on its rise it sets bit 5
+(`0x78F720`) and points the Tracktivity stream at frame `+8` data
+(`0xABA6A0`), on its fall it drops back to plain AI mode
+(`0x78F700(P, 0)`).
+
+The settings block is produced just before by `0x4BD0D0` (from the same
+tick): it fills the id list, then per local player decides the flag byte
+from GameLogic component outputs (component at static index
+`0xD03700`, byte at output `+8`; a second component via `0xD065F4`; the
+arg struct's first dword and bytes at `+0xC`/`+0x9C`), the globals at
+`0xD71944` and `0xD7194C`, and the singleton at `[0xD71940]` (`+9` forces
+the flag). The hold timer it writes is 2.0 s (`[0xD11B2C]`) when that arg
+dword is 5, else 0.5 s (`[0xD11B24]`), or 0. Its first loop also stores,
+per local player, an AI pointer fetched through `0x5199B0` (an array
+getter on `[0xD71940]+4`, `+8` table) into the settings entries at
+`+0x14` stride `0x20` — so an AI output object is attached to human slots
+too, at least as data. Which component output byte `+8` is, and which
+gameplay state (cutscene/script, vehicle state, camera) drives it, is not
+yet traced; the overlay can settle the symptom first by watching `P+0x6C`
+for the local player through a race intro, a wreck respawn and the
+finish, logging any `0x42 -> 0x44` (or bit-5) transitions.
+
+`GameLogicNew::cVehicleState` (`ChangeState` at `0x431D90`, state at
+component `+0x34`, timer at `+0x3C` reset on change) is the neighbouring
+state machine behind the overlay's vehicle-state reads (`V+0x67C`,
+handling `+0xF60`/`+0xF64`); its `Update` (`0x431DF0`) only acts for types
+6/7 and consults a per-player table before forcing state 4. The enum
+behind `0x1D` on track (and the `0x18`/`0x17`/`0x9`/`1` seen through a
+wreck) is not yet mapped to the `E_RIDERSTATE_*` names.
+
+### Auto-drive in the overlay (implemented 2026-12-13)
+
+**Checked** live on the Steam build (Downtown Central, Quick Play): the
+overlay's F11 toggle hooks the selector `0xABA620` with a 6-byte
+trampoline (prologue `push esi; mov esi,ecx; mov ecx,[esi+0x18]`). While
+enabled, for a locally controlled human slot it applies the game's own
+`0x78F6F0(P)` (the `0x44` mode), feeds the AI stream from the frame
+(`[aiStream+8] = *(frame+4) + 0x10`, the `0xABA690` write) and returns
+the AI stream. Applied there it sticks: the manager (`0xAB8640`) has
+already made its decision for the tick, and the selector runs after it
+inside `0xAB9080`'s dispatch. (A poke from Present would lose to the next
+tick's manager pass, as predicted.) SSAI does compute a live sample for
+the human slot in this mode — frame `+4` is populated and its sample
+(throttle 1.0 on the straights, steering through corners) drives the car:
+launch from the grid, braking and drifting carried out unaided, 8th to
+5th on lap 1 in the first test. Toggling off hands back the next tick
+(the manager's timer path reapplies `0x42`); the toggle persists in
+`overlay.ini` as `autodrive`. The AI sample alone would swallow the
+player's buttons (notably powerplay fire): while forced, the hook also
+polls the human stream (`0xABAE10`, its vtable[2]) into a scratch sample
+and ORs the button dwords it writes (`+0x1C..+0x48`, `+0xA8..+0xB4`) into
+the AI sample, axes untouched; each distinct button mask is logged.
+**Checked** live 2026-12-13: RCtrl merges as the `+0xAC` dword
+(mask `0x200`) and RShift as the `+0xBC` byte (mask `0x1000`), with
+auto-drive staying on and no poll fault. Development builds (`OVERLAY_DEV`) also have an undocumented-in-HUD F9 toggle, auto route switch: route switch is an L2 powerplay, so while on it taps synthetic RShift (L2 only; RCtrl is L1) - but only while the game's own route-switch prompt is showing. The prompt signal is the HUD show-message call at `0x5619E0` returning to `0x56302F`, i.e. the `TEXT_TRIGGER_ROUTE_SWITCHER` case (block `0x562FCE`, jump table `0x56408C` index 0xB) of the big HUD message switch; a dev-only hook there stamps the last-shown tick. Pulses reach the game through its device poll manually and through the merge above under auto-drive, and the route fires when the car's power level is ready (the flipped sections log via the overlay's section notes). Any steering input (arrow keys/A/D held)
+also hands back at once, with the same banner as the toggle. Pad-stick
+detection was tried via `XInputGetState` and removed: calling it through
+the export table `boot.c` patches recursed through the hooks and
+overflowed the stack (`0xC00000FD`) the moment auto-drive was enabled
+with the setting persisted on, which also stopped all HUD drawing for
+that session (the overlay's fault handler). Online races send vehicle
+steering/brake/accelerate (`V+0x500`/`+0x518`/`+0x538`) regardless of
+source, so it works there too - in development builds (below).
+
+**Released builds refuse it online.** The release objects (`dinput8.dll`,
+the `.asi`; no `OVERLAY_DEV`) never engage auto-drive in a networked
+race: the race object's type at `[0xD6EE78]` being 6 or 7 (the networked
+setup paths at `0x517F6E` and `0x4536F4` branch on exactly those two;
+**Checked** live 2026-12-13: offline Quick Race reads 3, the menu 9
+(fresh boot) or 4 (after a network race), and writing 7 into it mid-
+offline race made the game itself report "NETWORK CONNECTION LOST" and
+return to the main menu), or any remote player car (bit 4) being in the
+race. The selector hook checks this on every call, a persisted toggle is
+cleared (ini rewritten, banner) when an online race starts, and F11
+mid-race is refused (**Checked** live by that same write: the toggle
+cleared within a frame). Dev builds are exempt so the gate can be
+tested against a lobby; a real online race with a released build has
+not been run yet.
+
+**The game's own takeover shows too, grey, and locks the toggle.** The
+hook is installed and watching with auto-drive off: your slot's entry
+flags at the selector are the manager's decision for the tick (in normal
+driving it rewrites `0x42` every tick, which our application does not
+survive), so AI bits (2-3) or Tracktivity (bit 5) at entry is the game
+driving you. The hook latches that per tick for your slot (published by
+the HUD's car pick); while latched, F11 and steering hand-back are
+locked (banner "LOCKED: GAME IS DRIVING", nothing changes) and the HUD
+shows it in grey. **Checked** live 2026-12-13: a 0.58 s episode at grid
+placement and a 2.1 s episode mid-race, both logged at the edges.
+
+Indication is Forza-style. The map is a disc with a flat bottom (a chord
+cut just above the screen margin, the disc itself larger than the part
+that survives), the F11 prompt fitted under the flat. Whoever is driving
+sets the colours, always borderless on the road: yours, a thin cyan ring
+sweeping in from top-centre in both directions over 0.8 s, an "AUTO-DRIVE ON" status line
+along the bottom of the disc under the centred car marker (the F11
+prompt under the flat always reads "AUTODRIVE") and a
+pale-cyan road (lighter than the ring); the game's, the same ring in
+grey, an "AI DRIVING" status line and a grey road; manual, no ring and a
+white-grey road. The map zoom follows speed with no key any more: 60 m
+of road in view at a standstill, 600 m at 200 mph, eased between. A
+transient "AUTO-DRIVE ON/OFF" banner over the gauge marks changes. The
+game's own banner system is `Hud::cMessageElement` (RTTI at `0xD1F6C8`;
+GFx externals `GfxSetText`/`GfxShow`/`GfxHide`/`GfxShowNewMessage`/
+`GfxOverrideMessage`/`GfxSetIsPositive`, name strings at `0xBB0734`
+"SetText" and `0xBD2914` "ShowNewMessage") — the "POWER PLAY"/takedown
+banners come from it. Driving it from the overlay (its live instance and
+C++ setter) is future work; the overlay banner is drawn by the overlay
+itself until then.
+
+### The menu cursor and focus (overlay, 2026-12-13)
+
+**Checked** live (Steam build, disassembled from the running process;
+these addresses are in the SecuROM range): the mouse acquire at
+`0x40D480` does `ShowCursor(0)` twice, `SetCapture(hwnd)` and
+`SetCursorPos(window centre)`, and the read at `0x40D540` recentres
+every call and reports the delta from centre. It is acquired in menus
+too: in car select the cursor sat hidden at centre, an external
+`SetCursorPos` to the second monitor was undone within a frame, and a
+click there hit the game - there was no way to click away. The game
+imports no `ClipCursor` or `SetForegroundWindow` (import-table scan);
+Alt-Tab did leave it and nothing stole the foreground back over 12 s in
+a menu. The overlay hooks the game's user32 IAT slots for
+`SetCursorPos`/`GetCursorPos`/`ShowCursor`/`SetCapture`: while no race
+is active (the frame counter is stopped) the capture, hide and recentre
+are swallowed (`GetCursorPos` still answers centre-plus-movement, so
+menu mouse motion reads once per move) and the cursor is a normal
+visible one; in a race everything passes through untouched.
+`free_cursor=0` opts out. The gate is "a race is being driven": the ESC
+pause menu counts as a menu (online the frame counter keeps moving
+behind it, so the movie-name check above is what frees the cursor and
+stops arrow-key menu navigation from handing auto-drive back there).
+Checked live after: the cursor stays where
+put, a click on the second monitor foregrounds there and stays, it
+hides itself after 3 s still over the focused game window
+(`cursor_idle_ms`, 0 = off) and reappears on any move or focus loss.
+The first move into the game window starts it hidden (it is already
+hidden when the game starts over it); a later move inside shows it,
+and a return to the window's centre counts as a move like any other -
+it resets the idle timer and shows a hidden cursor again (the game
+warps the cursor there at transitions).
+The borderless window likewise no longer retops itself on resets
+(`cover_monitor` uses `SWP_NOZORDER` and never shows): it only comes to
+the front (attach-thread `SetForegroundWindow`) when a race starts and
+input capture resumes - checked by alt-tabbing away through a load,
+which stayed away until the race went live.
+
+### Boot intro skip, measured
+
+**Checked** 2026-12-13 (Steam build, hook counters in the overlay log):
+the game polls `XInputGetState` **zero times** during the boot movies, so
+the XInput pad synthesis `boot.c` inherited from Back on Air (whose
+virtual-pad layer taps through the game's own input abstraction) cannot
+skip them here — the playlist ran its full 117.2 s. Enter taps through
+the system input (`SendInput`, the path the login paste uses) do skip:
+29.6 s to the title when the game has focus, 22.6-31.5 s to the main
+menu with `boot_to_menu`. The taps are focus-gated (never sent into
+another app while alt-tabbed away) and masked out of the own-input
+watch; `boot_to_menu` ignores key presses while the movies still run
+(they cannot succeed, and handing off then left the title screen waiting
+forever) and hands off normally once the play list is over.
 
 ## Other names worth knowing
 
