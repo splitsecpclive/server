@@ -453,13 +453,14 @@ fn introduction_datagram(
 /// `(26<<22)|(join-order station<<8)|1` at offset 8, class-31
 /// handles `(31<<22)|(2<<8)|idx` at offset 40, participant
 /// count 3 at offset 72, revision counter at offset 88 bumped;
-/// the stamps at offsets 80 and 89 are left exactly as tapped).
+/// the race-start stamp at offset 80 and the update stamp at
+/// offset 89 are set by the caller).
 /// The host leaves the guest's copy zeroed until load, which is
 /// why the guest shows EMPTY SLOT through the lobby countdown;
 /// filling it at seed is the visibility experiment. Join order
 /// in normal numbering is host, guest, stand-in (the only case
 /// that queues an introduction).
-fn filled_room_stream(ds: &[u8]) -> Option<Vec<u8>> {
+fn filled_room_stream(ds: &[u8], target80: u64, stamp89: u64) -> Option<Vec<u8>> {
     if ds.len() < 97 {
         return None;
     }
@@ -472,6 +473,8 @@ fn filled_room_stream(ds: &[u8]) -> Option<Vec<u8>> {
     }
     out[72] = 3;
     out[88] = out[88].wrapping_add(1);
+    out[80..88].copy_from_slice(&target80.to_le_bytes());
+    out[89..97].copy_from_slice(&stamp89.to_le_bytes());
     Some(out)
 }
 
@@ -601,6 +604,13 @@ struct Peer {
     /// the host->guest session (97 bytes): cloned and slot-filled
     /// for the introduction bundle (see `filled_room_stream`).
     host_guest_room_ds: Option<Vec<u8>>,
+    /// (Room-stream stamp at offset 89, host process-frame clock
+    /// tapped at the same moment, when it was tapped): the epoch
+    /// offset between the room-state stamps (host->guest session
+    /// epoch) and the tapped SessionClock (host process frame),
+    /// for placing a forced race-start stamp in the guest's
+    /// countdown.
+    host_guest_room_tap: Option<(u64, u32, Instant)>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -746,6 +756,7 @@ impl Peer {
             host_guest_session: None,
             host_guest_last_seq: None,
             host_guest_room_ds: None,
+            host_guest_room_tap: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -988,6 +999,11 @@ impl FakeStation {
                     if let Some(h) = u32_at(&m, 1) {
                         if (h >> 22) == CLASS_ROOM_STATE {
                             peer.host_guest_room_ds = Some(m[6..103].to_vec());
+                            if let (Some(stamp89), Some((clk, at))) =
+                                (u64_at(&m, 6 + 89), peer.host_clock_base)
+                            {
+                                peer.host_guest_room_tap = Some((stamp89, clk, at));
+                            }
                         }
                     }
                 }
@@ -3776,10 +3792,27 @@ impl FakeStation {
                         peer.host_guest_session,
                         peer.host_guest_last_seq,
                         peer.host_guest_room_ds.clone(),
+                        peer.host_guest_room_tap,
+                        peer.host_clock_base,
                     )
                 });
-                let (session, last_seq, room_ds) = tapped.unwrap_or_default();
-                let room_stream = room_ds.as_deref().and_then(filled_room_stream);
+                let (session, last_seq, room_ds, room_tap, clock_base) = tapped.unwrap_or_default();
+                // Load-phase forcing: place the room-state
+                // race-start stamp (offset 80, host->guest session
+                // epoch) ~6 s ahead in the guest's own frame, so
+                // its countdown reaches zero just after our burst
+                // (the fake initiates to the guest at +4 s) and it
+                // processes the burst at once instead of waiting
+                // for the host's real countdown. Epoch offset from
+                // the tapped room stamp + process-frame clock.
+                let room_stream = room_ds.as_deref().and_then(|ds| {
+                    let (stamp89_then, clock_then, _) = room_tap?;
+                    let (clock0, t0) = clock_base?;
+                    let offset = clock_then as i64 - stamp89_then as i64;
+                    let process_now = clock0 as i64 + now.duration_since(t0).as_millis() as i64;
+                    let session_now = (process_now - offset).max(0) as u64;
+                    filled_room_stream(ds, session_now + 6000, session_now)
+                });
                 if session.is_none() || last_seq.is_none() || room_stream.is_none() {
                     log_debug!(
                         "Stand-in: TYPE01-third introduction pending but host->guest addressing/sequence/room-state for PID {guest_pid} not tapped yet"
@@ -3800,7 +3833,7 @@ impl FakeStation {
                         Some(&room_stream),
                     );
                     log_info!(
-                        "Stand-in: injected TYPE01-third introduction + filled room state toward PID {guest_pid} (guest station {guest_station:#x}, reliable seq {sequence})"
+                        "Stand-in: injected TYPE01-third introduction + filled room state (forced race-start stamp) toward PID {guest_pid} (guest station {guest_station:#x}, reliable seq {sequence})"
                     );
                     out.push((guest_pid, datagram));
                     self.introduction_sent = true;
@@ -4449,7 +4482,7 @@ mod tests {
         tail.extend_from_slice(b"fake-url\0");
         let mut room_ds = vec![0u8; 97];
         room_ds[88] = 7;
-        let filled = filled_room_stream(&room_ds).expect("filled");
+        let filled = filled_room_stream(&room_ds, 6000, 1000).expect("filled");
         let datagram = introduction_datagram(
             0x00C0_0002,
             0x00C0_0001,
@@ -4489,7 +4522,7 @@ mod tests {
         let mut ds = vec![0u8; 97];
         ds[80..88].copy_from_slice(&42327u64.to_le_bytes());
         ds[89..97].copy_from_slice(&193u64.to_le_bytes());
-        let filled = filled_room_stream(&ds).expect("filled");
+        let filled = filled_room_stream(&ds, 999, 888).expect("filled");
         assert_eq!(u32_at(&filled, 8), Some(0x0680_0001));
         assert_eq!(u32_at(&filled, 12), Some(0x0680_0101));
         assert_eq!(u32_at(&filled, 16), Some(0x0680_0201));
@@ -4498,10 +4531,10 @@ mod tests {
         assert_eq!(u32_at(&filled, 48), Some(0x07c0_0203));
         assert_eq!(filled[72], 3);
         assert_eq!(filled[88], 1);
-        // Stamps untouched.
-        assert_eq!(u64_at(&filled, 80), Some(42327));
-        assert_eq!(u64_at(&filled, 89), Some(193));
-        assert!(filled_room_stream(&[0u8; 10]).is_none());
+        // Caller stamps set (forced race-start + update stamps).
+        assert_eq!(u64_at(&filled, 80), Some(999));
+        assert_eq!(u64_at(&filled, 89), Some(888));
+        assert!(filled_room_stream(&[0u8; 10], 0, 0).is_none());
     }
 
     #[test]
@@ -4563,6 +4596,32 @@ mod tests {
             fake.peers[&1005].host_guest_room_ds.as_deref(),
             Some(&room[..])
         );
+        // With a tapped process-frame clock, the room tap also
+        // records the epoch offset pair (stamp@89, clock).
+        let mut clock_member = vec![0x0Au8, 0, 0, 0x3C, 0x04, 0, 0];
+        clock_member.extend_from_slice(&0x00c0_0001u32.to_le_bytes());
+        clock_member.extend_from_slice(&((18u32 << 22) | (1u32 << 8) | 3).to_le_bytes());
+        clock_member.extend_from_slice(&12u16.to_le_bytes());
+        clock_member.extend_from_slice(&50000u32.to_le_bytes());
+        while clock_member.len() < 25 {
+            clock_member.push(0);
+        }
+        let clock_packet = netz_packet(0x0A, &clock_member[1..]);
+        let clock_datagram = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            166,
+            [9, 8, 7, 6],
+            11,
+            [0; 4],
+            0,
+            &clock_packet,
+        );
+        fake.note_host_guest_clock(1000, 1005, &clock_datagram, Instant::now());
+        fake.note_host_guest_clock(1000, 1005, &room_datagram, Instant::now());
+        let (stamp89, clk, _) = fake.peers[&1005].host_guest_room_tap.expect("room tap");
+        assert_eq!(stamp89, 0);
+        assert_eq!(clk, 50000);
     }
 
     #[test]
