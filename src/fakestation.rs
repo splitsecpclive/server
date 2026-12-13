@@ -840,10 +840,17 @@ impl FakeStation {
                     let target = u32_at(&m, 11).unwrap_or(0);
                     if method == CLOCK_SYNC_REQUEST && (target >> 22) == CLASS_SESSION_CLOCK {
                         if let Some(clock) = u32_at(&m, 17) {
+                            let first = peer.host_clock_base.is_none();
                             peer.host_clock_base = Some((clock, now));
-                            log_debug!(
-                                "Stand-in: tapped host->guest clock {clock} for PID {guest_pid}"
-                            );
+                            if first {
+                                log_info!(
+                                    "Stand-in: tapped host->guest clock {clock} for PID {guest_pid} (first tap)"
+                                );
+                            } else {
+                                log_debug!(
+                                    "Stand-in: tapped host->guest clock {clock} for PID {guest_pid}"
+                                );
+                            }
                         }
                     }
                 }
