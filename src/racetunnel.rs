@@ -1433,11 +1433,13 @@ fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     out
 }
 
-/// One NetZ payload with `needle` retargeted, rebuilt as a bundle, or `None`
-/// (leave the datagram alone) when it is not a whole bundle: a rewrite must
-/// never corrupt framing.
+/// One NetZ payload with `needle` retargeted, rebuilt with the same framing,
+/// or `None` (leave the datagram alone) when it is not whole: a rewrite must
+/// never corrupt framing. Bundles retarget inside each message; single
+/// packets (the address relays of type 0x15 carry station addresses too)
+/// retarget in the body as a whole.
 fn rewrite_netz(payload: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() < 6 || payload[4] != 0x0F {
+    if payload.len() < 6 {
         return None;
     }
     if u32::from_le_bytes(payload[..4].try_into().ok()?) as usize + 5 != payload.len() {
@@ -1447,35 +1449,40 @@ fn rewrite_netz(payload: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec
         return None;
     }
     let body = &payload[5..payload.len() - 1];
-    let mut messages: Vec<Vec<u8>> = Vec::new();
-    let mut at = 0;
-    loop {
-        if at + 4 > body.len() {
+    let body = if payload[4] == 0x0F {
+        let mut messages: Vec<Vec<u8>> = Vec::new();
+        let mut at = 0;
+        loop {
+            if at + 4 > body.len() {
+                return None;
+            }
+            let len = u32::from_le_bytes(body[at..at + 4].try_into().ok()?) as usize;
+            at += 4;
+            if len == 0 {
+                break;
+            }
+            if at + len > body.len() {
+                return None;
+            }
+            messages.push(replace_all(&body[at..at + len], needle, replacement));
+            at += len;
+        }
+        if at != body.len() {
             return None;
         }
-        let len = u32::from_le_bytes(body[at..at + 4].try_into().ok()?) as usize;
-        at += 4;
-        if len == 0 {
-            break;
+        let mut rebuilt = Vec::new();
+        for message in &messages {
+            rebuilt.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            rebuilt.extend_from_slice(message);
         }
-        if at + len > body.len() {
-            return None;
-        }
-        messages.push(replace_all(&body[at..at + len], needle, replacement));
-        at += len;
-    }
-    if at != body.len() {
-        return None;
-    }
-    let mut body = Vec::new();
-    for message in &messages {
-        body.extend_from_slice(&(message.len() as u32).to_le_bytes());
-        body.extend_from_slice(message);
-    }
-    body.extend_from_slice(&0u32.to_le_bytes());
+        rebuilt.extend_from_slice(&0u32.to_le_bytes());
+        rebuilt
+    } else {
+        replace_all(body, needle, replacement)
+    };
     let mut out = Vec::with_capacity(body.len() + 6);
     out.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
-    out.push(0x0F);
+    out.push(payload[4]);
     out.extend_from_slice(&body);
     let sum = crate::prudp::checksum_with(0, &out);
     out.push(sum);
@@ -1896,6 +1903,40 @@ mod tests {
         // The local player's own streams are left alone.
         assert!(rewrite_local_direct(&datagram, &mut table, &shared, 1, 2).is_none());
         assert!(rewrite_local_direct(&datagram, &mut table, &shared, 3, 1).is_none());
+
+        // A single (non-bundle) packet carrying the address, as the type
+        // 0x15 address relays do, is retargeted the same way.
+        let relay_url = format!("prudp:/address={ip};port=9103;RVCID=42");
+        let mut body = vec![0x01u8, 2, 0, 0, 0];
+        body.extend_from_slice(relay_url.as_bytes());
+        while body.len() < 90 {
+            body.push(0);
+        }
+        let mut single = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+        single.push(0x15);
+        single.extend_from_slice(&body);
+        let sum = crate::prudp::checksum_with(0, &single);
+        single.push(sum);
+        let datagram = packet(&single);
+        let out = rewrite_local_direct(&datagram, &mut table, &shared, 3, 2)
+            .expect("single packet should be retargeted");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(&format!("address={ip};port={pair}")),
+            "{text}"
+        );
+        assert!(!text.contains(&format!("address={ip};port=9103")));
+        assert_eq!(
+            crate::prudp::checksum_with(0, &out[..out.len() - 1]),
+            out[out.len() - 1]
+        );
+        let plen = u16::from_le_bytes(out[11..13].try_into().unwrap()) as usize;
+        let netz = &out[13..13 + plen];
+        assert_eq!(netz[4], 0x15);
+        assert_eq!(
+            crate::prudp::checksum_with(0, &netz[..netz.len() - 1]),
+            netz[netz.len() - 1]
+        );
     }
 
     #[test]
