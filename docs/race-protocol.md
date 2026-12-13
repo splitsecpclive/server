@@ -67,9 +67,9 @@ on each side's own initiated session, answered like a reliable `DATA`.
 
 Fragmentation follows `src/server.rs`: a payload is split into chunks, the
 fragment byte counts 1, 2, … and the last chunk carries 0. In the captures
-the only fragmented payload is 984 bytes (963 + 21); whether the chunk size
-is a fixed 963-ish limit or the socket buffer is **Likely** not fully known
-from eight captures with one example — the server's own 900-byte message
+Payloads are chunked at 963 bytes (977/991-byte datagrams depending on
+header variant; 116 instances across 43 captures, 2026-12-13); the
+server's own 900-byte message
 chunks are accepted by the game, so any chunking that reassembles is fine.
 
 Reliable packets the peer does not acknowledge are resent with the same
@@ -103,7 +103,7 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 | `0x02` | UPDATE | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates | `0x5a4db0` |
 | `0x04` | DELETE | bundle, reliable | Object deletion: `<handle u32>` (**Confirmed**: format from the guest's deletes of the stand-in's car/game-mode objects in combined lobbies, 2026-12-13; the stand-in sends it likewise when quitting at race load) | `0x5a6690` |
 | `0x05` | ACTION | bundle, reliable | Object action/method call (not seen between games in our captures) | `0x5a6700` |
-| `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further | `0x5a6e80` |
+| `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; the counter counts up per sender like other RMC counters (263, 264, … in captures); the meaning is **Likely** a duplication-master acknowledgement of the preceding subtype-1 create, in order | `0x5a6e80` |
 | `0x0a` | EVENT (library name RMC_CALL) | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join | `0x5a6480` |
 | `0x0b` | RMC_RESPONSE | bundle, reliable | A reply per duplicated object after the join-time updates: `0b <counter u16> 01 00 06 00 <state bytes>` (15 bytes) | `0x5a6e10` |
 | `0x0d` | FETCH | bundle, reliable | Answer to `0x01`: `0d 01 00 <station A> <station B>` (11 bytes) | `0x5a67c0` |
@@ -230,14 +230,15 @@ the station clock packet's SyncRequest and SyncResponse above.
 
 ## Car update (29 bytes, type `0x02`)
 
-**Likely.** Each machine sends four cars, its player's and three AI cars, about
-every 233 ms.
+**Confirmed.** Each machine sends four cars, its player's and three AI cars, about
+every 233 ms (four distinct car handles per sender in tunnel captures,
+2026-12-13).
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | `0x02` |
 | 1 | 4 | object ID of the car |
-| 5 | 1 | `0x01` in car updates; unknown |
+| 5 | 1 | dataset 1 (always `0x01` in car updates) |
 | 6 | 23 | car state, below |
 
 Offsets within the car state. Fields marked **Read** were read from the
@@ -309,14 +310,15 @@ early, in both directions. A kind `0x00` noted earlier was not seen in
 |---|---|---|---|
 | 20 | 4 | car, 0–7 | Confirmed |
 | 24 | 4 | state | |
-| 28 | 4 | millisecond timestamp | Likely |
+| 28 | 4 | millisecond timestamp (constant `0x87010f` when state is 5) | Likely |
 
 | State | Meaning | Status |
 |---|---|---|
 | 1 | wrecked | Confirmed: four filmed wrecks |
 | 2, then 3 | back on the track, about 3.4 s after the wreck | Confirmed |
 | 3 alone | placed on the track at the start, every car | Likely |
-| 4, 5 | sent around the end of a race | Guess |
+| 5 alone | placed, the local player's car in the host's burst (fixed timestamp field `0x87010f` in all captures) | Confirmed (captures) |
+| 4 | sent around the end of a race (car 2 seen) | Guess |
 
 AI cars report their wrecks the same way.
 
@@ -405,8 +407,9 @@ the scenery send none.
 
 ### Race progress (kind `0x6f`, 21 bytes)
 
-**Likely.** One byte at offset 20 rising from 0 to 100, about every 5 seconds,
-matching the lobby's "in progress" percentage.
+**Confirmed.** One byte at offset 20 rising in steps (75, 81, 88, …) to 100
+during load, then held at 100 about every 5 seconds (43 captures,
+2026-12-13).
 
 ## Other messages
 
@@ -452,10 +455,9 @@ class is `handle >> 22`. That confirms 3, 4, 5, 6, 18, 19, 20, 22 and 23
 above; `_DO_DefaultCell` has a vtable but no live instances in the host
 process (not a race-tunnel class in a lobby), and class 0's objects have
 no instances with a handle at `+0x3C` in the DO heap - likely transient
-registration objects, C++ class unpinned. Message types `0x04`, `0x08`,
-`0x0b` and `0x10` (some carrying station URLs) are not decoded; neither
-is whose handles are numbered how (the low 22 bits: `0x000xxx` and
-`0x001xxx` both seen for one owner).
+registration objects, C++ class unpinned. Message type `0x0b`'s state bytes are not decoded; handle numbering
+(the low 22 bits: station mid byte plus a per-owner index from
+IDGenerator ranges) is as read in the class table above.
 
 ### Game mode data (type `0x02`, 22 bytes, class 33)
 
