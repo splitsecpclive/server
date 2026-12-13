@@ -440,7 +440,6 @@ struct Peer {
     // NetZ.
     create_counter: u32,
     event_counter: u16,
-    ack_counter: u16,
     objects: HashMap<u32, (u32, u32)>,
     class5: Vec<u32>,
     event_target: u32,
@@ -586,7 +585,6 @@ impl Peer {
             registered: false,
             create_counter: 1,
             event_counter: 2,
-            ack_counter: 1,
             objects: HashMap::new(),
             class5: Vec::new(),
             event_target: 0,
@@ -1194,26 +1192,26 @@ impl FakeStation {
     }
 
     fn send_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        // Station handles in the CONNECT payload (sorted min/max, as
-        // the host's CONNECT to a guest carries both): toward a
-        // non-host guest we know them from the room host's mapping
-        // (third_station / the host's own learned number) even
-        // though this session never learns them directly - sending
-        // zeroes there is what got our sessions dropped in lobby 97
-        // (zero station handles in CONNECT) and leaves the guest's
-        // per-station handler state uncreated. Toward the room host
-        // (or before any mapping) keep the previous behaviour.
+        // Station handles in the CONNECT payload, the sender's
+        // station first, as in every captured CONNECT (the host
+        // sends 0x00C00001 first, to guest and stand-in alike):
+        // toward a non-host guest we know them from the room
+        // host's mapping (third_station / the host's own learned
+        // number) even though this session never learns them
+        // directly. Sending zeroes there is what got our sessions
+        // dropped in lobby 97 and leaves the guest's per-station
+        // handler state uncreated; sending them sorted (min, max)
+        // instead got no CONNECT-ACK at all from a guest
+        // (lobbies 30/31, 2026-12-13). Toward the room host (or
+        // before any mapping) keep the previous behaviour.
         let (a, b) = if self.room_host_pid.is_some_and(|host| host != pid) {
             let my = self.resolve_my_station(pid);
             let their = self.resolve_peer_station(pid, my);
             log_info!("Stand-in: CONNECT stations for PID {pid}: ours={my:#x} theirs={their:#x}");
-            (my.min(their), my.max(their))
+            (my, their)
         } else {
             match self.peers.get(&pid) {
-                Some(peer) if peer.peer_station != 0 => (
-                    peer.peer_station.min(peer.my_station),
-                    peer.peer_station.max(peer.my_station),
-                ),
+                Some(peer) if peer.peer_station != 0 => (peer.my_station, peer.peer_station),
                 _ => (0, 0),
             }
         };
@@ -1455,18 +1453,16 @@ impl FakeStation {
                     ack.extend_from_slice(&b.to_le_bytes());
                     ack.extend_from_slice(&a.to_le_bytes());
                     respond.push(ack);
+                    // Both class-0 creates in this bundle carry
+                    // handle index 1, and a real joiner outcomes
+                    // each by that index (capture 235403: OUTCOME
+                    // 1, OUTCOME 1). A running counter (1, 2) was
+                    // tolerated by a PC host but left a ThinkPad
+                    // host parked after its Station create, the
+                    // rest of its lobby objects unsent (lobbies
+                    // 30/31, 2026-12-13).
                     for _ in 0..2 {
-                        let counter = peer.ack_counter;
-                        peer.ack_counter = peer.ack_counter.wrapping_add(1);
-                        respond.push(vec![
-                            0x08,
-                            (counter & 0xFF) as u8,
-                            (counter >> 8) as u8,
-                            1,
-                            0,
-                            6,
-                            0,
-                        ]);
+                        respond.push(vec![0x08, 1, 0, 1, 0, 6, 0]);
                     }
                 }
                 if third != 0 && third != a {
