@@ -2215,6 +2215,13 @@ impl FakeStation {
         let second = vec![
             self.update_message(slot, 1, &slot_stream),
             self.update_message(peer_game_state, 1, &[2]),
+            // The live-station dataset update a real joiner sends
+            // right after its creates (same stream as the create
+            // blob): the guest's sync/row for this station and its
+            // load validation key on it (lobby 9: without it the
+            // guest showed no row until the host start flush and
+            // aborted 8 -> 12 at load).
+            self.update_message(live_station, 1, &live_station_blob),
         ];
         if let Some(peer) = self.peers.get_mut(&pid) {
             peer.creates_sent = true;
