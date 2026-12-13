@@ -407,8 +407,12 @@ fn encode_packet(
 /// never does in normal numbering (capture-mined 2026-12-13: no
 /// TYPE01-third in host->guest traffic when the guest was
 /// numbered first), so the guest otherwise activates our
-/// session only near its countdown zero. Success is the guest's
-/// SYN to us (and its FETCH ack of our burst) within seconds.
+/// session only near its countdown zero. The bundle also
+/// carries the filled room-state update (`filled_room_stream`):
+/// the guest's roster comes from that object, which the host
+/// leaves zeroed until load. Success is the guest's SYN to us
+/// (and its FETCH ack of our burst) within seconds, and
+/// ARMSTRONG listed on the guest from seed time.
 fn introduction_datagram(
     guest_station: u32,
     host_station: u32,
@@ -417,6 +421,7 @@ fn introduction_datagram(
     session: u8,
     signature: [u8; 4],
     sequence: u16,
+    room_stream: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut msg = vec![0x01, 0x01];
     msg.extend_from_slice(&guest_station.to_le_bytes());
@@ -424,7 +429,11 @@ fn introduction_datagram(
     msg.extend_from_slice(&[0x01, 0x00]);
     msg.extend_from_slice(&fake_station.to_le_bytes());
     msg.extend_from_slice(tail);
-    let payload = netz_packet(0x01, &msg[1..]);
+    let mut members = vec![msg];
+    if let Some(ds) = room_stream {
+        members.push(room_state_update_message(ds));
+    }
+    let payload = bundle(&members);
     encode_packet(
         DATA,
         FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
@@ -435,6 +444,45 @@ fn introduction_datagram(
         0,
         &payload,
     )
+}
+
+/// The room-state stream for the introduction bundle: the tapped
+/// host->guest class-27 dataset-1 stream (97 bytes) with the
+/// three participant slots filled in, as the host itself sends
+/// it at race load (captures 2026-12-13: class-26 slot handles
+/// `(26<<22)|(join-order station<<8)|1` at offset 8, class-31
+/// handles `(31<<22)|(2<<8)|idx` at offset 40, participant
+/// count 3 at offset 72, revision counter at offset 88 bumped;
+/// the stamps at offsets 80 and 89 are left exactly as tapped).
+/// The host leaves the guest's copy zeroed until load, which is
+/// why the guest shows EMPTY SLOT through the lobby countdown;
+/// filling it at seed is the visibility experiment. Join order
+/// in normal numbering is host, guest, stand-in (the only case
+/// that queues an introduction).
+fn filled_room_stream(ds: &[u8]) -> Option<Vec<u8>> {
+    if ds.len() < 97 {
+        return None;
+    }
+    let mut out = ds[..97].to_vec();
+    for z in 0..3u32 {
+        let h = (CLASS_PLAYER_DO_HANDLES << 22) | (z << 8) | 1;
+        out[8 + 4 * z as usize..12 + 4 * z as usize].copy_from_slice(&h.to_le_bytes());
+        let h31 = (CLASS_NEMESIS_TRUCK_UPDATER << 22) | (2 << 8) | (z + 1);
+        out[40 + 4 * z as usize..44 + 4 * z as usize].copy_from_slice(&h31.to_le_bytes());
+    }
+    out[72] = 3;
+    out[88] = out[88].wrapping_add(1);
+    Some(out)
+}
+
+/// A class-27 dataset-1 update member for the tapped room-state
+/// handle (0x006c0007 in both host sessions, captures).
+fn room_state_update_message(ds: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x02];
+    m.extend_from_slice(&((CLASS_ROOM_STATE << 22) | 7).to_le_bytes());
+    m.push(1);
+    m.extend_from_slice(ds);
+    m
 }
 
 struct Unacked {
@@ -549,6 +597,10 @@ struct Peer {
     /// peer. The injected TYPE01-third introduction rides it at
     /// last+2 (see `introduction_datagram`).
     host_guest_last_seq: Option<u16>,
+    /// Latest room-state (class 27) dataset-1 stream tapped from
+    /// the host->guest session (97 bytes): cloned and slot-filled
+    /// for the introduction bundle (see `filled_room_stream`).
+    host_guest_room_ds: Option<Vec<u8>>,
     room_slots: [u32; 8],
     /// The room state's AI-seed stamp (class 27, stream offset 0) and
     /// the game setup's difficulty (class 24, high nibble of its first
@@ -693,6 +745,7 @@ impl Peer {
             host_clock_base: None,
             host_guest_session: None,
             host_guest_last_seq: None,
+            host_guest_room_ds: None,
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
@@ -928,6 +981,16 @@ impl FakeStation {
                 peer.host_guest_last_seq = Some(packet.sequence);
             }
             for m in netz_messages(&packet.payload).unwrap_or_default() {
+                // Track the latest room-state stream toward the
+                // guest (class 27 dataset 1 update, 103-byte
+                // member): cloned for the introduction bundle.
+                if m.len() >= 103 && m[0] == 0x02 && m[5] == 1 {
+                    if let Some(h) = u32_at(&m, 1) {
+                        if (h >> 22) == CLASS_ROOM_STATE {
+                            peer.host_guest_room_ds = Some(m[6..103].to_vec());
+                        }
+                    }
+                }
                 if m.len() >= 25 && m[0] == 0x0A {
                     let method = u16_at(&m, 15).unwrap_or(0);
                     let target = u32_at(&m, 11).unwrap_or(0);
@@ -3708,17 +3771,23 @@ impl FakeStation {
                 .copied()
                 .find(|pid| Some(*pid) != host_pid);
             if let Some(guest_pid) = guest_pid {
-                let tapped = self
-                    .peers
-                    .get(&guest_pid)
-                    .map(|peer| (peer.host_guest_session, peer.host_guest_last_seq));
-                let (session, last_seq) = tapped.unwrap_or_default();
-                if session.is_none() || last_seq.is_none() {
+                let tapped = self.peers.get(&guest_pid).map(|peer| {
+                    (
+                        peer.host_guest_session,
+                        peer.host_guest_last_seq,
+                        peer.host_guest_room_ds.clone(),
+                    )
+                });
+                let (session, last_seq, room_ds) = tapped.unwrap_or_default();
+                let room_stream = room_ds.as_deref().and_then(filled_room_stream);
+                if session.is_none() || last_seq.is_none() || room_stream.is_none() {
                     log_debug!(
-                        "Stand-in: TYPE01-third introduction pending but host->guest addressing/sequence for PID {guest_pid} not tapped yet"
+                        "Stand-in: TYPE01-third introduction pending but host->guest addressing/sequence/room-state for PID {guest_pid} not tapped yet"
                     );
                 }
-                if let (Some((session, signature)), Some(last_seq)) = (session, last_seq) {
+                if let (Some((session, signature)), Some(last_seq), Some(room_stream)) =
+                    (session, last_seq, room_stream)
+                {
                     let sequence = last_seq.wrapping_add(2);
                     let datagram = introduction_datagram(
                         guest_station,
@@ -3728,9 +3797,10 @@ impl FakeStation {
                         session,
                         signature,
                         sequence,
+                        Some(&room_stream),
                     );
                     log_info!(
-                        "Stand-in: injected TYPE01-third introduction toward PID {guest_pid} (guest station {guest_station:#x}, reliable seq {sequence})"
+                        "Stand-in: injected TYPE01-third introduction + filled room state toward PID {guest_pid} (guest station {guest_station:#x}, reliable seq {sequence})"
                     );
                     out.push((guest_pid, datagram));
                     self.introduction_sent = true;
@@ -4377,6 +4447,9 @@ mod tests {
         // (an unreliable attempt was ignored by the guest).
         let mut tail = vec![3, 0, 0, 0, 9, 0];
         tail.extend_from_slice(b"fake-url\0");
+        let mut room_ds = vec![0u8; 97];
+        room_ds[88] = 7;
+        let filled = filled_room_stream(&room_ds).expect("filled");
         let datagram = introduction_datagram(
             0x00C0_0002,
             0x00C0_0001,
@@ -4385,6 +4458,7 @@ mod tests {
             166,
             [9, 8, 7, 6],
             41,
+            Some(&filled),
         );
         let (packet, rest) = parse_packet(&datagram).expect("packet");
         assert!(rest.is_empty());
@@ -4394,7 +4468,7 @@ mod tests {
         assert_ne!(packet.flags & FLAG_RELIABLE, 0);
         assert_eq!(packet.sequence, 41);
         let msgs = netz_messages(&packet.payload).expect("messages");
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs.len(), 2);
         let m = &msgs[0];
         assert_eq!(m[0], 0x01);
         assert_eq!(m[1], 0x01);
@@ -4402,6 +4476,32 @@ mod tests {
         assert_eq!(u32_at(m, 6), Some(0x00C0_0001));
         assert_eq!(u32_at(m, 12), Some(0x00C0_0003));
         assert_eq!(&m[16..], &tail[..]);
+        // Second member: the filled room-state update.
+        let upd = &msgs[1];
+        assert_eq!(upd[0], 0x02);
+        assert_eq!(u32_at(upd, 1), Some(0x06c0_0007));
+        assert_eq!(upd[6 + 72], 3);
+        assert_eq!(upd[6 + 88], 8);
+    }
+
+    #[test]
+    fn filled_room_stream_fills_the_participant_slots() {
+        let mut ds = vec![0u8; 97];
+        ds[80..88].copy_from_slice(&42327u64.to_le_bytes());
+        ds[89..97].copy_from_slice(&193u64.to_le_bytes());
+        let filled = filled_room_stream(&ds).expect("filled");
+        assert_eq!(u32_at(&filled, 8), Some(0x0680_0001));
+        assert_eq!(u32_at(&filled, 12), Some(0x0680_0101));
+        assert_eq!(u32_at(&filled, 16), Some(0x0680_0201));
+        assert_eq!(u32_at(&filled, 40), Some(0x07c0_0201));
+        assert_eq!(u32_at(&filled, 44), Some(0x07c0_0202));
+        assert_eq!(u32_at(&filled, 48), Some(0x07c0_0203));
+        assert_eq!(filled[72], 3);
+        assert_eq!(filled[88], 1);
+        // Stamps untouched.
+        assert_eq!(u64_at(&filled, 80), Some(42327));
+        assert_eq!(u64_at(&filled, 89), Some(193));
+        assert!(filled_room_stream(&[0u8; 10]).is_none());
     }
 
     #[test]
@@ -4440,6 +4540,29 @@ mod tests {
         );
         fake.note_host_guest_clock(1000, 1005, &reliable, Instant::now());
         assert_eq!(fake.peers[&1005].host_guest_last_seq, Some(9));
+        // A class-27 dataset-1 update records the room stream.
+        let mut room = vec![0u8; 97];
+        room[88] = 4;
+        let mut member = vec![0x02];
+        member.extend_from_slice(&0x06c0_0007u32.to_le_bytes());
+        member.push(1);
+        member.extend_from_slice(&room);
+        let room_packet = netz_packet(0x02, &member[1..]);
+        let room_datagram = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            166,
+            [9, 8, 7, 6],
+            10,
+            [0; 4],
+            0,
+            &room_packet,
+        );
+        fake.note_host_guest_clock(1000, 1005, &room_datagram, Instant::now());
+        assert_eq!(
+            fake.peers[&1005].host_guest_room_ds.as_deref(),
+            Some(&room[..])
+        );
     }
 
     #[test]
