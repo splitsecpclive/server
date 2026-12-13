@@ -1427,10 +1427,11 @@ impl Server {
         let mut reader = Reader(parameters);
         let count = reader.u32()?.min(16);
         let targets: Vec<String> = (0..count).map(|_| reader.string()).collect::<Option<_>>()?;
-        let (own, others) = self.lobbies().probe(pid, &targets)?;
+        let pairs = self.lobbies().probe(pid, &targets)?;
+        let others: Vec<u32> = pairs.iter().map(|&(other, _)| other).collect();
         log_info!("Probe: asking PIDs {others:?} to probe PID {pid}");
-        let own = Writer::default().string(&own).0;
-        for other in others {
+        for (other, own) in pairs {
+            let own = Writer::default().string(&own).0;
             self.call_client(other, PROTOCOL_NAT, 2, &own);
         }
         Some(())

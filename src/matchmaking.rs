@@ -580,25 +580,45 @@ impl Matchmaking {
         self.stations.insert(pid, urls);
     }
 
-    /// For NAT traversal: `pid` wants these stations to probe it. Returns the
-    /// URL they should probe and who they are.
-    pub fn probe(&mut self, pid: u32, targets: &[String]) -> Option<(String, Vec<u32>)> {
-        if let Some(tunnel) = &mut self.race_tunnel {
-            // The targets are our ports. A probe goes to one player at a time,
-            // so that its URL can be the one meant for them.
-            let ip = tunnel.ip().to_string();
-            let target = targets.iter().find_map(|url| {
-                let (address, port) = endpoint(url)?;
-                (address == ip).then(|| tunnel.target(pid, port.parse().ok()?))?
-            });
-            if let Some(target) = target {
-                let own = self.stations_for(target, pid)?.into_iter().next()?;
-                return Some((own, vec![target]));
+    /// For NAT traversal: `pid` wants these stations to probe it. Returns,
+    /// per station to ask, who they are and the URL they should probe.
+    /// Every named target that matches is asked: a joiner into a lobby
+    /// with two players names both in one call and waits for both
+    /// sessions, so asking only the first made it leave after ~5 s
+    /// (seen in-game 2026-12-13, lobbies 88/90/91; one target per call
+    /// was the tunnel path's assumption, wrong for multi-target calls).
+    pub fn probe(&mut self, pid: u32, targets: &[String]) -> Option<Vec<(u32, String)>> {
+        if self.race_tunnel.is_some() {
+            // The targets are our ports, one per (target, caller) pair, so
+            // each target is given the caller's URL meant for them.
+            let ip = self.race_tunnel.as_ref()?.ip().to_string();
+            let mut pairs: Vec<(u32, String)> = Vec::new();
+            for url in targets {
+                let Some((address, port)) = endpoint(url) else {
+                    continue;
+                };
+                if address != ip {
+                    continue;
+                }
+                let Ok(port) = port.parse() else { continue };
+                let Some(target) = self.race_tunnel.as_mut()?.target(pid, port) else {
+                    continue;
+                };
+                if pairs.iter().any(|&(other, _)| other == target) {
+                    continue;
+                }
+                let Some(own) = self.stations_for(target, pid)?.into_iter().next() else {
+                    continue;
+                };
+                pairs.push((target, own));
+            }
+            if !pairs.is_empty() {
+                return Some(pairs);
             }
         }
         let own = tag_url(self.stations.get(&pid)?.first()?, pid);
         let wanted: Vec<_> = targets.iter().filter_map(|url| endpoint(url)).collect();
-        let found = self
+        let found: Vec<(u32, String)> = self
             .stations
             .iter()
             .filter(|&(&other, urls)| {
@@ -608,9 +628,9 @@ impl Matchmaking {
                         .filter_map(|url| endpoint(url))
                         .any(|e| wanted.contains(&e))
             })
-            .map(|(&other, _)| other)
+            .map(|(&other, _)| (other, own.clone()))
             .collect();
-        Some((own, found))
+        Some(found)
     }
 
     /// What `viewer` is told about where `target` is.
@@ -1751,11 +1771,14 @@ mod tests {
         assert!(urls.string().unwrap().ends_with("PID=1000;RVCID=1000"));
         assert!(urls.string().unwrap().ends_with("PID=1001;RVCID=1001"));
 
-        let (own, targets) = lobby
+        let pairs = lobby
             .probe(1001, &["prudp:/address=10.0.0.1;port=1;sid=15".into()])
             .unwrap();
-        assert!(own.starts_with("prudp:/address=10.0.0.2;port=2;PID=1001"));
-        assert_eq!(targets, [1000]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, 1000);
+        assert!(pairs[0]
+            .1
+            .starts_with("prudp:/address=10.0.0.2;port=2;PID=1001"));
 
         let notices = lobby.take_notices();
         assert_eq!(notices.len(), 1);
