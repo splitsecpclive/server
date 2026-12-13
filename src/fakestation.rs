@@ -515,6 +515,10 @@ struct Peer {
     /// guest both at load (captured 2026-12-13), and without them
     /// the guest's load gather aborts its fake slot 8 -> 12.
     load_events_sent: bool,
+    /// Delayed slot update toward a guest: the owner bundle's
+    /// creates go out first and the slot/peer-state updates
+    /// 500 ms later (see `send_own_setup`).
+    pending_slot_upd: Option<(Vec<u8>, Instant)>,
     /// When the owner's bundle last went out in this attempt: the
     /// host creating fresh car/game-mode objects at peer state 6
     /// (its retry loop, seen 2026-12-12 at a third race: the bundle
@@ -620,6 +624,7 @@ impl Peer {
             setup4_at: None,
             own_setup_sent: false,
             load_events_sent: false,
+            pending_slot_upd: None,
             last_own_setup_at: None,
             own_idx33: 1,
             own_idx29: 1,
@@ -2521,17 +2526,31 @@ impl FakeStation {
             let physics = self.handle_idx(station, CLASS_PHYSICS_OBJECT_UPDATER, 1);
             messages.push(self.cls30_create_message(pid, physics));
         }
+        // Human, matching the join-time slot create: the host
+        // latches started-as-human either way, but a real guest
+        // applies this update and an AI slot with no AI driver
+        // assigned on its side aborts its load (lobby 8).
+        let slot_stream =
+            self.slot_stream(gamemode, 1, peer_game_state, setup, car, true, &self.name);
+        if self.room_host_pid != Some(pid) {
+            // Toward a guest: creates now, slot + peer-state updates
+            // 500 ms later. The guest applies UPDATEs immediately
+            // but processes CREATEs as deferred jobs, so the slot
+            // update in the same bundle references gamemode/car
+            // objects that do not exist yet on its side and its
+            // gm/car fields stay zero (live scan, lobby 24: slot
+            // copy gm=0 car=0 at race start; the gather then
+            // aborts 8 -> 12). A real owner never hits this
+            // because the host pre-creates its copies before the
+            // bundle, so toward the host the bundle stays whole.
+            self.send_bundle(pid, &messages, now, out);
+            if let Some(peer) = self.peers.get_mut(&pid) {
+                peer.pending_slot_upd = Some((slot_stream, now + Duration::from_millis(500)));
+            }
+            return;
+        }
         messages.extend([
-            // (slot update and peer-state step follow)
-            // Human, matching the join-time slot create: the host
-            // latches started-as-human either way, but a real guest
-            // applies this update and an AI slot with no AI driver
-            // assigned on its side aborts its load (lobby 8).
-            self.update_message(
-                slot,
-                1,
-                &self.slot_stream(gamemode, 1, peer_game_state, setup, car, true, &self.name),
-            ),
+            self.update_message(slot, 1, &slot_stream),
             self.update_message(peer_game_state, 1, &[6]),
         ]);
         self.send_bundle(pid, &messages, now, out);
@@ -2644,6 +2663,7 @@ impl FakeStation {
                         peer.slot_objects_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
+                        peer.pending_slot_upd = None;
                         peer.own_gamemode = 0;
                         peer.host_copy_handles.clear();
                     }
@@ -2669,6 +2689,7 @@ impl FakeStation {
                         peer.setup4_at = None;
                         peer.own_setup_sent = false;
                         peer.load_events_sent = false;
+                        peer.pending_slot_upd = None;
                         peer.host_copy_handles.clear();
                         peer.racing = false;
                     }
@@ -3372,6 +3393,27 @@ impl FakeStation {
             }
             // Delayed setup trigger (see `maybe_send_own_setup`).
             self.maybe_send_own_setup(pid, now, &mut out);
+            // Delayed slot update toward a guest (see `send_own_setup`).
+            let mut pending = None;
+            if let Some(peer) = self.peers.get_mut(&pid) {
+                if peer
+                    .pending_slot_upd
+                    .as_ref()
+                    .is_some_and(|(_, due)| now >= *due)
+                {
+                    pending = peer.pending_slot_upd.take();
+                }
+            }
+            if let Some((stream, _)) = pending {
+                let station = self.station_of(pid);
+                let slot = self.handle(station, CLASS_PLAYER_DO_HANDLES);
+                let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
+                let messages = vec![
+                    self.update_message(slot, 1, &stream),
+                    self.update_message(peer_game_state, 1, &[6]),
+                ];
+                self.send_bundle(pid, &messages, now, &mut out);
+            }
             // Parked car updates from the owner bundle onward
             // (peer state 6) and while racing, so the car is
             // already under the track before the race loads and
