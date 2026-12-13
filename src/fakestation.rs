@@ -2708,6 +2708,7 @@ impl FakeStation {
                         if send {
                             self.send_race_progress_event(pid, now, out);
                             self.send_placed_event(pid, now, out);
+                            self.send_kind69_event(pid, now, out);
                         }
                     }
                     // Not handing the slot to the AI at peer state 7
@@ -3211,6 +3212,33 @@ impl FakeStation {
         self.send_bundle(pid, &[m], now, out);
     }
 
+    /// The host's one-off kind-0x69 load event (36 bytes, captured
+    /// 2026-12-13: header word `04 10 00 00`, sender station,
+    /// sender cDOMessages handle, method 15, body length 16,
+    /// body `[0][clock][0][-1]` mirroring the captured layout),
+    /// sent toward a guest at peer state 7 after the placed
+    /// burst. Undecoded in docs; likely the race-start trigger.
+    fn send_kind69_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let station = self.station_of(pid);
+        let (counter, clock) = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            (peer.next_counter(), peer.clock(now))
+        };
+        let mut m = vec![0x0a];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&[0x04, 0x10, 0, 0]);
+        m.extend_from_slice(&station.to_le_bytes());
+        m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
+        m.extend_from_slice(&DOMESSAGES_PROCESS_MESSAGE.to_le_bytes());
+        m.push(EVENT_KIND_0x69);
+        m.extend_from_slice(&16u16.to_le_bytes());
+        m.extend_from_slice(&0u32.to_le_bytes());
+        m.extend_from_slice(&clock.to_le_bytes());
+        m.extend_from_slice(&60_000u32.to_le_bytes());
+        m.extend_from_slice(&(-1i32).to_le_bytes());
+        self.send_bundle(pid, &[m], now, out);
+    }
+
     fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let (car, state) = {
             let peer = &self.peers[&pid];
@@ -3355,14 +3383,15 @@ impl FakeStation {
             // (peer state 6) and while racing, so the car is
             // already under the track before the race loads and
             // stays there; `start_race` quits the session at
-            // peer state 9. In AI mode (`ai_slot`) none are sent: the
-            // parked drop was rejected for human slots anyway, and in
-            // combined lobbies the guest aborted 8 -> 12 at load with
-            // them coming from peer state 7 (lobbies 6/7, after the
-            // flip and the duplicate placed event were ruled out).
+            // peer state 9. In AI mode none go to the host (it
+            // places our car itself; the parked drop was rejected
+            // for human slots anyway), but toward a guest they are
+            // the owner's first car updates at load (docs step
+            // 11): without a valid car stream its gather aborts
+            // the slot at step 8 (lobbies 19-23).
             let cars_due = {
                 let peer = &self.peers[&pid];
-                !self.ai_slot
+                (!self.ai_slot || self.room_host_pid != Some(pid))
                     && (peer.racing || peer.own_setup_sent)
                     && peer.own_car != 0
                     && now.duration_since(peer.last_cars) >= CARS_EVERY
