@@ -76,3 +76,9 @@ pub(crate) const CLOCK_ADJUST_TIME: u16 = 11;
 pub(crate) const CLOCK_SYNC_REQUEST: u16 = 12;
 /// Clock pulse reply echoing the sender's clock.
 pub(crate) const CLOCK_SYNC_RESPONSE: u16 = 13;
+
+/// cDOMessages (class 23) `ProcessMessage` method ID: every race
+/// EVENT (`EVENT_*` kinds) is an RMC-style call with this method on
+/// the sender's cDOMessages handle (wire-verified in captures).
+#[allow(dead_code)]
+pub(crate) const DOMESSAGES_PROCESS_MESSAGE: u16 = 15;

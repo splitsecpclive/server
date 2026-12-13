@@ -285,7 +285,11 @@ shape.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | `0x0a` |
-| 1 | 16 | partly constant, not decoded |
+| 1 | 2 | RMC counter, counting up per sender |
+| 3 | 4 | Flags (for clock pulses: the station-slot word, above) |
+| 7 | 4 | Source station handle |
+| 11 | 4 | Target object handle (`cDOMessages` for race events, `SessionClock` for clock pulses) |
+| 15 | 2 | Method ID: 15 (`ProcessMessage`) for race events; 11/12/13 for clock pulses |
 | 17 | 1 | kind of event |
 | 18 | 2 | body length: the message length minus 20 |
 | 20 | n | body |
@@ -418,7 +422,7 @@ by their vtables, `game-internals.md`) hold these handles:
 | 19 | `0x04C00xxx` | `Quazal::_DO_cLiveDOStation`, one per game | 37-byte create blob: two clock stamps |
 | 20 | `0x05000006` | `Quazal::_DO_cLiveDORoom`, one per game | 2-byte stream |
 | 22 | `0x05800xxx` | `Quazal::_DO_cNetChatParticipant`, one per game | 13-byte stream: two stamps |
-| 23 | `0x05C00004` | `Quazal::_DO_cDOMessages`, one per game | empty stream |
+| 23 | `0x05C00004` | `Quazal::_DO_cDOMessages`, one per game | method `ProcessMessage` 15 (race events, below); empty stream |
 | 24 | `0x06000005` | `cATVNetDOGameSetup`, one, the host's | `0x02`, 9 bytes: difficulty, mode and track (`02 05 00 00 06 01 <difficulty << 4 \| flag> <mode> <track>`; below) |
 | 25 | `0x0640xxxx` | `cATVNetDOPlayerSetup`, one per game | `0x02`, 41 bytes (dataset 1, player data with the name) and 42 bytes (dataset 2, vehicle data: car model and `KEY=value` settings) |
 | 26 | `0x0680xxxx` | `cATVNetDOPlayerDOHandles`, one per car slot | `0x04`, 5 bytes, names one |

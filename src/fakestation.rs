@@ -2655,14 +2655,12 @@ impl FakeStation {
                     // combined lobby the guest's slot state diverged
                     // from the host's and it aborted 8 -> 12 at load
                     // (lobby 6, 2026-12-13).
-                    if value == 8 {
-                        // Placed, after the owner bundle: a real guest
-                        // processes this session's messages in bursts
-                        // (flushed at load), so the placement must
-                        // queue after our car/gamemode creates, not
-                        // before them (see `send_placed_event`).
-                        self.send_placed_event(pid, now, out);
-                    }
+                    // No placed event (`send_placed_event` kept for
+                    // the record): with clocks fixed the guest steps
+                    // on the host's timer, and the host sends its own
+                    // placement for our car at load — ours may be a
+                    // conflicting duplicate (guest aborts 8 -> 12 at
+                    // load in every combined attempt, lobbies 3-12).
                     if value == 9 {
                         // After the echo above: quit the race
                         // (peer state 2, stay in the room - see
@@ -3114,6 +3112,7 @@ impl FakeStation {
     /// all the guest stalled ~5 s at 7 in lobbies 36-38). Car index
     /// is our station number minus one, as in the captures (host
     /// car 0, ours 2).
+    #[allow(dead_code)]
     fn send_placed_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
         let car_index = (station & 0xFF).saturating_sub(1);
@@ -3126,7 +3125,7 @@ impl FakeStation {
         m.extend_from_slice(&[0x04, 0x10, 0, 0]);
         m.extend_from_slice(&station.to_le_bytes());
         m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
-        m.extend_from_slice(&15u16.to_le_bytes());
+        m.extend_from_slice(&DOMESSAGES_PROCESS_MESSAGE.to_le_bytes());
         m.push(EVENT_CAR_STATE);
         m.extend_from_slice(&12u16.to_le_bytes());
         m.extend_from_slice(&car_index.to_le_bytes());
