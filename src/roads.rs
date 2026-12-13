@@ -250,6 +250,71 @@ pub fn fold(replay: &Replay) -> Totals {
     totals
 }
 
+/// Distinct nodes a car must pass between repeating a node for the
+/// repeat to count as a completed lap. Tracks have hundreds of
+/// nodes (Downtown: 310); 100 keeps partial traversals - notably
+/// fixed-timer elimination races that end before any car laps -
+/// from qualifying, while tolerating nodes skipped between frames.
+const MIN_LAP_NODES: usize = 100;
+/// How far back the lap check walks a car's node sequence.
+const MAX_LAP_LOOKBACK: usize = 512;
+
+/// Whether any car in this replay completed a full lap: its node
+/// sequence revisits a node after passing at least `MIN_LAP_NODES`
+/// distinct nodes. Only such races may feed road-map reconstruction
+/// (see `update`): a partial traversal adds one-sided cells and
+/// crossings that bias the solved node placements.
+pub fn has_full_lap(replay: &Replay) -> bool {
+    let wrecked = wrecked_spans(replay);
+    let mut cars: HashMap<u32, Vec<&Frame>> = HashMap::new();
+    for frame in &replay.frames {
+        if usable(frame) {
+            cars.entry(frame.object).or_default().push(frame);
+        }
+    }
+    for (object, mut frames) in cars {
+        frames.sort_by_key(|frame| frame.time_ms);
+        let mut seen_clocks = HashSet::new();
+        frames.retain(|frame| seen_clocks.insert(frame.clock));
+        let spans = wrecked.get(&object);
+        let is_wrecked = |frame: &Frame| {
+            spans.is_some_and(|spans| spans.iter().any(|&(a, b)| (a..=b).contains(&frame.time_ms)))
+        };
+        let mut seq: Vec<u16> = Vec::new();
+        for frame in &frames {
+            if is_wrecked(frame) {
+                continue;
+            }
+            let node = node_of(frame);
+            if seq.last() != Some(&node) {
+                seq.push(node);
+            }
+        }
+        if car_completed_lap(&seq) {
+            return true;
+        }
+    }
+    false
+}
+
+fn car_completed_lap(seq: &[u16]) -> bool {
+    for j in 0..seq.len() {
+        let mut seen: HashSet<u16> = HashSet::new();
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if seq[k] == seq[j] && seen.len() >= MIN_LAP_NODES {
+                return true;
+            }
+            seen.insert(seq[k]);
+            if seen.len() > MAX_LAP_LOOKBACK {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -814,6 +879,16 @@ pub fn update(accounts: &dyn Accounts, replay_dir: &Path) -> Result<Vec<i16>, St
                 continue;
             }
         };
+        // Only races with a full lap feed the map (see
+        // `has_full_lap`). Mark a skipped match counted with empty
+        // totals so later updates do not retry it.
+        if !has_full_lap(&replay) {
+            accounts.road_fold(id, track, &Totals::default())?;
+            log_info!(
+                "Road map: match {id} (track {track}) not folded: no car completed a full lap"
+            );
+            continue;
+        }
         let totals = fold(&replay);
         if accounts.road_fold(id, track, &totals)? {
             log_info!(
@@ -1041,6 +1116,58 @@ mod tests {
             events: Vec::new(),
             cars: Vec::new(),
         }
+    }
+
+    /// One car per node list, one frame per node, 100 ms apart.
+    fn node_runs(runs: &[Vec<u16>]) -> Replay {
+        let mut frames = Vec::new();
+        for (car, run) in runs.iter().enumerate() {
+            for (step, &node) in run.iter().enumerate() {
+                let t = (step as u32) * 100 + 1000;
+                frames.push(frame(
+                    car as u32 + 1,
+                    t,
+                    node,
+                    [0.0, 0.0, 0.0],
+                    [20.0, 0.0, 0.0],
+                ));
+            }
+        }
+        Replay {
+            match_id: Uuid::from_u128(1),
+            players: Vec::new(),
+            cell: 0.0,
+            frames,
+            events: Vec::new(),
+            cars: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_repeated_node_after_a_long_loop_is_a_full_lap() {
+        let mut run: Vec<u16> = (200..330).collect();
+        run.push(200);
+        assert!(has_full_lap(&node_runs(&[run])));
+    }
+
+    #[test]
+    fn a_partial_traversal_is_not_a_full_lap() {
+        // Fixed-timer races can end mid-lap: no repeated node.
+        let run: Vec<u16> = (200..260).collect();
+        assert!(!has_full_lap(&node_runs(&[run])));
+        // Repeating a node after only a few nodes (backing up,
+        // respawning) is not a lap either.
+        let mut run: Vec<u16> = (200..212).collect();
+        run.push(200);
+        assert!(!has_full_lap(&node_runs(&[run])));
+    }
+
+    #[test]
+    fn any_car_completing_a_lap_counts() {
+        let partial: Vec<u16> = (200..260).collect();
+        let mut lap: Vec<u16> = (300..430).collect();
+        lap.push(300);
+        assert!(has_full_lap(&node_runs(&[partial, lap])));
     }
 
     #[test]

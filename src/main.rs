@@ -257,6 +257,10 @@ fn roads_build(track: &str, files: &[&str]) -> io::Result<()> {
         } else {
             replay::read(std::path::Path::new(file))?
         };
+        if !roads::has_full_lap(&replay) {
+            eprintln!("{file}: skipped (no car completed a full lap)");
+            continue;
+        }
         totals.add(&roads::fold(&replay));
     }
     let map = roads::build(track, &totals);
