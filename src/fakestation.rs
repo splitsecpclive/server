@@ -2302,11 +2302,21 @@ impl FakeStation {
         // for this slot invalid, and its race-start gate never passes.
         let elapsed_us = now.duration_since(self.peers[&pid].created).as_micros() as u32;
         let stamp2 = elapsed_us.wrapping_add(52_027_408);
-        let mut live_station_blob = vec![0, 0, 0, 0, 1];
+        // Live-station (class 19) and chat-participant (class 22)
+        // create streams in the real joiner's form (captured
+        // guest->host join bundle, 2026-12-13): two length words,
+        // a small header, then the same elapsed/stamp pair both
+        // creates carry, zero-padded (46 and 22 bytes). Our
+        // earlier invented layouts were accepted by the host for
+        // racing but may fail its join-completion validation -
+        // the host never introduced us to the guest (no
+        // TYPE01-third in host->guest traffic), which is what
+        // makes the guest delay its session to us by ~30 s.
+        let mut live_station_blob = vec![38u8, 0, 0, 0, 1, 0, 0, 0, 0, 1];
         live_station_blob.extend_from_slice(&elapsed_us.to_le_bytes());
         live_station_blob.extend_from_slice(&stamp2.to_le_bytes());
-        live_station_blob.resize(37, 0);
-        let mut chat_participant_stream = vec![0, 0, 0, 0, 0];
+        live_station_blob.resize(46, 0);
+        let mut chat_participant_stream = vec![18u8, 0, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 0, 0];
         chat_participant_stream.extend_from_slice(&elapsed_us.to_le_bytes());
         chat_participant_stream.extend_from_slice(&stamp2.to_le_bytes());
         // The setup create blob is player data, then a marker byte, then
@@ -2318,7 +2328,10 @@ impl FakeStation {
         let first = vec![
             self.update_message(station, 1, &station_stream),
             self.update_message(station, 4, &[3, 0]),
-            self.create_message(pid, peer_game_state, &[2]),
+            // Peer-state create stream in the real joiner's form
+            // (state as u32 at offset 4); our one-byte form was
+            // accepted for racing, this matches the capture.
+            self.create_message(pid, peer_game_state, &[6, 0, 0, 0, 2, 0, 0, 0, 1, 0]),
             self.create_message(pid, chat_participant, &chat_participant_stream),
             self.create_message(pid, live_station, &live_station_blob),
             self.create_message(pid, setup, &blob25),
@@ -2543,7 +2556,12 @@ impl FakeStation {
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let (gamemode, car) = {
             let peer = self.peers.get_mut(&pid).expect("peer");
-            if peer.own_setup_sent || !(4..=5).contains(&peer.peer_state) {
+            // State 6 included: with valid join-time slot refs a
+            // guest now steps to 6 on its own (mirroring its host
+            // session) before our trigger fires, and gating it out
+            // here skipped the bundle entirely (lobby 42 gather
+            // abort). The creates are still what its gather needs.
+            if peer.own_setup_sent || !(4..=6).contains(&peer.peer_state) {
                 return;
             }
             // Fresh handle indices per attempt, as a real owner's
@@ -2657,7 +2675,7 @@ impl FakeStation {
         let ready = {
             let peer = &self.peers[&pid];
             !peer.own_setup_sent
-                && (4..=5).contains(&peer.peer_state)
+                && (4..=6).contains(&peer.peer_state)
                 && (peer.slot_finalized
                     || ((peer.own_car != 0 || peer.established_sent)
                         && peer
