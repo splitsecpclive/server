@@ -222,6 +222,12 @@ if ($NoStandin) {
     # the default ("1" = the server's default invisible name).
     $env:SPLITSECPC_STANDIN = '1'
 }
+if (-not (Test-Path Env:SPLITSECPC_STANDIN_START_DELAY_SECS)) {
+    # Hold the stand-in's sync toward the host (its countdown gate)
+    # for two minutes after it joins: time to join and settle with
+    # three players in the lobby before the race autostarts.
+    $env:SPLITSECPC_STANDIN_START_DELAY_SECS = '120'
+}
 if ($StandinPeer -and -not $NoStandin) {
     $env:SPLITSECPC_STANDIN_PEER = '1'
     # The lobby server must not hand the race tunnel to a tunnels process.

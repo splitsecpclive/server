@@ -708,6 +708,13 @@ pub struct FakeStation {
     /// state 7 was not enough (host copy already human, seen
     /// 2026-12-12). Experiment, off by default.
     ai_slot: bool,
+    /// `SPLITSECPC_STANDIN_START_DELAY_SECS`: hold our own-objects
+    /// sync toward the room host for this long after the session
+    /// starts. The host's countdown gate needs every slot valid,
+    /// so the lobby waits (all rows visible, guest synced) until
+    /// the delay expires instead of starting the race seconds
+    /// after the stand-in joins. Off by default.
+    start_delay: Duration,
 }
 
 impl FakeStation {
@@ -723,6 +730,10 @@ impl FakeStation {
             room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
+            start_delay: std::env::var("SPLITSECPC_STANDIN_START_DELAY_SECS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .map_or(Duration::ZERO, Duration::from_secs),
         }
     }
 
@@ -2164,6 +2175,15 @@ impl FakeStation {
 
     /// Create our lobby objects and send their datasets (the joiner's part).
     fn send_own_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        // Optional start delay toward the room host (see
+        // `start_delay`): hold the sync that completes the host's
+        // countdown gate; the tick fallback retries after expiry.
+        if self.room_host_pid == Some(pid) && !self.start_delay.is_zero() {
+            let peer = self.peers.get(&pid).expect("peer");
+            if now.duration_since(peer.created) < self.start_delay {
+                return;
+            }
+        }
         let station_stream = {
             let peer = self.peers.get(&pid).expect("peer");
             if peer.creates_sent {
