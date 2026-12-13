@@ -2452,20 +2452,14 @@ impl FakeStation {
         let messages = vec![
             self.create_message(pid, gamemode, &[0u8; 16]),
             self.create_message(pid, car, &car_create_stream),
-            // Human, unless the slot is being handed to the AI
-            // (`ai_slot`): then the bundle must not re-assert it.
+            // Human, matching the join-time slot create: the host
+            // latches started-as-human either way, but a real guest
+            // applies this update and an AI slot with no AI driver
+            // assigned on its side aborts its load (lobby 8).
             self.update_message(
                 slot,
                 1,
-                &self.slot_stream(
-                    gamemode,
-                    1,
-                    peer_game_state,
-                    setup,
-                    car,
-                    !self.ai_slot,
-                    &self.name,
-                ),
+                &self.slot_stream(gamemode, 1, peer_game_state, setup, car, true, &self.name),
             ),
             self.update_message(peer_game_state, 1, &[6]),
         ];
