@@ -497,6 +497,10 @@ struct Peer {
     /// car models they determine the AI driver pick every game makes
     /// locally (`crate::aidrivers`), logged at the AI handover.
     room_seed: u32,
+    /// Latest room-state (class 27) dataset-1 stream from this
+    /// peer, cached for the burst-time mirror toward a guest
+    /// (`send_established`).
+    room_state_stream: Option<Vec<u8>>,
     difficulty: Option<u8>,
     /// Race setup, the owner's part (match 268): the host creates our
     /// game-mode and car objects for our slot, and the owner then
@@ -634,6 +638,7 @@ impl Peer {
             host_clock_base: None,
             room_slots: [0; 8],
             room_seed: 0,
+            room_state_stream: None,
             difficulty: None,
             slot_finalized: false,
             host_slot_objects: false,
@@ -1821,6 +1826,9 @@ impl FakeStation {
                 CLASS_ROOM_STATE => {
                     peer.seen_room_state = true;
                     room_host_now = true;
+                    if subtype == 2 && message.len() > 27 {
+                        peer.room_state_stream = Some(message[27..].to_vec());
+                    }
                 }
                 _ => {}
             }
@@ -2278,6 +2286,29 @@ impl FakeStation {
             self.create_message(pid, self.handle_idx(my_station, CLASS_DO_MESSAGES, 4), &[]),
         ];
         self.send_bundle(pid, &singles, now, out);
+        // Room-state mirror (ack-gate experiment): the host's latest
+        // class-27 stream, as it arrived on our host session, sent
+        // toward the guest right after the burst. In lobby 41's
+        // capture the host's single room-state update in the
+        // host->guest session immediately preceded the guest's
+        // reciprocal SYN to the fake (~30 s after our burst; the
+        // guest otherwise activates our session only near countdown
+        // zero). If the guest treats a room-state update in this
+        // session as its launch trigger too, it should ack within
+        // seconds instead. The class-27 handle is the host's
+        // (station 1) in this session's numbering.
+        let room_state = self
+            .room_host_pid
+            .and_then(|host| self.peers.get(&host))
+            .and_then(|peer| peer.room_state_stream.clone());
+        if let Some(stream) = room_state {
+            let msg = self.update_message(self.handle_idx(1, CLASS_ROOM_STATE, 1), 1, &stream);
+            log_debug!(
+                "Stand-in: mirrored room state ({} bytes) toward PID {pid} at burst",
+                stream.len()
+            );
+            self.send_bundle(pid, &[msg], now, out);
+        }
     }
 
     /// A kind-0 event from the joining peer (bundle member type
@@ -3048,6 +3079,9 @@ impl FakeStation {
             }
             CLASS_ROOM_STATE => {
                 let peer = self.peers.get_mut(&pid).expect("peer");
+                if dataset == 1 {
+                    peer.room_state_stream = Some(stream.to_vec());
+                }
                 // The seed stamp leads the stream (message offset 6).
                 if let Some(seed) = u32_at(message, 6) {
                     peer.room_seed = seed;
