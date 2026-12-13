@@ -2185,6 +2185,30 @@ impl FakeStation {
         m
     }
 
+    /// A class-30 physics updater create with an empty dataset,
+    /// byte-mirroring the host's (subtype 2, blob total 5, data
+    /// length 1, single zero byte; captured 2026-12-13). Our
+    /// `create_message` cannot emit the zero dataset id.
+    fn cls30_create_message(&mut self, pid: u32, handle: u32) -> Vec<u8> {
+        let counter = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let counter = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            counter
+        };
+        let station = self.station_of(pid);
+        let mut m = vec![0x10];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&2u32.to_le_bytes());
+        m.extend_from_slice(&handle.to_le_bytes());
+        m.extend_from_slice(&((CLASS_STATION << 22) | station).to_le_bytes());
+        m.push(2);
+        m.extend_from_slice(&5u32.to_le_bytes());
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.push(0);
+        m
+    }
+
     /// Create our lobby objects and send their datasets (the joiner's part).
     fn send_own_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         // Optional start delay toward the room host (see
@@ -2497,6 +2521,14 @@ impl FakeStation {
             self.create_message(pid, gamemode, &[0u8; 16]),
             self.create_message(pid, car, &car_create_stream),
         ];
+        // The host creates a class-30 physics updater for this slot
+        // in the host session (captured 2026-12-13); toward a guest
+        // we are the session host for it, and without the object
+        // the guest's load gather aborts the slot 8 -> 12 (lobby 22).
+        if self.room_host_pid != Some(pid) {
+            let physics = self.handle_idx(station, CLASS_PHYSICS_OBJECT_UPDATER, 1);
+            messages.push(self.cls30_create_message(pid, physics));
+        }
         messages.extend([
             // (slot update and peer-state step follow)
             // Human, matching the join-time slot create: the host
@@ -3173,7 +3205,9 @@ impl FakeStation {
         m.extend_from_slice(&station.to_le_bytes());
         m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
         m.extend_from_slice(&DOMESSAGES_PROCESS_MESSAGE.to_le_bytes());
-        m.extend_from_slice(&[EVENT_RACE_PROGRESS, 1, 0, 0]);
+        // Payload: kind, state 1, progress byte — the host's rises
+        // across the load burst to 100 (0x64) as loading completes.
+        m.extend_from_slice(&[EVENT_RACE_PROGRESS, 1, 0, 100]);
         self.send_bundle(pid, &[m], now, out);
     }
 
