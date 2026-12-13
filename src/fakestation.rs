@@ -815,8 +815,10 @@ impl FakeStation {
     /// adopted host clock (host->fake epoch) jumped the guest's
     /// pooled clock back 13 s in lobby 44, presenting its own
     /// frame (offset ~0) jumped its countdown +8 s in lobby 47
-    /// when our pulses started pooling. Lone clock pulses are
-    /// small; larger datagrams are bundles and skipped.
+    /// when our pulses started pooling. (An earlier 256-byte
+    /// datagram gate missed pulses bundled with other traffic -
+    /// lobby 48 still jumped +5 s - so every host->guest datagram
+    /// is scanned.)
     pub fn note_host_guest_clock(
         &mut self,
         host_pid: u32,
@@ -824,7 +826,7 @@ impl FakeStation {
         datagram: &[u8],
         now: Instant,
     ) {
-        if self.room_host_pid != Some(host_pid) || datagram.len() > 256 {
+        if self.room_host_pid != Some(host_pid) {
             return;
         }
         let Some(peer) = self.peers.get_mut(&guest_pid) else {
@@ -839,6 +841,9 @@ impl FakeStation {
                     if method == CLOCK_SYNC_REQUEST && (target >> 22) == CLASS_SESSION_CLOCK {
                         if let Some(clock) = u32_at(&m, 17) {
                             peer.host_clock_base = Some((clock, now));
+                            log_debug!(
+                                "Stand-in: tapped host->guest clock {clock} for PID {guest_pid}"
+                            );
                         }
                     }
                 }
