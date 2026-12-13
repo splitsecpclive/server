@@ -903,6 +903,11 @@ impl FakeStation {
             // exactly this session.
             if packet.kind == DATA && peer.host_guest_session.is_none() {
                 peer.host_guest_session = Some((packet.session, packet.signature));
+                log_debug!(
+                    "Stand-in: tapped host->guest session {} sig {} for PID {guest_pid}",
+                    packet.session,
+                    crate::hex(&packet.signature)
+                );
             }
             for m in netz_messages(&packet.payload).unwrap_or_default() {
                 if m.len() >= 25 && m[0] == 0x0A {
@@ -1723,6 +1728,10 @@ impl FakeStation {
                 } else {
                     0
                 };
+                log_info!(
+                    "Stand-in: ver-01 mapping from PID {pid}: len={} ours={a:#x} theirs={b:#x} third={third:#x}",
+                    message.len()
+                );
                 let mut respond = Vec::new();
                 {
                     let peer = self.peers.get_mut(&pid).expect("peer");
@@ -3685,6 +3694,11 @@ impl FakeStation {
                     .peers
                     .get(&guest_pid)
                     .and_then(|peer| peer.host_guest_session);
+                if session.is_none() {
+                    log_debug!(
+                        "Stand-in: TYPE01-third introduction pending but no tapped host->guest session for PID {guest_pid} yet"
+                    );
+                }
                 if let Some((session, signature)) = session {
                     let datagram = introduction_datagram(
                         guest_station,
@@ -3701,6 +3715,8 @@ impl FakeStation {
                     self.introduction_sent = true;
                     self.pending_introduction = None;
                 }
+            } else {
+                log_debug!("Stand-in: TYPE01-third introduction pending but no guest peer yet");
             }
         }
         for pid in self.order.clone() {
