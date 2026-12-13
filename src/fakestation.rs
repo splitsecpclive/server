@@ -1908,9 +1908,13 @@ impl FakeStation {
         if learned != 0 && learned != my_station {
             return learned;
         }
+        // Full station handle, not the bare number: a bare 2/3 in
+        // the CONNECT payload (lobby 33, where the host's mapping
+        // to us carried no third station) is dropped by the guest
+        // without a CONNECT-ACK.
         match my_station & 0xFF {
-            2 => 3,
-            _ => 2,
+            2 => (CLASS_STATION << 22) | 3,
+            _ => (CLASS_STATION << 22) | 2,
         }
     }
 
