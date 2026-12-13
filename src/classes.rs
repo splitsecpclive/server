@@ -57,9 +57,11 @@ pub(crate) const EVENT_POWER_PLAY: u8 = 0x64;
 pub(crate) const EVENT_CAR_STATE: u8 = 0x67;
 /// Takedown event kind.
 pub(crate) const EVENT_TAKEDOWN: u8 = 0x68;
-/// Host load broadcast kind (undecoded; sent once per race after
-/// the placed burst, 36 bytes, 16-byte body ending in -1).
-pub(crate) const EVENT_KIND_0x69: u8 = 0x69;
+/// Countdown/timer event kind (36 bytes): stage bodies
+/// `[0][start clock ms][duration ms][-1]` (60000, then 20000
+/// 60 s later) and ticks `[1][0][0][0..2]`, host-sent at load
+/// and during the race (decoded from captures, 2026-12-13).
+pub(crate) const EVENT_KIND_0X69: u8 = 0x69;
 /// Race-progress event kind.
 #[allow(dead_code)]
 pub(crate) const EVENT_RACE_PROGRESS: u8 = 0x6f;

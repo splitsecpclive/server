@@ -3212,12 +3212,11 @@ impl FakeStation {
         self.send_bundle(pid, &[m], now, out);
     }
 
-    /// The host's one-off kind-0x69 load event (36 bytes, captured
-    /// 2026-12-13: header word `04 10 00 00`, sender station,
-    /// sender cDOMessages handle, method 15, body length 16,
-    /// body `[0][clock][0][-1]` mirroring the captured layout),
-    /// sent toward a guest at peer state 7 after the placed
-    /// burst. Undecoded in docs; likely the race-start trigger.
+    /// The host's kind-0x69 countdown/timer event, stage 1 (36
+    /// bytes, captured 2026-12-13: header word `04 10 00 00`,
+    /// sender station, sender cDOMessages handle, method 15,
+    /// body length 16, body `[0][clock][60000][-1]`), sent
+    /// toward a guest at peer state 7 after the placed burst.
     fn send_kind69_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let station = self.station_of(pid);
         let (counter, clock) = {
@@ -3230,7 +3229,7 @@ impl FakeStation {
         m.extend_from_slice(&station.to_le_bytes());
         m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
         m.extend_from_slice(&DOMESSAGES_PROCESS_MESSAGE.to_le_bytes());
-        m.push(EVENT_KIND_0x69);
+        m.push(EVENT_KIND_0X69);
         m.extend_from_slice(&16u16.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes());
         m.extend_from_slice(&clock.to_le_bytes());

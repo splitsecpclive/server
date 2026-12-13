@@ -101,7 +101,7 @@ rejected as invalid; `0xfe` is silently accepted, `0xff` is EOS.
 | `0x00` | JOIN_REQUEST | alone, reliable | Join request carrying one AuthenticationInfo (below), sent once by the joining station right after the host's `0x15` answer; the host reciprocates with its own SYN about 12 ms after receiving it, and not before (match 199) | `0x5a6110` |
 | `0x01` | JOIN_RESPONSE | bundle, reliable | Station/session mapping with a response byte, sent once by the side that initiated the second session, right after it connects: `01 01 <station A> <station B> 00 00` (12 bytes; the second byte is the response code the handler logs) | `0x5a6330` |
 | `0x02` | UPDATE | bundle, reliable or not | Duplicated-object data: `<handle u32> <dataset u8> <stream>`. Reliable for setup objects, unreliable for car updates | `0x5a4db0` |
-| `0x04` | DELETE | bundle, reliable | Object deletion: `<handle u32>` (**Likely**; format assumed — not seen between games in our captures; the stand-in sends it for its car and game-mode objects when quitting at race load, 2026-12-12, effectiveness checked live) | `0x5a6690` |
+| `0x04` | DELETE | bundle, reliable | Object deletion: `<handle u32>` (**Confirmed**: format from the guest's deletes of the stand-in's car/game-mode objects in combined lobbies, 2026-12-13; the stand-in sends it likewise when quitting at race load) | `0x5a6690` |
 | `0x05` | ACTION | bundle, reliable | Object action/method call (not seen between games in our captures) | `0x5a6700` |
 | `0x08` | CALL_OUTCOME | bundle, reliable | `08 <counter u16> 01 00 06 00` (7 bytes). Sent by the receiving side after object migrations and at join; exact meaning **Likely** a duplication-master acknowledgement, not decoded further | `0x5a6e80` |
 | `0x0a` | EVENT (library name RMC_CALL) | bundle, reliable; alone, unreliable | In a bundle: an event (below). Alone: the station clock packet below, every 2 s and in a burst at join | `0x5a6480` |
@@ -294,8 +294,14 @@ shape.
 | 18 | 2 | body length: the message length minus 20 |
 | 20 | n | body |
 
-Kinds seen: `0x64` power play, `0x67` car state, `0x68` takedown and `0x6f`
-race progress, below, and the undecoded `0x00` and `0x69`.
+Kinds seen: `0x64` power play, `0x67` car state, `0x68` takedown, `0x69`
+countdown/timer and `0x6f` race progress, below. Kind `0x69` (36 bytes,
+host-sent at load and during the race) has two body shapes: stages
+`[0][start clock ms][duration ms][-1]` (60000, then 20000 60 s later)
+and ticks `[1][0][0][0..2]` (decoded from 39 captures, 2026-12-13).
+Kind `0x6d` (80 bytes, 60-byte all-zero body) was seen once per session
+early, in both directions. A kind `0x00` noted earlier was not seen in
+42 tunnel captures (2026-12-13).
 
 ### Car state (kind `0x67`, 32 bytes)
 
@@ -636,6 +642,10 @@ Start (peer state 8, then 9):
     on the grid. The race-progress event (kind `0x6f`) starts at 1 and is
     sent by the host alone about every 5 s. The owner of each car sends
     its car-state event (kind `0x67`, state 3, placed) and game mode data.
+Toward a guest the stand-in mirrors the placed event, a race-progress
+event and the kind-`0x69` countdown stage at peer state 7, plus parked
+car updates from the owner bundle onward (combined lobbies,
+2026-12-13; effectiveness at the guest gather still being verified).
 
 Finish (peer state 10, then 11, then 2):
 
