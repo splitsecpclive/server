@@ -2879,21 +2879,15 @@ impl FakeStation {
         let station = self.station_of(pid);
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let vehicle = self.vehicle_data_stream(pid);
-        let mut messages = vec![
+        let messages = vec![
             self.update_message(setup, 1, &self.player_data_stream()),
             self.update_message(setup, 2, &vehicle),
         ];
-        if self.ai_slot {
-            // Clear the human byte already at the state-3 refresh,
-            // before the host creates its copies of our slot and
-            // populates the AI slots: flipping only at peer state 7
-            // left the host's copy human (flags 0x42/0x52, default
-            // livery, parked at the grid), seen 2026-12-12.
-            let slot = self.handle(station, CLASS_PLAYER_DO_HANDLES);
-            let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
-            let stream = self.slot_stream(0, 1, peer_game_state, setup, 0, false, &self.name);
-            messages.push(self.update_message(slot, 1, &stream));
-        }
+        // No slot flip here either (see the peer-state handler): the
+        // state-3 refresh used to republish our slot with the human
+        // byte cleared and zeroed gamemode/car handles. The host
+        // ignores it, but a real guest queues it through the
+        // countdown with an invalid slot (no row, load abort).
         self.peers.get_mut(&pid).expect("peer").vehicle_sent = Some(vehicle);
         self.send_bundle(pid, &messages, now, out);
     }
