@@ -923,11 +923,12 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes stand-ins so a public lobby always has at least
-    /// three participants (the game's automatic-countdown count), even
-    /// with a single real player: stand-ins join immediately when the
-    /// lobby is created, leave again as real players join, and are
-    /// re-added when real players leave. The configured stand-ins are a
+    /// Adds or removes the stand-in so a public lobby with two real
+    /// players has a third participant (the game's automatic-countdown
+    /// count): with fewer than two real players none is added (the
+    /// lobby waits, however long a guest takes to join), and it leaves
+    /// again when a real player leaves or a third real player joins.
+    /// The configured stand-ins are a
     /// server-wide pool
     /// (`SPLITSECPC_MAX_STANDIN_COUNT` is how many may exist in total;
     /// unset is unlimited), shared between simultaneous public lobbies
@@ -961,15 +962,13 @@ impl Matchmaking {
             } else {
                 usize::from(gathering.max)
             };
-            // Top the lobby up to three participants, stand-ins making
-            // up the difference; never beyond its slot count. None yet
-            // while there are no real participants: at registration the
-            // host is not counted yet, and stand-ins added then would
-            // reach nobody — the host would never be told they joined.
-            let desired = if gathering.is_public() == Some(true) && !real.is_empty() {
-                3usize
-                    .saturating_sub(real.len())
-                    .min(slots.saturating_sub(real.len()))
+            // One stand-in as the third participant, but only once two
+            // real players are in: a lone host's lobby simply waits in
+            // WAITING (however long the guest takes to join) instead of
+            // filling with stand-ins and counting down. Never beyond
+            // its slot count.
+            let desired = if gathering.is_public() == Some(true) && real.len() == 2 {
+                1usize.min(slots.saturating_sub(real.len()))
             } else {
                 0
             };
@@ -1814,25 +1813,28 @@ mod tests {
     }
 
     #[test]
-    fn the_standin_joins_a_public_lobby_immediately() {
+    fn the_standin_joins_once_a_second_real_player_is_in() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
 
-        // The host alone already gets the stand-in, so the lobby reaches
-        // the game's countdown count of three with a single real player.
+        // The host alone gets no stand-in: the lobby waits in WAITING
+        // until a second real player joins, however long that takes.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
 
-        // A second real player joining keeps the stand-in (the joiner
-        // learns the full participant list on joining; only the host got
-        // a join notice for the stand-in).
+        // The second real player joining brings the stand-in in as the
+        // third participant (inserted right after the host), and both
+        // real players get a join notice for it.
         lobby.join(1001, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
         let notices = lobby.take_notices();
         assert!(notices.iter().any(|notice| notice.to == 1000
+            && notice.kind == NOTIFY_JOIN
+            && notice.source == STANDIN_PID));
+        assert!(notices.iter().any(|notice| notice.to == 1001
             && notice.kind == NOTIFY_JOIN
             && notice.source == STANDIN_PID));
     }
@@ -1842,20 +1844,22 @@ mod tests {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.standin_delay = Duration::from_secs(60);
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
         lobby
             .standin_due
             .insert(1, Instant::now() + lobby.standin_delay);
 
-        // Not yet due: nobody is added (the lobby stays in
-        // WAITING so a real guest can sync with the host first).
+        // Not yet due: nobody is added.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
 
-        // Due: the top-up runs.
+        // Due: the stand-in joins as the third participant.
         lobby.refresh_due_standins(Instant::now() + Duration::from_secs(61));
-        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
     }
 
     #[test]
@@ -1868,33 +1872,40 @@ mod tests {
         for (pid, _) in &peers {
             lobby.register_stations(*pid, vec!["prudp:/address=10.0.0.9;port=9".into()]);
         }
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
-        let mut second = gathering(2, 0, 1, &[2000]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.4;port=4".into()]);
+        let mut second = gathering(2, 0, 1, &[2000, 2001]);
         second.host = 2000;
         second.owner = 2000;
         lobby.gatherings.insert(2, second);
         lobby.register_stations(2000, vec!["prudp:/address=10.0.0.2;port=2".into()]);
-        let mut third = gathering(3, 0, 1, &[3000]);
+        lobby.register_stations(2001, vec!["prudp:/address=10.0.0.5;port=5".into()]);
+        let mut third = gathering(3, 0, 1, &[3000, 3001]);
         third.host = 3000;
         third.owner = 3000;
         lobby.gatherings.insert(3, third);
         lobby.register_stations(3000, vec!["prudp:/address=10.0.0.3;port=3".into()]);
+        lobby.register_stations(3001, vec!["prudp:/address=10.0.0.6;port=6".into()]);
 
-        // At most two per lobby, taken from the pool in order.
+        // One stand-in per lobby with two real players, taken from the
+        // pool in order.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
         lobby.refresh_standin(2);
-        assert_eq!(lobby.gatherings[&2].participants, [2000, 1026, 1027]);
+        assert_eq!(lobby.gatherings[&2].participants, [2000, 1025, 2001]);
         // The third lobby gets only what is left of the pool.
         lobby.refresh_standin(3);
-        assert_eq!(lobby.gatherings[&3].participants, [3000, 1028]);
+        assert_eq!(lobby.gatherings[&3].participants, [3000, 1026, 3001]);
 
-        // A second real player joining lobby 1 frees one stand-in slot
-        // (the lobby stays topped up at three participants).
-        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.4;port=4".into()]);
-        lobby.join(1001, 1, "").unwrap();
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
+        // A third real player joining lobby 1 frees its stand-in back
+        // to the pool.
+        lobby.register_stations(1002, vec!["prudp:/address=10.0.0.7;port=7".into()]);
+        lobby.join(1002, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
+        assert!(!lobby.stations.contains_key(&1024));
     }
 
     #[test]
@@ -1906,21 +1917,24 @@ mod tests {
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
         lobby.register_stations(1002, vec!["prudp:/address=10.0.0.3;port=3".into()]);
 
-        // Host alone: topped up to three with both stand-ins.
+        // Host alone: no stand-ins (the lobby waits for a second real
+        // player, however long that takes).
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
 
-        // A real player joining frees a stand-in slot.
+        // A second real player joining brings one stand-in in as third.
         lobby.join(1001, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
 
-        // And a stand-in returns when they leave, back to three (inserted
-        // right after the host, ahead of the stand-in already there).
+        // When they leave, the stand-in goes again.
         lobby.leave(1001, 1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1025, 1024]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert!(!lobby.stations.contains_key(&1024));
 
-        // Further real joins free the remaining stand-in slots.
+        // Two real players again bring the stand-in back; a third real
+        // player frees it for good.
         lobby.join(1001, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
         lobby.join(1002, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
         assert!(!lobby.stations.contains_key(&1024));
@@ -1930,39 +1944,40 @@ mod tests {
     #[test]
     fn standins_are_allocated_lazily_up_to_the_cap() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(Some(3), "Stand-in", "");
+        lobby.set_standin_pool(Some(2), "Stand-in", "");
         let accounts = Arc::new(RecordingAccounts::default());
         lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
-        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
-        let mut second = gathering(2, 0, 1, &[2000]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.4;port=4".into()]);
+        let mut second = gathering(2, 0, 1, &[2000, 2001]);
         second.host = 2000;
         second.owner = 2000;
         lobby.gatherings.insert(2, second);
         lobby.register_stations(2000, vec!["prudp:/address=10.0.0.2;port=2".into()]);
-        let mut third = gathering(3, 0, 1, &[3000]);
+        lobby.register_stations(2001, vec!["prudp:/address=10.0.0.5;port=5".into()]);
+        let mut third = gathering(3, 0, 1, &[3000, 3001]);
         third.host = 3000;
         third.owner = 3000;
         lobby.gatherings.insert(3, third);
         lobby.register_stations(3000, vec!["prudp:/address=10.0.0.3;port=3".into()]);
+        lobby.register_stations(3001, vec!["prudp:/address=10.0.0.6;port=6".into()]);
 
-        // Two allocated for the first lobby, one more (the cap) for the
-        // second, none for the third; display names stay empty.
+        // One allocated for each of the first two lobbies (the cap),
+        // none for the third; display names stay empty.
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants.len(), 3);
         lobby.refresh_standin(2);
-        assert_eq!(lobby.gatherings[&2].participants.len(), 2);
+        assert_eq!(lobby.gatherings[&2].participants.len(), 3);
         lobby.refresh_standin(3);
-        assert_eq!(lobby.gatherings[&3].participants, [3000]);
-        assert_eq!(lobby.standins.len(), 3);
+        assert_eq!(lobby.gatherings[&3].participants, [3000, 3001]);
+        assert_eq!(lobby.standins.len(), 2);
         assert!(lobby.standins.iter().all(|standin| standin.name.is_empty()));
         assert_eq!(
             *accounts.0.lock().unwrap(),
-            [
-                "Stand-in".to_string(),
-                "Stand-in 2".to_string(),
-                "Stand-in 3".to_string()
-            ]
+            ["Stand-in".to_string(), "Stand-in 2".to_string()]
         );
     }
 
@@ -1974,17 +1989,21 @@ mod tests {
             Some(Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>);
         for id in 1..=3u32 {
             let host = 1000 * id;
-            let mut game = gathering(id, 0, 1, &[host]);
+            let mut game = gathering(id, 0, 1, &[host, host + 1]);
             game.host = host;
             game.owner = host;
             lobby.gatherings.insert(id, game);
             lobby.register_stations(host, vec![format!("prudp:/address=10.0.0.{id};port={id}")]);
+            lobby.register_stations(
+                host + 1,
+                vec![format!("prudp:/address=10.0.1.{id};port={id}")],
+            );
             lobby.refresh_standin(id);
             assert_eq!(lobby.gatherings[&id].participants.len(), 3);
         }
-        assert_eq!(lobby.standins.len(), 6);
+        assert_eq!(lobby.standins.len(), 3);
         assert_eq!(lobby.standins[0].name, "Stand-in");
-        assert_eq!(lobby.standins[5].name, "Stand-in 6");
+        assert_eq!(lobby.standins[2].name, "Stand-in 3");
     }
 
     #[test]
@@ -1997,7 +2016,9 @@ mod tests {
         assert!(lobby.gatherings[&1].participants.is_empty());
         assert!(lobby.take_notices().is_empty());
 
-        // Once the host is a participant, stand-ins join and it is told.
+        // Once the host alone is a participant, still no stand-in; with
+        // a second real player counted, one joins as third and the
+        // players are told.
         lobby
             .gatherings
             .get_mut(&1)
@@ -2005,7 +2026,15 @@ mod tests {
             .participants
             .push(1000);
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        lobby
+            .gatherings
+            .get_mut(&1)
+            .unwrap()
+            .participants
+            .push(1001);
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
         assert!(lobby
             .take_notices()
             .iter()
