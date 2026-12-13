@@ -4,7 +4,7 @@ Self-hostable multiplayer server, tunnel and relay for the game Split/Second, re
 
 ## Status
 
-Verified with the game (2026-12-03): sign-in (`Login` to `Register`), an empty friends list, and hosting a public race lobby (WAITING FOR PLAYERS). The lobby run had Back on Air installed with `online_server = 127.0.0.1`, `online_autologin = false`, `online_relay = off`.
+Verified with the game (2026-12-03): sign-in (`Login` to `Register`), an empty friends list, and hosting a public race lobby (WAITING FOR PLAYERS).
 
 Also verified: a second game (over the LAN, through the relay) joining a public lobby; both screens listed both players. That used NAT probe forwarding, `RequestURLs`, join notifications (`SPLITSECPC_NOTIFICATIONS=1`, which the game answered successfully) and direct UDP 9103 between the two machines.
 
@@ -18,15 +18,13 @@ Both games then returned to the lobby, and a second race started from it.
 
 Also verified: with direct game-to-game traffic blocked by firewall, `SPLITSECPC_RACE_TUNNEL` (`src/racetunnel.rs`) carried a lobby and a race between the two machines on one LAN. So the games need no patch to be tunnelled, at least there. Not verified across routers.
 
-Verified with Back on Air on both machines at its default settings (its default server name pointed at ours in `/etc/hosts`, `SPLITSECPC_TUNNEL=1`, `SPLITSECPC_OPEN_REGISTRATION=1`): automatic sign-in (unknown name, guest, `CreateAccount`, login), a private lobby with invite and accept, and the tunnel carrying the first second of game-to-game traffic before the games switched to a direct path. No packets were dropped by the signature checks. Not verified: a whole race through the tunnel (`online_relay = always`).
-
 Ported but not tried: `ChangePassword`, the automatic account rename, and the rate limits under load. Not ported: their statistics page and GeoIP (the public statistics page belongs in the website repository, `splitsecpclive/web`). They have no in-game leaderboards.
 
 Everybody signed in is a friend unless blocked (`blocks` table). The online friends list has Add and Remove: Remove sends `0x14/7` with a PID (verified) and blocks; Add asks for a name, then calls `0x0a/4` and `0x19/18` (`GetStatus`, verified to be needed: an error shows "player is offline"); then `0x14/1` (PID), which unblocks (verified), and asks to invite that player (`0x15/5`). `0x14/2` (name) also unblocks, assumed and never seen. A block hides both players from each other's friends and stops invitations between them; lobby searches and joins are deliberately not affected. Someone who blocked you is "not found" by name (`0x0a/4` answers 0) unless you blocked them too, and an invitation a block stops is answered false (assumed to show as not sent). These are answered with an error on purpose: harmless to the game, while a success reply to `0x14/1` froze it. Selecting a player calls `0x0a/4` with their name (answered with their PID); that screen only offers "Add to friends".
 
 Any unhandled call is answered with an error, since an unanswered one freezes the game. A game connecting again from the same port ends its old session (not verified live).
 
-Known: a crashed or force-closed game stays in a shared lobby until `IDLE_DROP_IN_GAME` (20 minutes of silence) or until it signs in again from the same port. Idle games ping about every 10 s; the longest silence in this project's logs was 49 s, while Back on Air saw a live racing game silent for 75 s.
+Known: a crashed or force-closed game stays in a shared lobby until `IDLE_DROP_IN_GAME` (20 minutes of silence) or until it signs in again from the same port. Idle games ping about every 10 s; the longest silence in this project's logs was 49 s.
 
 Verified against the deployed server (`splitsecpclive.went.tf`, given to games by name) with unmodified games and the desktop app: account creation from the game's own prompt, sign-in, and an invitation from one game to another. Joining failed ("no longer exists") with one game in a virtual machine behind its own NAT. The secure connection goes straight to the server, not through the app.
 
@@ -68,7 +66,7 @@ Agreed order:
 
 1. The tunnels in production: a race went through the separate `tunnels` Deployment on 2026-12-08 (match 2, replay recorded, track missing until c71d639). Bump its pinned image (at a quiet moment: it drains races first). Until then its saved state is not sealed with `SPLITSECPC_STATE_KEY`, as its image predates `src/sealed.rs`.
 2. OpenTelemetry traces: built (`src/trace.rs`, OTLP/HTTP with JSON, no SDK; off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set): one trace per game call, named by `describe::call`, with a child span per database query made while answering it (its place in `src/accounts.rs`, never the query's values); polls only with `SPLITSECPC_TRACE_POLLS=1`. No names, parameters, addresses or keys. Rathalos sends them to `otel-collector.monitoring:4318` (Tempo). Seen in Tempo on 2026-12-08 (sign-in with its database query, lobby calls).
-3. Remove a blocked player from the host's private lobby by cutting their traffic in the race tunnel: stop forwarding between them and everyone else in it, take them out of the lobby and keep them out. Public lobbies stay unaffected, and so does a block by anyone but the host. First test, on a local server with two games in a lobby, what both do when one pair goes silent (assumed: they time out; they might hang or lose the whole lobby). A "lobby closed" notification alone did not make a game leave (tried on Back on Air's server with direct connections).
+3. Remove a blocked player from the host's private lobby by cutting their traffic in the race tunnel: stop forwarding between them and everyone else in it, take them out of the lobby and keep them out. Public lobbies stay unaffected, and so does a block by anyone but the host. First test, on a local server with two games in a lobby, what both do when one pair goes silent (assumed: they time out; they might hang or lose the whole lobby). A "lobby closed" notification alone did not make a game leave.
 4. Operator tools to disable or delete an account. The terms allow it, and the website's comparison says so; today it means the API's anonymize call or the database.
 5. Public races: try a two-player one with the stand-in, then three players (untested on all three servers, as the website's comparison says).
 6. Finish times: decode the clock in each car's game mode data (`docs/race-protocol.md`: written at each lap and at the finish, likely microseconds) into lap and finish events in `src/replay.rs`, store the first and last finish with the match, and show them in the website's match history and replay viewer. Until then the history shows no race duration: the match row's start and end include time in the lobby.
