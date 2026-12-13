@@ -858,7 +858,7 @@ mod tests {
         update[1..5].copy_from_slice(&object.to_le_bytes());
         update[5] = 0x01;
         let mut play = vec![0; 20];
-        (play[0], play[17], play[18]) = (0x0a, 0x64, 20);
+        (play[0], play[17], play[18]) = (0x0a, crate::classes::EVENT_POWER_PLAY, 20);
         for word in [0xcbdebba, 25, 25, car, 1000] {
             play.extend_from_slice(&u32::to_le_bytes(word));
         }

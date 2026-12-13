@@ -5,6 +5,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::classes::{
+    CAR_STATE_RESET, CAR_STATE_WRECKED, EVENT_CAR_STATE, EVENT_POWER_PLAY, EVENT_TAKEDOWN,
+};
 use crate::prudp;
 
 /// A message is sent to each other player, and again until acknowledged.
@@ -467,25 +470,25 @@ fn event_message(message: &[u8], out: &mut Vec<(RaceEvent, Vec<u8>)>) {
     }
     let word = |at: usize| u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
     let event = match (header[17], body.len()) {
-        (0x64, 20) => {
+        (EVENT_POWER_PLAY, 20) => {
             let car = word(12);
             if car > 7 {
                 return;
             }
             RaceEvent::PowerPlay { car: car as u8 }
         }
-        (0x67, 12) => {
+        (EVENT_CAR_STATE, 12) => {
             let car = word(0);
             if car > 7 {
                 return;
             }
             match word(4) {
-                1 => RaceEvent::Wreck { car: car as u8 },
-                2 => RaceEvent::Reset { car: car as u8 },
+                CAR_STATE_WRECKED => RaceEvent::Wreck { car: car as u8 },
+                CAR_STATE_RESET => RaceEvent::Reset { car: car as u8 },
                 _ => return,
             }
         }
-        (0x68, 16) => {
+        (EVENT_TAKEDOWN, 16) => {
             if body[0] > 7 || body[1] > 7 {
                 return;
             }
@@ -572,12 +575,12 @@ impl Inspector {
         let word =
             |at: usize| u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
         let (cars, event) = match (header[17], body.len()) {
-            (0x64, 20) => ([word(12); 2], Some(Event::PowerPlay { car: word(12) })),
-            (0x67, 12) => (
+            (EVENT_POWER_PLAY, 20) => ([word(12); 2], Some(Event::PowerPlay { car: word(12) })),
+            (EVENT_CAR_STATE, 12) => (
                 [word(0); 2],
-                (word(4) == 1).then(|| Event::Wreck { car: word(0) }),
+                (word(4) == CAR_STATE_WRECKED).then(|| Event::Wreck { car: word(0) }),
             ),
-            (0x68, 16) => {
+            (EVENT_TAKEDOWN, 16) => {
                 let (by, car) = (u32::from(body[0]), u32::from(body[1]));
                 ([by, car], Some(Event::Takedown { by, car }))
             }
@@ -759,10 +762,10 @@ mod tests {
 
     #[test]
     fn counts_each_event_once() {
-        let wreck = event(0x67, &[4, 1, 100]);
-        let back = event(0x67, &[4, 2, 200]);
-        let play = event(0x64, &[7, 0, 0, 2, 300]);
-        let takedown = event(0x68, &[0x0000_0402, 7, 0, 0]);
+        let wreck = event(EVENT_CAR_STATE, &[4, CAR_STATE_WRECKED, 100]);
+        let back = event(EVENT_CAR_STATE, &[4, CAR_STATE_RESET, 200]);
+        let play = event(EVENT_POWER_PLAY, &[7, 0, 0, 2, 300]);
+        let takedown = event(EVENT_TAKEDOWN, &[0x0000_0402, 7, 0, 0]);
         let mut datagram = packet(&bundle(&[&wreck, &back, &car(127)]));
         datagram.extend(packet(&bundle(&[&play, &takedown])));
         let mut inspector = Inspector::default();
@@ -902,12 +905,15 @@ mod tests {
         let anomalies = |datagram: &[u8]| inspect(datagram).anomalies;
         let in_bundle = |message: &[u8]| anomalies(&packet(&bundle(&[message])));
         assert_eq!(in_bundle(&car(128)), [Anomaly::Steering]);
-        assert_eq!(in_bundle(&event(0x67, &[8, 1, 0])), [Anomaly::CarNumber]);
         assert_eq!(
-            in_bundle(&event(0x68, &[0x0900, 0, 0, 0])),
+            in_bundle(&event(EVENT_CAR_STATE, &[8, CAR_STATE_WRECKED, 0])),
             [Anomaly::CarNumber]
         );
-        let mut short = event(0x64, &[0; 5]);
+        assert_eq!(
+            in_bundle(&event(EVENT_TAKEDOWN, &[0x0900, 0, 0, 0])),
+            [Anomaly::CarNumber]
+        );
+        let mut short = event(EVENT_POWER_PLAY, &[0; 5]);
         short.pop();
         assert_eq!(in_bundle(&short), [Anomaly::EventLength]);
 

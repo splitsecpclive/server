@@ -1,4 +1,4 @@
-//! NetZ DO class IDs (top 10 bits of an object handle,
+//! NetZ constants: DO class IDs (top 10 bits of an object handle,
 //! `handle >> 22`), named from the retail executable's
 //! RTTI/DDL registrations (`Quazal::_DO_*`, `cATVNetDO*`).
 //! Framework IDs pinned from live instances in the running
@@ -49,3 +49,30 @@ pub(crate) const CLASS_PHYSICS_OBJECT_UPDATER: u32 = 30;
 pub(crate) const CLASS_NEMESIS_TRUCK_UPDATER: u32 = 31;
 /// `cATVNetDOGameModeUpdater`: game-mode data, one per car.
 pub(crate) const CLASS_GAME_MODE_UPDATER: u32 = 33;
+
+/// NetZ EVENT kinds (type `0x0a`, kind byte at offset 17;
+/// `docs/race-protocol.md`, "Events").
+pub(crate) const EVENT_POWER_PLAY: u8 = 0x64;
+/// Car-state event kind.
+pub(crate) const EVENT_CAR_STATE: u8 = 0x67;
+/// Takedown event kind.
+pub(crate) const EVENT_TAKEDOWN: u8 = 0x68;
+/// Race-progress event kind.
+#[allow(dead_code)]
+pub(crate) const EVENT_RACE_PROGRESS: u8 = 0x6f;
+
+/// Car-state event (`EVENT_CAR_STATE`) state values.
+pub(crate) const CAR_STATE_WRECKED: u32 = 1;
+/// Back on the track after a wreck.
+pub(crate) const CAR_STATE_RESET: u32 = 2;
+/// Placed on the track at the start.
+pub(crate) const CAR_STATE_PLACED: u32 = 3;
+
+/// SessionClock (class 18) method IDs, from its `_DOC_` registration
+/// in the retail executable.
+#[allow(dead_code)]
+pub(crate) const CLOCK_ADJUST_TIME: u16 = 11;
+/// Clock pulse to answer and adopt.
+pub(crate) const CLOCK_SYNC_REQUEST: u16 = 12;
+/// Clock pulse reply echoing the sender's clock.
+pub(crate) const CLOCK_SYNC_RESPONSE: u16 = 13;

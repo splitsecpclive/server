@@ -1341,7 +1341,7 @@ impl FakeStation {
             let m = &messages[0];
             if m.len() >= 21 {
                 let method = u16_at(m, 15).unwrap_or(0);
-                if method == 12 || method == 13 {
+                if method == CLOCK_SYNC_REQUEST || method == CLOCK_SYNC_RESPONSE {
                     if let (Some(station), Some(clock)) = (u32_at(m, 7), u32_at(m, 17)) {
                         let echoed = u64_at(m, 17).unwrap_or(clock as u64);
                         let peer = self.peers.get_mut(&pid).expect("peer");
@@ -1349,7 +1349,7 @@ impl FakeStation {
                             peer.peer_station = station;
                         }
                         peer.clock_base = Some((clock, now));
-                        if method == 12 {
+                        if method == CLOCK_SYNC_REQUEST {
                             let packet = self.sync_response_packet(pid, echoed, now);
                             self.send_unreliable(pid, &packet, out);
                         }
@@ -3009,7 +3009,7 @@ impl FakeStation {
         body.push(3);
         body.push(0);
         body.extend_from_slice(&0x0480u16.to_le_bytes());
-        body.extend_from_slice(&12u16.to_le_bytes());
+        body.extend_from_slice(&CLOCK_SYNC_REQUEST.to_le_bytes());
         body.extend_from_slice(&(clock as u64).to_le_bytes());
         netz_packet(0x0A, &body)
     }
@@ -3028,7 +3028,7 @@ impl FakeStation {
         body.push(3);
         body.push(0);
         body.extend_from_slice(&0x0480u16.to_le_bytes());
-        body.extend_from_slice(&13u16.to_le_bytes());
+        body.extend_from_slice(&CLOCK_SYNC_RESPONSE.to_le_bytes());
         body.extend_from_slice(&echoed.to_le_bytes());
         body.extend_from_slice(&(clock as u64).to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
@@ -3091,10 +3091,10 @@ impl FakeStation {
         m.extend_from_slice(&station.to_le_bytes());
         m.extend_from_slice(&self.handle_idx(station, CLASS_DO_MESSAGES, 4).to_le_bytes());
         m.extend_from_slice(&15u16.to_le_bytes());
-        m.push(0x67);
+        m.push(EVENT_CAR_STATE);
         m.extend_from_slice(&12u16.to_le_bytes());
         m.extend_from_slice(&car_index.to_le_bytes());
-        m.extend_from_slice(&3u32.to_le_bytes());
+        m.extend_from_slice(&CAR_STATE_PLACED.to_le_bytes());
         m.extend_from_slice(&clock.to_le_bytes());
         self.send_bundle(pid, &[m], now, out);
     }
