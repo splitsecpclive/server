@@ -926,10 +926,24 @@ impl FakeStation {
     /// The tunnel wants this peer reachable: `url` is the station URL the
     /// peer was given for the stand-in, announced back to it.
     pub fn want_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
+        self.add_peer(pid, addr, url, true);
+    }
+
+    /// A stand-in in the same room is a station to this one, not the
+    /// session's host. Pairing runs before the host's mapping, so it
+    /// must not claim `host_pid` (the stand-in would then wait for the
+    /// other stand-in to open the session and ignore the real host:
+    /// seen live 2026-12-14, a solo host with two stand-ins never
+    /// started its setup).
+    pub fn want_station_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
+        self.add_peer(pid, addr, url, false);
+    }
+
+    fn add_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String, may_host: bool) {
         let now = Instant::now();
-        if self.host_pid.is_none() {
+        if self.host_pid.is_none() && may_host {
             self.host_pid = Some(pid);
-        } else if !self.peers.contains_key(&pid) && self.host_pid != Some(pid) {
+        } else if self.host_pid != Some(pid) && !self.peers.contains_key(&pid) {
             log_info!("Stand-in: waiting for PID {pid} to open a session (not the lobby host)");
         }
         // A stand-in reallocated to a different pair (its announce URL is
@@ -1867,6 +1881,25 @@ impl FakeStation {
                     peer.peer_state,
                 );
             }
+            if matches!(
+                class,
+                CLASS_PHYSICS_OBJECT_UPDATER | CLASS_NEMESIS_TRUCK_UPDATER
+            ) && subtype == 2
+            {
+                // Objects the host creates for this station's slot (the
+                // physics updater) and the Nemesis trucks' updaters it
+                // migrates here are RMC calls: a real guest answers each
+                // by the new handle's index. Without the outcomes the
+                // host waits ~5.5 s per attempt and resets peer state
+                // 4 -> 2 within ~250 ms (seen live 2026-12-14, a solo
+                // host with two stand-ins).
+                ack_counter = Some((handle & 0xFF) as u16);
+                log_debug!(
+                    "Stand-in: host object create class={class} handle={handle:#x} idx={} peer_state={}",
+                    handle & 0xFF,
+                    peer.peer_state,
+                );
+            }
             // Subtype-2 creates of our car/game-mode at peer state 6
             // are NOT answered: a real owner never receives them in
             // a working setup (matches 268/279: peer state 6 brings
@@ -2131,7 +2164,19 @@ impl FakeStation {
     /// block 3. Until an answer arrives, fall back to the pre-grant
     /// assumption, which the 2-real-player-plus-stand-in lobby matches
     /// (the stand-in joins last, so its block is its station - 1).
+    ///
+    /// The answers are not a single value per connection: a peer sees
+    /// the ranges of the other stations too, so a solo host with two
+    /// stand-ins showed blocks 1, 2 and 3 on each connection (live
+    /// 2026-12-14) and the vote majority froze both stand-ins on
+    /// block 1, the host's own. The answer that names the station the
+    /// host mapped us to is the one reserved for our objects, so it
+    /// wins over the majority.
     fn own_block(&self, station: u32) -> u32 {
+        let station = station & 0xFF;
+        if station > 1 && self.id_block_votes.contains_key(&station) {
+            return station;
+        }
         let mut best = 0u32;
         let mut best_count = 0u32;
         for (&block, &count) in &self.id_block_votes {
@@ -2141,7 +2186,7 @@ impl FakeStation {
             }
         }
         if best_count == 0 {
-            (station & 0xFF).saturating_sub(1)
+            station.saturating_sub(1)
         } else {
             best
         }
@@ -2151,15 +2196,25 @@ impl FakeStation {
     /// `m_oMasterRange` as `[start u32][size u32]`; the start's high
     /// byte names the block. The per-class generators answer with their
     /// own low bytes, so the majority carries the station's block.
-    fn note_id_block(&mut self, start: u32, size: u32) {
-        if size != 0x003F_FFFE || self.id_block_frozen {
+    /// Answers never stop naming other stations' blocks, so a frozen
+    /// count still records the block of the station we were mapped to.
+    fn note_id_block(&mut self, pid: u32, start: u32, size: u32) {
+        if size != 0x003F_FFFE {
             return;
         }
         let block = start >> 8;
+        let station = self
+            .peers
+            .get(&pid)
+            .map_or(0, |peer| peer.my_station & 0xFF);
+        if self.id_block_frozen && block != station {
+            return;
+        }
         let count = self.id_block_votes.entry(block).or_insert(0);
         *count += 1;
-        if *count >= 8 {
+        if *count >= 8 && !self.id_block_frozen {
             self.id_block_frozen = true;
+            log_info!("Stand-in: object block {block} granted after 8 votes (PID {pid})");
         }
     }
 
@@ -2515,6 +2570,29 @@ impl FakeStation {
             self.station_stream(peer)
         };
         let station = self.station_of(pid);
+        // The host names the block it reserved for our station in its
+        // IDGenerator answers, but only once the mapping settles: with
+        // a solo host and two stand-ins the answers naming station 3
+        // arrived a few milliseconds after the first twenty-one (live
+        // 2026-12-14), so sending at once used the majority - the
+        // host's own block 1 - and the host's gather never accepted
+        // the objects. Wait briefly for our station's answer; the tick
+        // fallback retries.
+        let station_block = station & 0xFF;
+        if station_block > 1 && !self.id_block_votes.contains_key(&station_block) {
+            let waited = self
+                .peers
+                .get(&pid)
+                .and_then(|peer| peer.kind0_at)
+                .map_or(Duration::MAX, |at| now.duration_since(at));
+            if waited < Duration::from_secs(2) {
+                return;
+            }
+        }
+        log_info!(
+            "Stand-in: sending our objects at block {} (station {station:#x}) to PID {pid}",
+            self.own_block(station)
+        );
         let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let slot = self.handle(station, CLASS_PLAYER_DO_HANDLES);
@@ -3002,7 +3080,12 @@ impl FakeStation {
             if dataset == 1 && stream.len() >= 8 {
                 let start = u32::from_le_bytes([stream[0], stream[1], stream[2], stream[3]]);
                 let size = u32::from_le_bytes([stream[4], stream[5], stream[6], stream[7]]);
-                self.note_id_block(start, size);
+                self.note_id_block(pid, start, size);
+                log_debug!(
+                    "Stand-in: ID generator answer start={start:#x} size={size:#x} (PID {pid}, {}/{} answered)",
+                    self.peers[&pid].kind0_answers + 1,
+                    self.peers[&pid].class5.len()
+                );
             }
             // When they are all in, send our own objects (the captured
             // order).
@@ -3633,9 +3716,9 @@ impl FakeStation {
     }
 
     /// The race-progress load event (`EVENT_RACE_PROGRESS`, state
-    /// 1) the host sends a guest at load (21 bytes, captured
+    /// one) the host sends a guest at load (21 bytes, captured on
     /// 2026-12-13): header word `0c 10 00 00`, sender station
-    /// handle, sender cDOMessages (class 23) handle as target,
+    /// handle, sender cDOMessages (class 23) handle as target, and
     /// method 15. Mirrored toward guests by `on_update` at peer
     /// state 7, alongside `send_placed_event`.
     fn send_race_progress_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
@@ -4164,6 +4247,41 @@ mod tests {
         let mut out = Vec::new();
         fake.maybe_send_ai_vehicle(1000, Instant::now(), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_granted_block_is_the_one_named_for_our_station() {
+        // The answers name every station's block (live 2026-12-14: a
+        // solo host with two stand-ins answered both with blocks 1, 2
+        // and 3), and the majority is the host's own block 1. The
+        // stand-in at station 2 must use block 2, the one at station 3
+        // block 3.
+        let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.want_peer(1039, None, String::new());
+        fake.peers.get_mut(&1039).expect("peer").my_station = 0x00C0_0002;
+        for _ in 0..12 {
+            fake.note_id_block(1039, 0x101, 0x003F_FFFE);
+        }
+        assert_eq!(fake.own_block(0x00C0_0002), 1);
+        fake.note_id_block(1039, 0x201, 0x003F_FFFE);
+        assert_eq!(fake.own_block(0x00C0_0002), 2);
+        // Another station's answer does not move us.
+        fake.note_id_block(1039, 0x301, 0x003F_FFFE);
+        assert_eq!(fake.own_block(0x00C0_0002), 2);
+    }
+
+    #[test]
+    fn a_paired_standin_never_becomes_the_session_host() {
+        // Pairing stand-ins runs before the host's port mapping (see
+        // `RaceTunnel::set_standin_peers`); the other stand-in is a
+        // station, not the session's host.
+        let mut fake = FakeStation::new(1025, "Stand-in 2");
+        fake.want_station_peer(1024, None, "prudp:/address=1.2.3.4;port=31200".into());
+        assert_eq!(fake.host_pid, None);
+        fake.want_peer(1039, None, "prudp:/address=1.2.3.4;port=31203".into());
+        assert_eq!(fake.host_pid, Some(1039));
+        assert!(fake.peers.contains_key(&1024));
+        assert!(fake.peers.contains_key(&1039));
     }
 
     #[test]
@@ -4739,5 +4857,55 @@ mod tests {
                 "class {class} owner object at {expected:#x}: {owner:?}"
             );
         }
+
+        // 6. The AI (Nemesis truck) updaters the host migrates to this
+        // station arrive as creates, and each is an RMC call: a real
+        // guest answers it by the new handle's index, and the host's
+        // gather resets 4 -> 2 within ~250 ms without them.
+        out.clear();
+        let ai_updater =
+            fake.create_message(1000, (CLASS_NEMESIS_TRUCK_UPDATER << 22) | 0x0103, &[]);
+        fake.on_netz(1000, bundle(&[ai_updater]), now, &mut out);
+        let mut outcomes = 0;
+        for (_, packet) in &out {
+            let Some((parsed, _)) = parse_packet(packet) else {
+                continue;
+            };
+            let Some(messages) = netz_messages(&parsed.payload) else {
+                continue;
+            };
+            for message in messages {
+                // The handle index is the low byte (the host's are
+                // ...0201 to ...0208, answered 1 to 8).
+                if message.len() >= 3 && message[0] == 0x08 && u16_at(&message, 1) == Some(0x0003) {
+                    outcomes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            outcomes, 1,
+            "the AI updater create is answered by handle index"
+        );
+
+        // The host also creates our slot's physics updater as a call.
+        out.clear();
+        let physics = fake.create_message(1000, (CLASS_PHYSICS_OBJECT_UPDATER << 22) | 0x0104, &[]);
+        fake.on_netz(1000, bundle(&[physics]), now, &mut out);
+        let mut answered = false;
+        for (_, packet) in &out {
+            let Some((parsed, _)) = parse_packet(packet) else {
+                continue;
+            };
+            let Some(messages) = netz_messages(&parsed.payload) else {
+                continue;
+            };
+            answered |= messages.iter().any(|message| {
+                message.len() >= 3 && message[0] == 0x08 && u16_at(message, 1) == Some(0x0004)
+            });
+        }
+        assert!(
+            answered,
+            "the physics updater create is answered by handle index"
+        );
     }
 }

@@ -627,6 +627,36 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 .snapshot();
             json(200, &snapshot)
         }
+        // Closing a lobby by force, for a stuck room: the lobby goes and
+        // its players' connections are ended, so their games leave on
+        // their own. A "lobby closed" notification alone does not make a
+        // game leave (seen 2026-12-12).
+        ("POST", ["api", "v1", "lobbies", id, "close"]) => {
+            let Ok(id) = id.parse::<u32>() else {
+                return error(400, "invalid", "the lobby id is not a number");
+            };
+            let players = state
+                .config
+                .matchmaking
+                .lock()
+                .expect("matchmaking lock")
+                .close_lobby(id);
+            match players {
+                Some(players) => {
+                    state
+                        .config
+                        .closed
+                        .lock()
+                        .expect("closed lock")
+                        .extend(players.iter().copied());
+                    json(
+                        200,
+                        &serde_json::json!({ "closed": id, "players": players }),
+                    )
+                }
+                None => error(404, "not-found", "no such lobby"),
+            }
+        }
         // For a separate tunnels process: may these two patched games talk?
         ("GET", ["api", "v1", "tunnel-pair"]) => {
             let (Some(a), Some(b)) = (
@@ -1408,6 +1438,7 @@ mod tests {
             ticket_key: [0; 16],
             matchmaking: std::sync::Mutex::new(crate::matchmaking::Matchmaking::default()),
             signed_out: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(Vec::new()),
             notifications: false,
             open_registration: false,
             capacity: 0,

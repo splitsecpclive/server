@@ -209,26 +209,41 @@ functions above.
    the class-27 room state. For each IDGenerator the stand-in sends one
    kind-0 event (`0x0a`, 21 bytes); each generator answers with dataset 1,
    `m_oMasterRange` `[start u32][size 0x3FFFFE]`, and `start >> 8` is the
-   0x100 object block this station owns (the per-class low bytes vary; the
-   majority carries the block). The stand-in then creates classes 19
+   0x100 object block this station owns (the per-class low bytes vary).
+   The answers name **every** station's block: in a solo host with two
+   stand-ins the same connection showed blocks 1, 2 and 3, and the
+   majority was the host's own block 1. The answer that names the station
+   the host's mapping gave us is the one reserved for our objects (the
+   host answered the station-2 stand-in `0x201` and the station-3 one
+   `0x301`); it must win over the majority, and the stand-in has to wait
+   for it (it arrives a few milliseconds after the first twenty-one
+   answers). The stand-in then creates classes 19
    (live station), 22 (chat participant), 25 (player setup, mirroring the
    host's vehicle data), 26 (player DO handles) and 28 (peer game state)
    at that block, plus the class-30 physics updater in the host's form,
    and answers the host's equivalent creates; it accepts the AI updaters
    the host migrates to it later (`0x08` answers keyed by the created
    handle's index).
-5. **A second station in the same room (verified in the 4-station
-   capture; open live).** A newcomer's mapping lists the stations already
-   in the room, and the host sends it the existing stations' URLs; each
-   existing guest then opens its session to the newcomer, so every
-   station ends up with a session to every other. Live on 2026-12-14 with
-   a solo host and two stand-ins the host kept one stand-in's row at
-   `SYNCING` and its gather reset 4→2 without reaching 6; the two fake
-   stations had no session with each other. Whether that guest-guest
-   session is exactly what clears `SYNCING` is the open question below.
-6. **The gather (verified at 2 real + 1 stand-in, 2026-12-14).** At the
+5. **A second station in the same room (verified live 2026-12-14).** A
+   newcomer's mapping lists the stations already in the room, and the host
+   sends it the existing stations' URLs; each existing guest then opens
+   its session to the newcomer, so every station ends up with a session to
+   every other. Two stand-ins in one room pair with each other through the
+   server's own routing (`set_standin_peers`), and that pairing must not
+   make either one the other's session host: with a solo host and two
+   stand-ins, the pairing ran before the host's port mapping, each
+   stand-in adopted the other as its host, ignored the real host, and the
+   lobby never started (`want_peer` vs `want_station_peer`). With that
+   fixed and the object block taken from the mapped station, the host's
+   gather ran 0→3→4→6→7→8→9 for both stand-ins and the race started on
+   the grid (public elimination, solo host). The earlier failed run's
+   reset 4→2 and stuck `SYNCING` row were the block collision below, not
+   the missing guest-guest session.
+6. **The gather (verified at 2 real + 1 stand-in and at solo + 2 stand-ins,
+   2026-12-14).** At the
    end of the lobby countdown the host refreshes its player data (peer
-   state 3), then finalizes the slot (the long car create and the slot
+   state 3) and creates one physics updater (class 30) per station, then
+   finalizes the slot (the long car create and the slot
    broadcast, UPD26) and steps to peer state 4. The stand-in waits for
    that, then sends the owner's bundle in its own handles (game-mode
    updater class 33 and car class 29 at the granted block, with the slot
@@ -238,7 +253,12 @@ functions above.
    Seen live: 3→4 at t, the owner bundle 225 ms later, 6→7 another ~440 ms
    on. The car and game-mode objects must exist before the placement (the
    guest aborts 8→12 at load otherwise), and echoing the host's handles
-   back loops its setup.
+   back loops its setup. The class-30 create at peer state 3 is answered
+   with an `0x08` outcome by the create's handle index, as the AI updaters
+   are; a stand-in that does not answer it leaves the host's gather at 4
+   and it resets to 2 within ~250 ms, then retries with the next handle
+   index about 5.7 s later.
+
 7. **Load and 8→9 (verified).** The host steps to 8 (setup done) and,
    about 18 s later (the track load), to 9 (race loaded). At 9 the
    stand-in quits the race, not the room: it parks its car with node-0
@@ -266,10 +286,9 @@ functions above.
 
 Remaining unknowns, flagged:
 
-- What clears a joining station's `SYNCING` row in the host's lobby
-  list. The live solo + two-stand-in run points at the guest-guest
-  session, but that is not proven, and the same run's gather reset 4→2
-  is not explained separately.
+- Whether the class-30 outcome is strictly required: the gather now
+  completes with the block fix and the outcome both in, and removing the
+  outcome alone has not been tried again since.
 - What the host waits for between the peer-state-4 echo and 6: which of
   the owner's bundle, the placed event (kind `0x67`) and the object
   creates it actually requires (all are sent now; removing them
@@ -279,6 +298,12 @@ Remaining unknowns, flagged:
   own.
 - Station numbering beyond four: the capture covers stations 1–4 only
   (`0x00C0000N` is extrapolated).
+- How the host allocates object blocks when more stations join: the
+  four-station capture gave station 3 block 1 and station 4 block 3,
+  while a solo host with two stand-ins named block 2 and block 3 after
+  their station numbers. The stand-in takes the answer that names its
+  mapped station, which is what both live runs needed; why the earlier
+  capture's numbers differ is open.
 - The order of room-state writes that satisfies the start gate: the
   function's inputs are known, the exact sequence of stamp and slot
   writes that ends with a passing gate is not.
@@ -289,6 +314,17 @@ Remaining unknowns, flagged:
   the host's frame (only the tap is verified).
 - Whether all 21 kind-0 events are needed or a subset suffices (all are
   sent today).
+
+Also known to be unsupported: a stand-in station does not survive a
+server restart. The lobby and its player list are restored, the host keeps
+polling (its saved connection works), but the stand-in's PRUDP/NetZ
+session state is in memory only, so no race-tunnel traffic resumes and the
+host sits in the lobby. The room has to be left and recreated. Force-
+closing a lobby (`POST /api/v1/lobbies/<id>/close`) ends the participants'
+connections and the game leaves by itself; if the server then restarts
+while the client is mid-call, it stays on "PLEASE WAIT" (the known
+restart-freeze), so close and restart are best kept apart.
+
 
 ## From the car to the update
 

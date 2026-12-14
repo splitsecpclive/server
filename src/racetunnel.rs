@@ -1058,6 +1058,36 @@ impl RaceTunnel {
         }
     }
 
+    /// The stand-in stations now in one lobby: pair them so they hold the
+    /// guest-guest session a room with three or more stations has, and
+    /// drop the sessions of any that left. The tunnel's ports also tell
+    /// each fake whom it serves (the URL it is announced by).
+    pub fn set_standin_peers(&mut self, present: &[u32]) {
+        {
+            let mut table = self.table.lock().expect("tunnel lock");
+            let fakes: Vec<u32> = table.fakes.keys().copied().collect();
+            for &pid in present {
+                if let Some(fake) = table.fakes.get_mut(&pid) {
+                    for other in &fakes {
+                        if *other != pid && !present.contains(other) {
+                            fake.forget_peer(*other);
+                        }
+                    }
+                }
+            }
+        }
+        for (index, &a) in present.iter().enumerate() {
+            for &b in &present[index + 1..] {
+                if let Err(error) = self.port(a, b) {
+                    log_warn!("Race tunnel: pairing stand-ins {a} and {b} failed: {error}");
+                }
+                if let Err(error) = self.port(b, a) {
+                    log_warn!("Race tunnel: pairing stand-ins {b} and {a} failed: {error}");
+                }
+            }
+        }
+    }
+
     /// Drops a stand-in station's peer sessions (its ports stay
     /// open, answering probes: see `matchmaking`).
     pub fn forget_standin(&mut self, pid: u32) {
@@ -1135,14 +1165,27 @@ impl RaceTunnel {
             .find(|pid| table.fakes.contains_key(pid));
         if let Some(fake_pid) = fake_pid {
             let real = if viewer == fake_pid { target } else { viewer };
-            let addr = table.players.get(&real).copied();
+            // A stand-in's peer may be another stand-in in the same room:
+            // there is no socket behind it, so any address will do (its
+            // traffic is delivered in this process).
+            let addr = table.players.get(&real).copied().or_else(|| {
+                table
+                    .fakes
+                    .contains_key(&real)
+                    .then_some(SocketAddr::from(([0, 0, 0, 0], 0)))
+            });
             let url = table
                 .ports
                 .get(&(real, fake_pid))
                 .map(|port| format!("prudp:/address={};port={}", self.ip, port.number))
                 .unwrap_or_default();
+            let is_standin = table.fakes.contains_key(&real);
             if let Some(fake) = table.fakes.get_mut(&fake_pid) {
-                fake.want_peer(real, addr, url);
+                if is_standin {
+                    fake.want_station_peer(real, addr, url);
+                } else {
+                    fake.want_peer(real, addr, url);
+                }
             }
         }
         Ok(number)
@@ -1254,6 +1297,11 @@ pub trait RaceTunnels: Send {
     /// Drops a stand-in station's peer sessions, for when it leaves
     /// its last lobby. Only the in-process tunnel can do this.
     fn forget_standin(&mut self, _pid: u32) {}
+    /// The stand-in stations now in one lobby: they are stations to
+    /// each other, so they hold the guest-guest session a room with
+    /// three or more stations has. Stand-ins no longer listed have
+    /// their sessions dropped. Only the in-process tunnel can do this.
+    fn set_standin_peers(&mut self, _present: &[u32]) {}
     fn end_match(&mut self, session: Uuid);
     /// Ports in use, when this process can count them.
     fn ports(&self) -> Option<usize>;
@@ -1296,6 +1344,9 @@ impl RaceTunnels for RaceTunnel {
     fn forget_standin(&mut self, pid: u32) {
         RaceTunnel::forget_standin(self, pid);
     }
+    fn set_standin_peers(&mut self, present: &[u32]) {
+        RaceTunnel::set_standin_peers(self, present);
+    }
     fn end_match(&mut self, session: Uuid) {
         RaceTunnel::end_match(self, session);
     }
@@ -1316,47 +1367,78 @@ impl RaceTunnels for RaceTunnel {
 /// Sends what the stand-in station produced, each datagram through the
 /// port it shares with its destination player.
 fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation::Out>) {
-    for (dest, datagram) in outs {
-        // Send from the port whose number the destination was given as the
-        // stand-in's address (as forwarded traffic between real players
-        // does): a probe reply from any other source port is not accepted
-        // as an answer to the probe that was sent to the stand-in's port.
-        // The destination is the peer socket the player sent its probes
-        // and SYNs from to that same port, not its secure-connection
-        // address (a different UDP port of the same game, which discards
-        // what arrives there).
-        let own = table.ports.get(&(dest, fake_pid));
-        let back = table.ports.get(&(fake_pid, dest));
-        let (Some(port), destination) = (own.or(back), {
-            let peer = own.and_then(|port| port.seen);
-            peer.or_else(|| back.and_then(|port| port.seen))
-                .or_else(|| table.players.get(&dest).copied())
-        }) else {
-            log_debug!(
-                "Stand-in: no tunnel port to PID {dest}; dropping {} bytes",
-                datagram.len()
-            );
-            continue;
-        };
-        match destination {
-            Some(address) => {
-                // Byte-level record of what the stand-in sends (debug log
-                // only), for diffing against a real joiner's packets.
-                log_debug!(
-                    "Stand-in out to PID {dest} via port {}: {}",
-                    port.number,
-                    datagram
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                );
-                let result = port.socket.send_to(&datagram, address);
-                metrics::sent(metrics::RACE_TUNNEL, &result);
-                if let Err(error) = result {
-                    log_warn!("Stand-in: sending to PID {dest} failed: {error}");
+    // Two stand-ins in one room are stations to each other, but neither
+    // has a socket the other could reach: deliver inside this process,
+    // then carry what the receiver produced (bounded, in case two fakes
+    // talk each other into a loop).
+    let mut pending = vec![(fake_pid, outs)];
+    let mut delivered = 0usize;
+    while let Some((from_pid, outs)) = pending.pop() {
+        for (dest, datagram) in outs {
+            if table.fakes.contains_key(&dest) {
+                if delivered >= 512 {
+                    log_warn!("Stand-in: dropping fake-to-fake traffic after 512 datagrams");
+                    continue;
                 }
+                delivered += 1;
+                let mut reply = Vec::new();
+                if let Some(fake) = table.fakes.get_mut(&dest) {
+                    log_debug!(
+                        "Stand-in in to PID {dest} from {}: {} bytes",
+                        from_pid,
+                        datagram.len()
+                    );
+                    reply = fake.on_datagram(
+                        from_pid,
+                        SocketAddr::from(([0, 0, 0, 0], 0)),
+                        &datagram,
+                        Instant::now(),
+                    );
+                }
+                pending.push((dest, reply));
+                continue;
             }
-            None => log_debug!("Stand-in: PID {dest} has no known address; dropping datagram"),
+            // Send from the port whose number the destination was given as the
+            // stand-in's address (as forwarded traffic between real players
+            // does): a probe reply from any other source port is not accepted
+            // as an answer to the probe that was sent to the stand-in's port.
+            // The destination is the peer socket the player sent its probes
+            // and SYNs from to that same port, not its secure-connection
+            // address (a different UDP port of the same game, which discards
+            // what arrives there).
+            let own = table.ports.get(&(dest, fake_pid));
+            let back = table.ports.get(&(fake_pid, dest));
+            let (Some(port), destination) = (own.or(back), {
+                let peer = own.and_then(|port| port.seen);
+                peer.or_else(|| back.and_then(|port| port.seen))
+                    .or_else(|| table.players.get(&dest).copied())
+            }) else {
+                log_debug!(
+                    "Stand-in: no tunnel port to PID {dest}; dropping {} bytes",
+                    datagram.len()
+                );
+                continue;
+            };
+            match destination {
+                Some(address) => {
+                    // Byte-level record of what the stand-in sends (debug log
+                    // only), for diffing against a real joiner's packets.
+                    log_debug!(
+                        "Stand-in out to PID {dest} via port {}: {}",
+                        port.number,
+                        datagram
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
+                    let result = port.socket.send_to(&datagram, address);
+                    metrics::sent(metrics::RACE_TUNNEL, &result);
+                    if let Err(error) = result {
+                        log_warn!("Stand-in: sending to PID {dest} failed: {error}");
+                    }
+                }
+                None => log_debug!("Stand-in: PID {dest} has no known address; dropping datagram"),
+            }
         }
     }
 }

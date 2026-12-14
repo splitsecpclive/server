@@ -120,6 +120,10 @@ pub struct Config {
     pub matchmaking: Mutex<Matchmaking>,
     /// PIDs whose password changed, for the secure server to sign out.
     pub signed_out: Mutex<Vec<u32>>,
+    /// PIDs whose lobby an operator closed: the secure server ends their
+    /// connections, so the games disconnect and leave the room on their
+    /// own (a "lobby closed" notification alone does not make them).
+    pub closed: Mutex<Vec<u32>>,
     /// Tell players about joins and departures. The layout is unverified.
     pub notifications: bool,
     /// Let the game create accounts by itself.
@@ -656,6 +660,29 @@ impl Server {
         }
     }
 
+    /// Ends the connections of players whose lobby an operator closed, so
+    /// their games leave it on their own.
+    fn sign_out_closed_lobbies(&mut self) {
+        let pids = std::mem::take(&mut *self.config.closed.lock().expect("closed lock"));
+        if pids.is_empty() {
+            return;
+        }
+        let old: Vec<_> = self
+            .connections
+            .iter()
+            .filter(|(_, c)| c.pid.is_some_and(|pid| pids.contains(&pid)))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in old {
+            log_info!("A lobby was closed: connection ended");
+            metrics::count(
+                "splitsecpc_connections_ended_total",
+                "reason=\"lobby-closed\"",
+            );
+            self.end_connection(key);
+        }
+    }
+
     /// Drops a connection whose game may still be running, and tells it so.
     /// Only forgetting it leaves that game looking signed in.
     fn end_connection(&mut self, key: (SocketAddr, u8)) {
@@ -722,6 +749,7 @@ impl Server {
     pub fn tick(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
         if self.service == Service::Secure {
             self.sign_out_changed_passwords();
+            self.sign_out_closed_lobbies();
             if self.answer_polls_at.is_some_and(|at| now >= at) {
                 self.answer_polls_at = None;
                 let answered = self.answer_open_polls();
@@ -1764,6 +1792,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         ticket_key,
         matchmaking: Mutex::new(matchmaking),
         signed_out: Mutex::default(),
+        closed: Mutex::default(),
         notifications,
         open_registration: switched_on("SPLITSECPC_OPEN_REGISTRATION"),
         capacity: race_capacity(),
@@ -1959,6 +1988,7 @@ mod tests {
             ticket_key: [7; 16],
             matchmaking: Mutex::default(),
             signed_out: Mutex::default(),
+            closed: Mutex::default(),
             notifications: false,
             open_registration: false,
             capacity: 0,

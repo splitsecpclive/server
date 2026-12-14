@@ -855,6 +855,20 @@ impl Matchmaking {
         self.remove_standin(id, false);
     }
 
+    /// Closes a lobby by force and returns the PIDs that were in it, so
+    /// the caller can cut their streams and let their games leave on
+    /// their own. A "lobby closed" notification alone does not make a
+    /// game leave (seen 2026-12-12).
+    pub fn close_lobby(&mut self, id: u32) -> Option<Vec<u32>> {
+        let participants = self.gatherings.get(&id)?.participants.clone();
+        // Take the stand-ins out while the lobby still lists them: the
+        // removal below drops the gathering first, so they would
+        // otherwise keep its stations and names.
+        self.remove_standin(id, false);
+        self.remove(id);
+        Some(participants)
+    }
+
     fn remove_owned_by(&mut self, pid: u32) {
         let owned: Vec<u32> = self
             .gatherings
@@ -1150,6 +1164,24 @@ impl Matchmaking {
         // Remove any beyond the desired count, last added first.
         for standin in present.iter().skip(desired).rev() {
             self.remove_one_standin(id, standin, true);
+        }
+        // Stand-ins in the same room are stations to each other: pair
+        // them (and drop the sessions of any that left) so the host sees
+        // a full room, not one of them stuck at SYNCING.
+        let standins_now: Vec<u32> = self
+            .gatherings
+            .get(&id)
+            .map(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|pid| self.is_standin(*pid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.set_standin_peers(&standins_now);
         }
     }
 
@@ -2204,6 +2236,29 @@ mod tests {
         assert_eq!(lobby.standins.len(), 3);
         assert_eq!(lobby.standins[0].name, "Stand-in");
         assert_eq!(lobby.standins[2].name, "Stand-in 3");
+    }
+
+    #[test]
+    fn closing_a_lobby_frees_its_standins() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby
+            .gatherings
+            .insert(1, gathering(1, 0, 1, &[1000, 1001]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
+
+        // The operator closes it: the lobby goes, its stand-in is freed
+        // for another room, and the players are returned for the caller
+        // to end their connections.
+        let closed = lobby.close_lobby(1).expect("the lobby was closed");
+        assert_eq!(closed, [1000, STANDIN_PID, 1001]);
+        assert!(!lobby.gatherings.contains_key(&1));
+        assert!(!lobby.stations.contains_key(&STANDIN_PID));
+        assert!(!lobby.names.contains_key(&STANDIN_PID));
+        assert_eq!(lobby.close_lobby(1), None);
     }
 
     #[test]

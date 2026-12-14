@@ -820,10 +820,18 @@ hosting, two VM guests, 2026-12-14; capture window 125623-157750):
   0x3FFFFE`), and `start >> 8` is the 0x100 slice the station owns for
   all its classes. In that capture station 3 held block 1 while station
   4 held block 3; `(station - 1)` would have said 2 and 3. The per-class
-  answers differ in their low bytes, so the majority (or minimum)
-  carries the station block. A stand-in should use the granted block for
-  its own objects, keeping the clock target's mid byte at
-  `(station - 1)`, which is what a real guest accepted live.
+  answers differ in their low bytes, and the answers also name blocks
+  that are not the joining station's: in a solo host with two stand-ins
+  (live 2026-12-14) each connection saw blocks 1, 2 and 3, and the
+  majority was the host's own block 1. The answer that names the station
+  the host's mapping gave us is the station's block (that run: station 2
+  -> `0x201`, station 3 -> `0x301`, about 5 ms after the first
+  twenty-one answers), so a stand-in waits up to 2 s for it before
+  creating its objects and otherwise falls back to the majority. Using
+  block 1 there made both stand-ins write into the host's objects, and
+  the host's gather reset 4 -> 2 within ~250 ms with a row stuck at
+  `SYNCING`. Keep the clock target's mid byte at `(station - 1)`, which
+  is what a real guest accepted live.
 - Sessions: the joiner SYNs the host, the host CONNECTs back and opens
   its own session, sends the mapping and T05 introductions plus the
   existing stations' URLs, and each existing guest then opens its
@@ -845,7 +853,10 @@ three or more stations (rotation `0x879190`). A stand-in only has to
 accept the migrations the host sends it (`0x08` answers, counter = the
 created object's handle index) whatever their number. The countdown
 condition itself is decompiled: see `game-internals.md` ("Countdown and
-slot management").
+slot management"). A solo host with two stand-ins ran to the grid on
+2026-12-14 as well; `game-internals.md` ("A public lobby from the first
+join to race start") lists the block and pairing rules that run needed
+and the unknowns that remain.
 
 ## Watching in the race tunnel
 
