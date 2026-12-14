@@ -163,11 +163,7 @@ struct Manager {
 }
 
 impl Manager {
-    fn new(
-        config: PeerConfig,
-        accounts: Option<Arc<dyn Accounts>>,
-        events: Sender<Event>,
-    ) -> Self {
+    fn new(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>, events: Sender<Event>) -> Self {
         let peers = config.peers.len();
         let (connected_tx, connected_rx) = channel();
         Manager {
@@ -275,8 +271,8 @@ impl Manager {
                 }
                 Err(error) => {
                     session.failures += 1;
-                    let delay = (RETRY_MIN * 2u32.saturating_pow(session.failures - 1))
-                        .min(RETRY_MAX);
+                    let delay =
+                        (RETRY_MIN * 2u32.saturating_pow(session.failures - 1)).min(RETRY_MAX);
                     session.retry_at = Some(Instant::now() + delay);
                     log_warn!("Peering: signing PID {pid} in on peer {peer} failed: {error}");
                 }
@@ -446,109 +442,6 @@ pub fn read_friends(data: &[u8]) -> Option<Vec<(u32, String)>> {
     Some(found)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_list_of_peers_is_read_and_capped() {
-        assert!(PeerConfig::parse("", "x".into()).is_none());
-        assert!(PeerConfig::parse(" , ", "x".into()).is_none());
-        let config = PeerConfig::parse("a:1, b:2 ,", "x".into()).unwrap();
-        assert_eq!(config.peers, ["a:1", "b:2"]);
-        let many = (0..12).map(|i| format!("h{i}:1")).collect::<Vec<_>>().join(",");
-        assert_eq!(PeerConfig::parse(&many, "x".into()).unwrap().peers.len(), MAX_PEERS);
-    }
-
-    #[test]
-    fn synthetic_ids_do_not_collide_with_local_ones() {
-        assert!(!is_peer_pid(1000));
-        assert!(!is_peer_pid(0x00FF_FFFF));
-        assert!(is_peer_pid(PEER_PID_BASE));
-        assert!(is_peer_pid(PEER_PID_BASE + PEER_PID_STRIDE * 7 + 5));
-        assert!(!is_peer_pid(PEER_PID_BASE + PEER_PID_STRIDE * 8));
-        assert!(!is_peer_gid(5));
-        assert!(is_peer_gid(PEER_GID_BASE));
-    }
-
-    fn wait_for<T>(events: &Receiver<Event>, mut found: impl FnMut(&Event) -> Option<T>) -> T {
-        let until = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < until {
-            if let Ok(event) = events.recv_timeout(Duration::from_millis(200)) {
-                if let Some(value) = found(&event) {
-                    return value;
-                }
-            }
-        }
-        panic!("the expected event never came");
-    }
-
-    #[test]
-    fn a_peers_players_appear_and_go_with_ours() {
-        use crate::peerclient::testing::{loopback, Anyone};
-        let peer = loopback(Arc::new(Anyone::default()));
-        // Somebody already on the peer, and registered there.
-        let mut remote = PeerClient::sign_in(&peer.auth, "Remote Bob", "password", &[]).unwrap();
-        let config = PeerConfig::parse(&peer.auth, "password".into()).unwrap();
-        let handle = start(config, None);
-
-        // Nobody is present here, so the manager signs nobody in anywhere.
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(handle.events.try_recv().is_err());
-        assert!(peer.config.matchmaking.lock().unwrap().stations_of(2001).is_none());
-
-        handle
-            .intents
-            .send(Intent::Present { pid: 1000, name: "Local Ann".into() })
-            .unwrap();
-        let players = wait_for(&handle.events, |event| match event {
-            Event::Presence { peer: 0, players } if !players.is_empty() => Some(players.clone()),
-            _ => None,
-        });
-        // Bob only: Ann's own shadow is not shown back to her.
-        assert_eq!(players.len(), 1);
-        assert_eq!(players[0].name, "Remote Bob");
-        assert!(is_peer_pid(players[0].pid));
-        // The shadow is a player on the peer.
-        assert!(peer.config.matchmaking.lock().unwrap().stations_of(2001).is_some());
-
-        handle.intents.send(Intent::Gone { pid: 1000 }).unwrap();
-        wait_for(&handle.events, |event| match event {
-            Event::Presence { peer: 0, players } if players.is_empty() => Some(()),
-            _ => None,
-        });
-        // The shadow signed out of the peer again.
-        let until = Instant::now() + Duration::from_secs(10);
-        while peer.config.matchmaking.lock().unwrap().stations_of(2001).is_some() {
-            assert!(Instant::now() < until, "the shadow stayed on the peer");
-            remote.pump(Duration::from_millis(50)).unwrap();
-        }
-        remote.disconnect();
-    }
-
-    #[test]
-    fn a_friends_list_is_parsed() {
-        let list = Writer::default()
-            .u32(2)
-            .u32(7)
-            .string("Ann")
-            .u8(1)
-            .u32(0)
-            .string("Online")
-            .u32(9)
-            .string("Bo")
-            .u8(1)
-            .u32(0)
-            .string("Online")
-            .0;
-        assert_eq!(
-            read_friends(&list),
-            Some(vec![(7, "Ann".to_string()), (9, "Bo".to_string())])
-        );
-        assert_eq!(read_friends(&list[..10]), None);
-    }
-}
-
 /// `splitsecpclive peer-spike <address> <name> [password]`: signs in on a
 /// peer as an ordinary client and prints what it answers, to check formats
 /// by hand (the plan's phase 0). It disconnects again at the end.
@@ -556,12 +449,18 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
     use crate::hex;
     use crate::server::PROTOCOL_MATCHMAKING;
     let mut client = PeerClient::sign_in(address, name, password, &[])?;
-    println!("signed in as PID {}, our station there: {}", client.pid, client.public_url);
+    println!(
+        "signed in as PID {}, our station there: {}",
+        client.pid, client.public_url
+    );
     for relationship in [1u8, 2] {
         let data = client.call(
             PROTOCOL_FRIENDS,
             10,
-            &Writer::default().u8(relationship).u8(u8::from(relationship == 2)).0,
+            &Writer::default()
+                .u8(relationship)
+                .u8(u8::from(relationship == 2))
+                .0,
         );
         match data {
             Ok(data) => println!(
@@ -611,4 +510,135 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
     }
     client.disconnect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_of_peers_is_read_and_capped() {
+        assert!(PeerConfig::parse("", "x".into()).is_none());
+        assert!(PeerConfig::parse(" , ", "x".into()).is_none());
+        let config = PeerConfig::parse("a:1, b:2 ,", "x".into()).unwrap();
+        assert_eq!(config.peers, ["a:1", "b:2"]);
+        let many = (0..12)
+            .map(|i| format!("h{i}:1"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            PeerConfig::parse(&many, "x".into()).unwrap().peers.len(),
+            MAX_PEERS
+        );
+    }
+
+    #[test]
+    fn synthetic_ids_do_not_collide_with_local_ones() {
+        assert!(!is_peer_pid(1000));
+        assert!(!is_peer_pid(0x00FF_FFFF));
+        assert!(is_peer_pid(PEER_PID_BASE));
+        assert!(is_peer_pid(PEER_PID_BASE + PEER_PID_STRIDE * 7 + 5));
+        assert!(!is_peer_pid(PEER_PID_BASE + PEER_PID_STRIDE * 8));
+        assert!(!is_peer_gid(5));
+        assert!(is_peer_gid(PEER_GID_BASE));
+    }
+
+    fn wait_for<T>(events: &Receiver<Event>, mut found: impl FnMut(&Event) -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            if let Ok(event) = events.recv_timeout(Duration::from_millis(200)) {
+                if let Some(value) = found(&event) {
+                    return value;
+                }
+            }
+        }
+        panic!("the expected event never came");
+    }
+
+    #[test]
+    fn a_peers_players_appear_and_go_with_ours() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        let peer = loopback(Arc::new(Anyone::default()));
+        // Somebody already on the peer, and registered there.
+        let mut remote = PeerClient::sign_in(&peer.auth, "Remote Bob", "password", &[]).unwrap();
+        let config = PeerConfig::parse(&peer.auth, "password".into()).unwrap();
+        let handle = start(config, None);
+
+        // Nobody is present here, so the manager signs nobody in anywhere.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(handle.events.try_recv().is_err());
+        assert!(peer
+            .config
+            .matchmaking
+            .lock()
+            .unwrap()
+            .stations_of(2001)
+            .is_none());
+
+        handle
+            .intents
+            .send(Intent::Present {
+                pid: 1000,
+                name: "Local Ann".into(),
+            })
+            .unwrap();
+        let players = wait_for(&handle.events, |event| match event {
+            Event::Presence { peer: 0, players } if !players.is_empty() => Some(players.clone()),
+            _ => None,
+        });
+        // Bob only: Ann's own shadow is not shown back to her.
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "Remote Bob");
+        assert!(is_peer_pid(players[0].pid));
+        // The shadow is a player on the peer.
+        assert!(peer
+            .config
+            .matchmaking
+            .lock()
+            .unwrap()
+            .stations_of(2001)
+            .is_some());
+
+        handle.intents.send(Intent::Gone { pid: 1000 }).unwrap();
+        wait_for(&handle.events, |event| match event {
+            Event::Presence { peer: 0, players } if players.is_empty() => Some(()),
+            _ => None,
+        });
+        // The shadow signed out of the peer again.
+        let until = Instant::now() + Duration::from_secs(10);
+        while peer
+            .config
+            .matchmaking
+            .lock()
+            .unwrap()
+            .stations_of(2001)
+            .is_some()
+        {
+            assert!(Instant::now() < until, "the shadow stayed on the peer");
+            remote.pump(Duration::from_millis(50)).unwrap();
+        }
+        remote.disconnect();
+    }
+
+    #[test]
+    fn a_friends_list_is_parsed() {
+        let list = Writer::default()
+            .u32(2)
+            .u32(7)
+            .string("Ann")
+            .u8(1)
+            .u32(0)
+            .string("Online")
+            .u32(9)
+            .string("Bo")
+            .u8(1)
+            .u32(0)
+            .string("Online")
+            .0;
+        assert_eq!(
+            read_friends(&list),
+            Some(vec![(7, "Ann".to_string()), (9, "Bo".to_string())])
+        );
+        assert_eq!(read_friends(&list[..10]), None);
+    }
 }

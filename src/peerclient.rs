@@ -18,8 +18,8 @@ use crate::crypto::{self, derive_key, payload_cipher};
 use crate::prudp::*;
 use crate::rmc::{Reader, Request, Writer};
 use crate::server::{
-    pack, unpack, MAX_FRAGMENT, MAX_MESSAGE, PROTOCOL_AUTHENTICATION, PROTOCOL_SECURE, RESEND_AFTER,
-    RESEND_TRIES, RESULT_OK,
+    pack, unpack, MAX_FRAGMENT, MAX_MESSAGE, PROTOCOL_AUTHENTICATION, PROTOCOL_SECURE,
+    RESEND_AFTER, RESEND_TRIES, RESULT_OK,
 };
 
 /// The ends our packets name, as in a real game's.
@@ -398,7 +398,7 @@ impl Link {
                 self.data(&next)?;
                 self.expected = self.expected.wrapping_add(1);
             }
-        } else if ahead < 0x8000 && ahead <= MAX_AHEAD {
+        } else if ahead <= MAX_AHEAD {
             self.ahead.insert(packet.sequence, packet.clone());
         }
         // Behind is a repeat of one already handled; acknowledging was enough.
@@ -784,7 +784,9 @@ mod tests {
     #[test]
     fn url_endpoints_are_read() {
         assert_eq!(
-            url_endpoint("prudps:/address=203.0.113.5;port=31121;CID=1;PID=2;sid=1;stream=3;type=2"),
+            url_endpoint(
+                "prudps:/address=203.0.113.5;port=31121;CID=1;PID=2;sid=1;stream=3;type=2"
+            ),
             Some(("203.0.113.5".to_string(), 31121))
         );
         assert_eq!(url_endpoint("nonsense"), None);

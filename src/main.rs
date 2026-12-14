@@ -87,6 +87,12 @@ Environment:
                        server then leaves both tunnels to it (default: off)
   SPLITSECPC_TUNNELS_TOKEN
                        the token both sides share for that
+  SPLITSECPC_PEERS     comma-separated host:port of peer servers (Revised) to
+                       peer with; needs SPLITSECPC_RACE_TUNNEL (default: off)
+  SPLITSECPC_PEER_PASSWORD
+                       their shared login password (default: password)
+  SPLITSECPC_RACE_TUNNEL_PORT
+                       first race tunnel port (default: 31200)
   SPLITSECPC_STANDIN   name for a fake third player in public lobbies
                        (default: an invisible zero-width space);
                        with SPLITSECPC_STANDIN_PEER=1 it is a real station
@@ -260,6 +266,9 @@ fn status(address: &str, raw: bool) -> io::Result<()> {
         let mut marks = String::new();
         if flag(player, "standin") {
             marks.push_str(" stand-in");
+        }
+        if let Some(peer) = player.get("peer").and_then(Value::as_u64) {
+            marks.push_str(&format!(" peer {peer}"));
         }
         if flag(player, "tunnelled") {
             marks.push_str(" tunnelled");

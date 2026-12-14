@@ -1492,7 +1492,11 @@ impl Server {
 }
 
 /// Serves until asked to stop, then hands the server back.
-pub(crate) fn serve(socket: UdpSocket, mut server: Server, stop: &AtomicBool) -> io::Result<Server> {
+pub(crate) fn serve(
+    socket: UdpSocket,
+    mut server: Server,
+    stop: &AtomicBool,
+) -> io::Result<Server> {
     let service = server.service;
     log_info!("LSTN {} {service:?}", socket.local_addr()?);
     let started = SystemTime::now()

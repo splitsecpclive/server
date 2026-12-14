@@ -272,6 +272,9 @@ pub struct PlayerState {
     pub standin: bool,
     /// A patched game on a virtual address.
     pub tunnelled: bool,
+    /// A player of a peer server (`SPLITSECPC_PEERS`) under a synthetic PID,
+    /// and which peer, by its place in the list.
+    pub peer: Option<usize>,
 }
 
 /// One open lobby in a [`StateSnapshot`].
@@ -730,10 +733,6 @@ impl Matchmaking {
         self.peering = Some(handle);
     }
 
-    pub fn peering_enabled(&self) -> bool {
-        self.peering.is_some()
-    }
-
     /// Tells the peering manager a real player is signed in. A player
     /// who is not (a guest, a synthetic one) has no shadows.
     fn peer_present(&self, pid: u32) {
@@ -750,11 +749,6 @@ impl Matchmaking {
             pid,
             name: name.clone(),
         });
-    }
-
-    /// Whether `pid` is a player of a peer server.
-    pub fn is_peer_player(&self, pid: u32) -> bool {
-        self.peer_players.contains_key(&pid)
     }
 
     /// Applies what the peering manager found since the last tick.
@@ -1493,6 +1487,7 @@ impl Matchmaking {
                 lobby: lobby_of.get(&pid).copied(),
                 standin: self.is_standin(pid),
                 tunnelled: self.tunnelled.contains_key(&pid),
+                peer: self.peer_players.get(&pid).map(|p| p.peer),
             })
             .collect();
         players.sort_by_key(|player| player.pid);
