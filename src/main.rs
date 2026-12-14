@@ -131,9 +131,7 @@ fn account(name: &str, from_stdin: bool) -> io::Result<()> {
         .is_none()
         && !accounts::valid_name(name)
     {
-        return Err(io::Error::other(format!(
-            "{name:?} is not a name the game would accept (AI-pool surnames, AI and Stand-in are reserved)"
-        )));
+        return Err(io::Error::other(accounts::name_refusal(name)));
     }
     let account = database
         .set_password(name, &password)

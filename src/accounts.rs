@@ -309,6 +309,31 @@ pub trait Accounts: Send + Sync {
 /// mode takes its name from that pool: a real account must never look like
 /// a stand-in in a lobby or a replay, where the name is the signal.
 pub fn valid_name(name: &str) -> bool {
+    well_formed(name) && !reserved_name(name)
+}
+
+/// Why [`valid_name`] refuses `name`, in words the website can show.
+pub fn name_refusal(name: &str) -> &'static str {
+    if !well_formed(name) {
+        "Use 1 to 16 letters, digits, spaces, dashes or underscores."
+    } else {
+        "That name is reserved for AI drivers and stand-ins."
+    }
+}
+
+fn well_formed(name: &str) -> bool {
+    (1..=16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !name.ends_with(' ')
+        && !name.contains("  ")
+}
+
+/// Official-looking names, the AI pool's surnames and the stand-in names,
+/// whatever the case.
+fn reserved_name(name: &str) -> bool {
     const RESERVED: [&str; 10] = [
         "guest",
         "admin",
@@ -322,16 +347,9 @@ pub fn valid_name(name: &str) -> bool {
         "stand-in",
     ];
     let lower = name.to_lowercase();
-    (1..=16).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && !name.ends_with(' ')
-        && !name.contains("  ")
-        && !RESERVED.contains(&lower.as_str())
-        && !crate::aidrivers::is_pool_name(name)
-        && !standin_suffix(&lower)
+    RESERVED.contains(&lower.as_str())
+        || crate::aidrivers::is_pool_name(name)
+        || standin_suffix(&lower)
 }
 
 /// "Stand-in 2" and the like: the per-stand-in names built from the
@@ -492,9 +510,7 @@ impl Database {
     ) -> Result<(Account, String), AccountError> {
         let _timer = query_timer();
         if !valid_name(name) {
-            return Err(AccountError::Invalid(
-                "Use 1 to 16 letters, digits, spaces, dashes or underscores.".to_string(),
-            ));
+            return Err(AccountError::Invalid(name_refusal(name).to_string()));
         }
         let password = password
             .map(str::to_string)
@@ -1804,6 +1820,17 @@ mod tests {
         }
         assert_eq!(automatic_tag("racer-A1B"), Some("-A1B"));
         assert_eq!(automatic_tag("racer-a1b"), None);
+        assert_eq!(
+            name_refusal("a.b"),
+            "Use 1 to 16 letters, digits, spaces, dashes or underscores."
+        );
+        for name in ["ARMSTRONG", "Stand-in 3", "AI"] {
+            assert_eq!(
+                name_refusal(name),
+                "That name is reserved for AI drivers and stand-ins.",
+                "{name}"
+            );
+        }
     }
 
     #[test]
