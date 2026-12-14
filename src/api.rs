@@ -615,6 +615,18 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 &serde_json::json!({ "lobbies": lobbies, "players": players }),
             )
         }
+        // The operator snapshot behind the `status` command: every open
+        // lobby and registered player at once. Station URLs hold
+        // addresses, so this stays behind the token like the rest here.
+        ("GET", ["api", "v1", "state"]) => {
+            let snapshot = state
+                .config
+                .matchmaking
+                .lock()
+                .expect("matchmaking lock")
+                .snapshot();
+            json(200, &snapshot)
+        }
         // For a separate tunnels process: may these two patched games talk?
         ("GET", ["api", "v1", "tunnel-pair"]) => {
             let (Some(a), Some(b)) = (

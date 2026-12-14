@@ -41,6 +41,14 @@ const USAGE: &str = "Usage:
   splitsecpclive health [address]         exit 0 if both server ports answer
                                           the game's opening packet; default
                                           127.0.0.1:31120
+  splitsecpclive status [api-address]     one snapshot of the running
+                                          server's lobbies and players
+                                          (GET /api/v1/state on
+                                          SPLITSECPC_API, default
+                                          127.0.0.1:9470; needs
+                                          SPLITSECPC_API_TOKEN). With a
+                                          second argument raw, the JSON
+                                          exactly as answered.
   splitsecpclive relay <remote> [listen]  default: 127.0.0.1:31120
   splitsecpclive account <username> [-]   create or reset a game password;
                                           with -, read it from standard input
@@ -141,6 +149,161 @@ fn health(address: &str) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("no such address"))?;
     health::check(address).map_err(io::Error::other)?;
     println!("Healthy: both ports of {address} answer.");
+    Ok(())
+}
+
+/// One operator snapshot from the running server's private API: every
+/// registered player and open lobby at once (`GET /api/v1/state`).
+/// `address` is the API's host:port; the token comes from
+/// `SPLITSECPC_API_TOKEN`.
+fn status(address: &str, raw: bool) -> io::Result<()> {
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    let token = std::env::var("SPLITSECPC_API_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            io::Error::other("SPLITSECPC_API_TOKEN is not set (run-local.ps1 uses 'test' locally)")
+        })?;
+    let mut stream = std::net::TcpStream::connect(address)
+        .map_err(|error| io::Error::new(error.kind(), format!("{address}: {error}")))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    write!(
+        stream,
+        "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::other("the API answered without a body"))?;
+    let status_line = head.lines().next().unwrap_or_default();
+    if !status_line.contains(" 200 ") {
+        return Err(io::Error::other(format!(
+            "the API at {address} answered {status_line}: {}",
+            body.chars().take(200).collect::<String>()
+        )));
+    }
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| io::Error::other(format!("the API's answer is not JSON: {error}")))?;
+    if raw {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(io::Error::other)?
+        );
+        return Ok(());
+    }
+    fn text<'a>(field: &'a Value, key: &str) -> &'a str {
+        field.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+    fn number(field: &Value, key: &str) -> u64 {
+        field.get(key).and_then(Value::as_u64).unwrap_or(0)
+    }
+    fn flag(field: &Value, key: &str) -> bool {
+        field.get(key).and_then(Value::as_bool).unwrap_or(false)
+    }
+    fn list<'a>(field: &'a Value, key: &str) -> &'a [Value] {
+        field
+            .get(key)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    let players = list(&value, "players");
+    let name_of = |pid: u64| {
+        players
+            .iter()
+            .find(|player| number(player, "pid") == pid)
+            .map(|player| text(player, "name"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or("?")
+    };
+    println!("Players ({}):", players.len());
+    for player in players {
+        let stations = list(player, "stations");
+        let station = stations
+            .first()
+            .and_then(Value::as_str)
+            .map(|station| {
+                if stations.len() > 1 {
+                    format!("{station} (+{})", stations.len() - 1)
+                } else {
+                    station.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let mut marks = String::new();
+        if flag(player, "standin") {
+            marks.push_str(" stand-in");
+        }
+        if flag(player, "tunnelled") {
+            marks.push_str(" tunnelled");
+        }
+        println!(
+            "  {:<7} {:<18} lobby={} {}{}",
+            number(player, "pid"),
+            text(player, "name"),
+            player
+                .get("lobby")
+                .and_then(Value::as_u64)
+                .map_or("-".to_string(), |lobby| lobby.to_string()),
+            station,
+            marks,
+        );
+    }
+    let lobbies = list(&value, "lobbies");
+    println!(
+        "Lobbies ({}), newest {}:",
+        lobbies.len(),
+        number(&value, "newest_lobby")
+    );
+    for lobby in lobbies {
+        let host = number(lobby, "host");
+        let members: Vec<String> = list(lobby, "participants")
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|pid| format!("{} {}", pid, name_of(pid)))
+            .collect();
+        let visibility = match lobby.get("public").and_then(Value::as_bool) {
+            Some(true) => "public",
+            Some(false) => "private",
+            None => "?",
+        };
+        let state = lobby
+            .get("settings")
+            .and_then(Value::as_array)
+            .and_then(|settings| settings.get(3))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        println!(
+            "  #{} host {} ({}) {:?} {} {} state={} players: {}{}",
+            number(lobby, "id"),
+            host,
+            name_of(host),
+            text(lobby, "description"),
+            visibility,
+            text(lobby, "mode"),
+            state,
+            members.join(", "),
+            lobby
+                .get("match_id")
+                .and_then(Value::as_str)
+                .map_or(String::new(), |id| format!(" match={id}")),
+        );
+    }
+    let invitations = list(&value, "invitations");
+    if !invitations.is_empty() {
+        println!("Invitations ({}):", invitations.len());
+        for invitation in invitations {
+            println!(
+                "  lobby {} -> guest {} ({}) {:?}",
+                number(invitation, "gathering"),
+                number(invitation, "guest"),
+                name_of(number(invitation, "guest")),
+                text(invitation, "message"),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -281,6 +444,10 @@ fn main() -> ExitCode {
         ["tunnels", "stop"] => tunnels_stop(),
         ["health"] => health(&format!("127.0.0.1:{DEFAULT_PORT}")),
         ["health", address] => health(address),
+        ["status"] => status(&env("SPLITSECPC_API", "127.0.0.1:9470"), false),
+        ["status", "raw"] => status(&env("SPLITSECPC_API", "127.0.0.1:9470"), true),
+        ["status", address] => status(address, false),
+        ["status", address, "raw"] => status(address, true),
         ["relay", remote] => relay::run(&format!("127.0.0.1:{DEFAULT_PORT}"), remote),
         ["relay", remote, listen] => relay::run(listen, remote),
         ["replay", file] => replay_csv(file, None),

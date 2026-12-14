@@ -6,6 +6,7 @@
 //! numbers and structure instead, as that server has none. They and the
 //! notification layout are unverified.
 
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -240,6 +241,61 @@ pub struct Matchmaking {
 struct Standin {
     pid: u32,
     name: String,
+}
+
+/// One player's place in a [`StateSnapshot`] (see [`Matchmaking::snapshot`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerState {
+    pub pid: u32,
+    pub name: Option<String>,
+    /// Station URLs as registered; they hold the player's address.
+    pub stations: Vec<String>,
+    /// The open lobby the player is in, if any.
+    pub lobby: Option<u32>,
+    pub standin: bool,
+    /// A patched game on a virtual address.
+    pub tunnelled: bool,
+}
+
+/// One open lobby in a [`StateSnapshot`].
+#[derive(Debug, Clone, Serialize)]
+pub struct LobbyState {
+    pub id: u32,
+    pub kind: String,
+    pub owner: u32,
+    pub host: u32,
+    pub description: String,
+    pub min: u16,
+    pub max: u16,
+    /// Participation policy, policy argument, flags and state, as sent.
+    pub settings: [u32; 4],
+    /// From attribute 0 when understood (1 public, 2 private).
+    pub public: Option<bool>,
+    /// "race", "elimination" or "survival" when the tail is understood.
+    pub mode: Option<&'static str>,
+    /// The game's trailing lobby attributes, as sent.
+    pub attributes: Vec<u32>,
+    pub participants: Vec<u32>,
+    /// The match row of the lobby's last launch, while known.
+    pub match_id: Option<Uuid>,
+}
+
+/// One pending invitation in a [`StateSnapshot`].
+#[derive(Debug, Clone, Serialize)]
+pub struct InvitationState {
+    pub gathering: u32,
+    pub guest: u32,
+    pub message: String,
+}
+
+/// The operator snapshot: open lobbies, registered players (stand-ins
+/// among them, flagged) and pending invitations, all at once.
+#[derive(Debug, Clone, Serialize)]
+pub struct StateSnapshot {
+    pub lobbies: Vec<LobbyState>,
+    pub players: Vec<PlayerState>,
+    pub invitations: Vec<InvitationState>,
+    pub newest_lobby: u32,
 }
 
 /// A PID no real account reaches in practice. The accounts sequence starts at
@@ -1185,6 +1241,74 @@ impl Matchmaking {
         }
     }
 
+    /// Every lobby and registered player at once, for the operator
+    /// snapshot (`GET /api/v1/state`, the `status` command). Station
+    /// URLs hold addresses, so this stays behind the API token.
+    pub fn snapshot(&self) -> StateSnapshot {
+        let mut lobby_of: HashMap<u32, u32> = HashMap::new();
+        let mut lobbies = Vec::new();
+        for gathering in self.gatherings.values() {
+            for pid in &gathering.participants {
+                lobby_of.insert(*pid, gathering.id);
+            }
+            lobbies.push(LobbyState {
+                id: gathering.id,
+                kind: gathering.kind.clone(),
+                owner: gathering.owner,
+                host: gathering.host,
+                description: gathering.description.clone(),
+                min: gathering.min,
+                max: gathering.max,
+                settings: gathering.settings,
+                public: gathering.is_public(),
+                mode: gathering.mode().map(|mode| match mode {
+                    0 => "race",
+                    1 => "elimination",
+                    _ => "survival",
+                }),
+                attributes: (0..10).filter_map(|i| gathering.attribute(i)).collect(),
+                participants: gathering.participants.clone(),
+                match_id: self.matches.get(&gathering.id).copied(),
+            });
+        }
+        let mut pids: HashSet<u32> = HashSet::new();
+        pids.extend(self.names.keys().copied());
+        pids.extend(self.stations.keys().copied());
+        pids.extend(lobby_of.keys().copied());
+        pids.extend(self.standins.iter().map(|standin| standin.pid));
+        let mut players: Vec<PlayerState> = pids
+            .into_iter()
+            .map(|pid| PlayerState {
+                pid,
+                name: self.names.get(&pid).cloned().or_else(|| {
+                    self.standins
+                        .iter()
+                        .find(|standin| standin.pid == pid)
+                        .map(|standin| standin.name.clone())
+                }),
+                stations: self.stations.get(&pid).cloned().unwrap_or_default(),
+                lobby: lobby_of.get(&pid).copied(),
+                standin: self.is_standin(pid),
+                tunnelled: self.tunnelled.contains_key(&pid),
+            })
+            .collect();
+        players.sort_by_key(|player| player.pid);
+        StateSnapshot {
+            lobbies,
+            players,
+            invitations: self
+                .invitations
+                .iter()
+                .map(|invitation| InvitationState {
+                    gathering: invitation.gathering,
+                    guest: invitation.guest,
+                    message: invitation.message.clone(),
+                })
+                .collect(),
+            newest_lobby: self.last_id,
+        }
+    }
+
     /// Open lobbies, the players in them, and the ID of the newest lobby.
     pub fn totals(&self) -> (usize, Vec<u32>, u32) {
         let mut players: Vec<u32> = self
@@ -1507,6 +1631,54 @@ mod tests {
         assert_eq!(standin_display_name(0, false, "Stand-in"), "Stand-in");
         assert_eq!(standin_display_name(1, false, "Stand-in"), "Stand-in 2");
         assert_eq!(standin_display_name(0, false, ""), "");
+    }
+
+    #[test]
+    fn snapshot_lists_players_and_lobbies() {
+        let mut matchmaking = Matchmaking::default();
+        matchmaking.names.insert(1000, "HOST".into());
+        matchmaking.names.insert(1001, "GUEST".into());
+        matchmaking
+            .stations
+            .insert(1001, vec!["prudp:/address=192.0.2.1;port=9103".into()]);
+        // Event 3 (elimination), visibility 2 (private).
+        matchmaking
+            .gatherings
+            .insert(7, gathering(7, 3, 2, &[1000, 1001]));
+        matchmaking.last_id = 7;
+        matchmaking.set_standin("Stand-in");
+        let snapshot = matchmaking.snapshot();
+        assert_eq!(snapshot.newest_lobby, 7);
+        assert_eq!(snapshot.lobbies.len(), 1);
+        let lobby = &snapshot.lobbies[0];
+        assert_eq!(lobby.id, 7);
+        assert_eq!(lobby.host, 1000);
+        assert_eq!(lobby.mode, Some("elimination"));
+        assert_eq!(lobby.public, Some(false));
+        assert_eq!(lobby.participants, vec![1000, 1001]);
+        assert_eq!(lobby.attributes.len(), 10);
+        let host = snapshot
+            .players
+            .iter()
+            .find(|player| player.pid == 1000)
+            .expect("host player");
+        assert_eq!(host.name.as_deref(), Some("HOST"));
+        assert_eq!(host.lobby, Some(7));
+        assert!(!host.standin && !host.tunnelled);
+        let guest = snapshot
+            .players
+            .iter()
+            .find(|player| player.pid == 1001)
+            .expect("guest player");
+        assert_eq!(guest.stations.len(), 1);
+        let standin = snapshot
+            .players
+            .iter()
+            .find(|player| player.pid == STANDIN_PID)
+            .expect("stand-in player");
+        assert!(standin.standin);
+        assert_eq!(standin.name.as_deref(), Some("Stand-in"));
+        assert_eq!(standin.lobby, None);
     }
 
     /// The game's own RegisterGathering parameters.
