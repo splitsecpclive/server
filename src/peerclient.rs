@@ -528,12 +528,13 @@ fn resolve(address: &str) -> Result<SocketAddr, Error> {
 
 impl PeerClient {
     /// Signs `name` in on the peer at `auth_address` (`host:port`), connects
-    /// to its secure server and registers `urls` as our stations.
+    /// to its secure server and registers `urls` as our stations. With
+    /// `None` it does not register: the session is not a player others see.
     pub fn sign_in(
         auth_address: &str,
         name: &str,
         password: &str,
-        urls: &[String],
+        urls: Option<&[String]>,
     ) -> Result<Self, Error> {
         let auth = resolve(auth_address)?;
         let (mut link, _) = Link::connect(auth, &[])?;
@@ -581,18 +582,21 @@ impl PeerClient {
             Err(Error::Timeout(_)) => Link::connect(secure, &pack(&raw))?,
             Err(error) => return Err(error),
         };
-        let mut parameters = Writer::default().u32(urls.len() as u32);
-        for url in urls {
-            parameters = parameters.string(url);
+        let mut public_url = String::new();
+        if let Some(urls) = urls {
+            let mut parameters = Writer::default().u32(urls.len() as u32);
+            for url in urls {
+                parameters = parameters.string(url);
+            }
+            let data = link.call(PROTOCOL_SECURE, 1, &parameters.0)?;
+            let mut data = Reader(&data);
+            let result = data.u32().ok_or(Error::Malformed("Register"))?;
+            if result != RESULT_OK {
+                return Err(Error::Refused(result));
+            }
+            let _ = data.u32();
+            public_url = data.string().unwrap_or_default();
         }
-        let data = link.call(PROTOCOL_SECURE, 1, &parameters.0)?;
-        let mut data = Reader(&data);
-        let result = data.u32().ok_or(Error::Malformed("Register"))?;
-        if result != RESULT_OK {
-            return Err(Error::Refused(result));
-        }
-        let _ = data.u32();
-        let public_url = data.string().unwrap_or_default();
         Ok(PeerClient {
             link,
             pid,
@@ -727,7 +731,8 @@ mod tests {
     fn signs_in_and_registers_on_our_own_server() {
         let server = loopback(Arc::new(Anyone::default()));
         let urls = vec!["prudp:/address=10.0.0.9;port=9103;sid=15;type=3".to_string()];
-        let mut client = PeerClient::sign_in(&server.auth, "Peer One", "password", &urls).unwrap();
+        let mut client =
+            PeerClient::sign_in(&server.auth, "Peer One", "password", Some(&urls)).unwrap();
         assert_eq!(client.pid, 2000);
         // Nobody else is signed in: the friends list is empty.
         let answer = client
@@ -751,7 +756,7 @@ mod tests {
     #[test]
     fn a_wrong_password_is_not_accepted() {
         let server = loopback(Arc::new(Anyone::default()));
-        let error = PeerClient::sign_in(&server.auth, "Peer One", "wrong", &[])
+        let error = PeerClient::sign_in(&server.auth, "Peer One", "wrong", Some(&[]))
             .err()
             .expect("refused");
         assert!(matches!(error, Error::Malformed(_)), "{error}");
@@ -762,7 +767,7 @@ mod tests {
         // Nothing listens here.
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = silent.local_addr().unwrap().to_string();
-        let error = PeerClient::sign_in(&address, "Peer One", "password", &[])
+        let error = PeerClient::sign_in(&address, "Peer One", "password", Some(&[]))
             .err()
             .expect("timed out");
         assert!(matches!(error, Error::Timeout(_)), "{error}");

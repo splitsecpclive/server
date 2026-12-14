@@ -36,26 +36,26 @@ const MAX_TAIL: usize = 256;
 const MAX_RESULTS: u32 = 20;
 
 #[derive(Debug, Clone)]
-struct Gathering {
-    kind: String,
+pub(crate) struct Gathering {
+    pub(crate) kind: String,
     /// ID, owner PID and host PID.
-    id: u32,
-    owner: u32,
-    host: u32,
-    min: u16,
-    max: u16,
+    pub(crate) id: u32,
+    pub(crate) owner: u32,
+    pub(crate) host: u32,
+    pub(crate) min: u16,
+    pub(crate) max: u16,
     /// Participation policy, policy argument, flags and state.
-    settings: [u32; 4],
-    description: String,
+    pub(crate) settings: [u32; 4],
+    pub(crate) description: String,
     /// Type specific data, which the server need not understand.
-    tail: Vec<u8>,
-    participants: Vec<u32>,
+    pub(crate) tail: Vec<u8>,
+    pub(crate) participants: Vec<u32>,
 }
 
 impl Gathering {
     /// Reads an `AnyDataHolder`: class name, length, then the same data again
     /// as a buffer.
-    fn read(reader: &mut Reader) -> Option<Self> {
+    pub(crate) fn read(reader: &mut Reader) -> Option<Self> {
         let kind = reader.string()?;
         reader.u32()?;
         let mut body = Reader(reader.buffer()?);
@@ -97,7 +97,7 @@ impl Gathering {
     }
 
     /// Attribute 0 is 1 for a public lobby and 2 for a private one.
-    fn is_public(&self) -> Option<bool> {
+    pub(crate) fn is_public(&self) -> Option<bool> {
         match self.attribute(0)? {
             1 => Some(true),
             2 => Some(false),
@@ -105,7 +105,7 @@ impl Gathering {
         }
     }
 
-    fn write(&self, writer: Writer) -> Writer {
+    pub(crate) fn write(&self, writer: Writer) -> Writer {
         let mut body = Writer::default()
             .u32(self.id)
             .u32(self.owner)
@@ -121,6 +121,13 @@ impl Gathering {
             .u32(body.len() as u32 + 4)
             .buffer(&body)
     }
+}
+
+/// The gatherings in a `FindByType` answer: a count, then each.
+pub(crate) fn read_gatherings(data: &[u8]) -> Option<Vec<Gathering>> {
+    let mut reader = Reader(data);
+    let count = reader.u32()?.min(MAX_RESULTS);
+    (0..count).map(|_| Gathering::read(&mut reader)).collect()
 }
 
 /// Adds who the station belongs to, which the game needs when joining.
@@ -245,6 +252,10 @@ pub struct Matchmaking {
     /// They have entries in `names` and `stations` too, so that friends
     /// lists and lookups treat them as signed in.
     peer_players: HashMap<u32, PeerPlayer>,
+    /// The key of the last mirror snapshot sent to the manager.
+    peer_sent: Vec<u8>,
+    /// Probes peers asked of our players' games, for the server to make.
+    probes: Vec<(u32, String)>,
 }
 
 /// A player of a peer server, known here by a synthetic PID.
@@ -734,24 +745,91 @@ impl Matchmaking {
     }
 
     /// Tells the peering manager a real player is signed in. A player
-    /// who is not (a guest, a synthetic one) has no shadows.
+    /// who is not (a guest, a synthetic one, one with a patched game) has
+    /// no shadows.
     fn peer_present(&self, pid: u32) {
         let Some(peering) = &self.peering else {
             return;
         };
-        let Some(name) = self.names.get(&pid).filter(|_| !is_peer_pid(pid)) else {
-            return;
-        };
-        if self.is_standin(pid) {
+        if is_peer_pid(pid) || self.is_standin(pid) || self.tunnelled.contains_key(&pid) {
             return;
         }
-        let _ = peering.intents.send(peer::Intent::Present {
-            pid,
-            name: name.clone(),
-        });
+        let (Some(name), Some(urls)) = (self.names.get(&pid), self.stations.get(&pid)) else {
+            return;
+        };
+        let _ = peering
+            .intents
+            .send(peer::Intent::Present(peer::LocalPlayer {
+                pid,
+                name: name.clone(),
+                urls: urls.clone(),
+            }));
     }
 
-    /// Applies what the peering manager found since the last tick.
+    /// Probes the peers asked of our players' games, to be made now.
+    pub fn take_probes(&mut self) -> Vec<(u32, String)> {
+        std::mem::take(&mut self.probes)
+    }
+
+    /// A participant as the manager needs them: a stand-in stands where its
+    /// lobby's host does, as it does for the games.
+    fn local_player(&self, pid: u32, lobby: &Gathering) -> Option<peer::LocalPlayer> {
+        if is_peer_pid(pid) || self.tunnelled.contains_key(&pid) {
+            return None;
+        }
+        let standin = self.standins.iter().find(|s| s.pid == pid);
+        let name = match standin {
+            Some(standin) => self.names.get(&pid).unwrap_or(&standin.name).clone(),
+            None => self.names.get(&pid)?.clone(),
+        };
+        let urls = match standin {
+            Some(_) => self.stations.get(&lobby.host)?.clone(),
+            None => self.stations.get(&pid)?.clone(),
+        };
+        (!urls.is_empty()).then_some(peer::LocalPlayer { pid, name, urls })
+    }
+
+    /// Sends the manager the lobbies to show on the peers and our players in
+    /// theirs, if that changed.
+    fn push_peer_snapshot(&mut self) {
+        let Some(peering) = &self.peering else {
+            return;
+        };
+        let mut snapshot = peer::Snapshot::default();
+        for (&gid, gathering) in &self.gatherings {
+            if is_peer_gid(gid) {
+                for &pid in &gathering.participants {
+                    if let Some(player) = self.local_player(pid, gathering) {
+                        snapshot.joins.push((player, gid));
+                    }
+                }
+            } else if gathering.kind == "ATVGameSession"
+                && gathering.is_public() == Some(true)
+                && !self.is_standin(gathering.owner)
+            {
+                let participants: Vec<peer::LocalPlayer> = gathering
+                    .participants
+                    .iter()
+                    .filter_map(|&pid| self.local_player(pid, gathering))
+                    .collect();
+                if participants.iter().any(|p| p.pid == gathering.owner) {
+                    snapshot.lobbies.push(peer::LocalLobby {
+                        gid,
+                        gathering: gathering.clone(),
+                        participants,
+                    });
+                }
+            }
+        }
+        let key = snapshot.key();
+        if key != self.peer_sent {
+            self.peer_sent = key;
+            let _ = peering.intents.send(peer::Intent::Snapshot(snapshot));
+        }
+    }
+
+    /// Applies what the peering manager found since the last tick, and
+    /// tells it what changed on our side.
     pub fn apply_peer_events(&mut self) {
         let Some(peering) = &self.peering else {
             return;
@@ -760,6 +838,105 @@ impl Matchmaking {
         for event in events {
             match event {
                 peer::Event::Presence { peer, players } => self.apply_presence(peer, players),
+                peer::Event::Lobbies { peer, lobbies } => self.apply_lobbies(peer, lobbies),
+                peer::Event::Guests { gid, peer, guests } => {
+                    self.sync_remote_participants(gid, peer, &guests)
+                }
+                peer::Event::Probe { pid, url } => self.probes.push((pid, url)),
+            }
+        }
+        self.push_peer_snapshot();
+    }
+
+    /// Makes the synthetic lobbies of `peer` exactly `lobbies`.
+    fn apply_lobbies(&mut self, peer: usize, lobbies: Vec<peer::RemoteLobby>) {
+        let wanted: HashSet<u32> = lobbies.iter().map(|l| l.gid).collect();
+        let stale: Vec<u32> = self
+            .gatherings
+            .keys()
+            .copied()
+            .filter(|&gid| {
+                is_peer_gid(gid)
+                    && peer::split_gid(gid).map(|(p, _)| p) == Some(peer)
+                    && !wanted.contains(&gid)
+            })
+            .collect();
+        for gid in stale {
+            self.remove(gid);
+        }
+        for lobby in lobbies {
+            let gid = lobby.gid;
+            match self.gatherings.get_mut(&gid) {
+                Some(old) => {
+                    let participants = std::mem::take(&mut old.participants);
+                    *old = Gathering {
+                        participants,
+                        ..lobby.gathering
+                    };
+                }
+                None => {
+                    if self.gatherings.len() >= MAX_GATHERINGS {
+                        continue;
+                    }
+                    self.gatherings.insert(gid, lobby.gathering);
+                }
+            }
+            self.sync_remote_participants(gid, peer, &lobby.participants);
+        }
+    }
+
+    /// Makes `peer`'s players in gathering `gid` exactly `remote`, telling
+    /// our own players in it about each who came or went.
+    fn sync_remote_participants(
+        &mut self,
+        gid: u32,
+        peer: usize,
+        remote: &[peer::RemoteParticipant],
+    ) {
+        let Some(gathering) = self.gatherings.get_mut(&gid) else {
+            return;
+        };
+        let ours = |pid: u32| {
+            is_peer_pid(pid) && (pid - peer::PEER_PID_BASE) / peer::PEER_PID_STRIDE == peer as u32
+        };
+        let wanted: Vec<u32> = remote.iter().map(|p| p.pid).collect();
+        let gone: Vec<u32> = gathering
+            .participants
+            .iter()
+            .copied()
+            .filter(|&p| ours(p) && !wanted.contains(&p))
+            .collect();
+        gathering.participants.retain(|p| !gone.contains(p));
+        let mut came = Vec::new();
+        for &pid in &wanted {
+            let room =
+                gathering.max == 0 || gathering.participants.len() < usize::from(gathering.max);
+            if !gathering.participants.contains(&pid) && room {
+                gathering.participants.push(pid);
+                came.push(pid);
+            }
+        }
+        let mut hear: Vec<u32> = gathering
+            .participants
+            .iter()
+            .copied()
+            .filter(|&p| !is_peer_pid(p))
+            .collect();
+        if !is_peer_pid(gathering.owner) && !hear.contains(&gathering.owner) {
+            hear.push(gathering.owner);
+        }
+        for participant in remote {
+            self.stations
+                .insert(participant.pid, participant.urls.clone());
+        }
+        for &pid in &came {
+            for &to in &hear {
+                self.notify(to, pid, NOTIFY_JOIN, [gid, pid], "");
+            }
+        }
+        for &pid in &gone {
+            for &to in &hear {
+                self.notify(to, pid, NOTIFY_LEAVE, [gid, pid], "");
             }
         }
     }
@@ -802,6 +979,28 @@ impl Matchmaking {
     /// (seen in-game 2026-12-13, lobbies 88/90/91; one target per call
     /// was the tunnel path's assumption, wrong for multi-target calls).
     pub fn probe(&mut self, pid: u32, targets: &[String]) -> Option<Vec<(u32, String)>> {
+        // Stations of a peer's players are probed by their own server: the
+        // request goes there through the player's shadow.
+        if let Some(peering) = &self.peering {
+            let remote: Vec<String> = targets
+                .iter()
+                .filter(|url| {
+                    endpoint(url).is_some_and(|wanted| {
+                        self.stations.iter().any(|(&other, urls)| {
+                            is_peer_pid(other)
+                                && urls.iter().filter_map(|u| endpoint(u)).any(|e| e == wanted)
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            if !remote.is_empty() {
+                let _ = peering.intents.send(peer::Intent::Probe {
+                    pid,
+                    targets: remote,
+                });
+            }
+        }
         if self.race_tunnel.is_some() {
             // The targets are our ports, one per (target, caller) pair, so
             // each target is given the caller's URL meant for them.
@@ -837,6 +1036,7 @@ impl Matchmaking {
             .iter()
             .filter(|&(&other, urls)| {
                 other != pid
+                    && !is_peer_pid(other)
                     && urls
                         .iter()
                         .filter_map(|url| endpoint(url))
@@ -869,7 +1069,8 @@ impl Matchmaking {
             target
         };
         let direct = self.stations_of(station)?;
-        let ours = viewer != station && !self.tunnelled.contains_key(&station);
+        let ours =
+            viewer != station && !self.tunnelled.contains_key(&station) && !is_peer_pid(station);
         let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| ours) else {
             return Some(
                 direct
@@ -1142,7 +1343,12 @@ impl Matchmaking {
         // already have a match by the time a second player joins.
         let players = gathering.participants.len();
         let game_lobby = gathering.kind == "ATVGameSession";
-        if match_id.is_none() && game_lobby && players >= 2 && !self.is_standin(pid) {
+        if match_id.is_none()
+            && game_lobby
+            && players >= 2
+            && !self.is_standin(pid)
+            && !is_peer_gid(id)
+        {
             log_info!("Match history: lobby {id} was never launched; starting its match on a join");
             self.start_lobby_match(id);
         }

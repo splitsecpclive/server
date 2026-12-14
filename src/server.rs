@@ -718,6 +718,13 @@ impl Server {
         // generate JOIN notices, flushed just below).
         self.lobbies().refresh_due_standins(Instant::now());
         let notices = self.lobbies().take_notices();
+        // A peer's request that one of our players' games probe a station.
+        let probes = self.lobbies().take_probes();
+        for (pid, url) in probes {
+            log_info!("Probe: a peer asks PID {pid} to probe one of its stations");
+            let own = Writer::default().string(&url).0;
+            self.call_client(pid, PROTOCOL_NAT, 2, &own);
+        }
         if !self.config.notifications {
             return;
         }

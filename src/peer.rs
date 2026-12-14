@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
+use crate::matchmaking::{read_gatherings, Gathering};
 use crate::peerclient::{Error, PeerClient};
 use crate::rmc::{Reader, Writer};
-use crate::server::PROTOCOL_FRIENDS;
+use crate::server::{PROTOCOL_FRIENDS, PROTOCOL_MATCHMAKING};
 
 /// Peers beyond this many are ignored: synthetic PIDs are laid out in a
 /// stride per peer.
@@ -138,13 +139,70 @@ impl PeerConfig {
     }
 }
 
-/// What the lobby server asks of the manager.
+/// A local player a shadow stands in for: a real player, or a stand-in in a
+/// lobby that is mirrored.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPlayer {
+    pub pid: u32,
+    pub name: String,
+    /// Where the player's game is reached, as registered with us: what the
+    /// shadow registers on each peer.
+    pub urls: Vec<String>,
+}
+
+/// A local public lobby, to be shown on the peers.
+#[derive(Debug, Clone)]
+pub struct LocalLobby {
+    pub gid: u32,
+    pub gathering: Gathering,
+    /// Everybody in it who is ours (the owner among them); peers' players
+    /// are not listed.
+    pub participants: Vec<LocalPlayer>,
+}
+
+/// Everything about our side the peers should mirror, sent whole whenever
+/// it changes: reconciling a snapshot is idempotent, so a lost call is
+/// simply retried.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub lobbies: Vec<LocalLobby>,
+    /// Local players inside a peer's lobby (a synthetic gathering ID).
+    pub joins: Vec<(LocalPlayer, u32)>,
+}
+
+impl Snapshot {
+    /// A comparable form, to send a snapshot only when it changed.
+    pub fn key(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        let player = |w: Writer, p: &LocalPlayer| {
+            let w = w.u32(p.pid).string(&p.name).u32(p.urls.len() as u32);
+            p.urls.iter().fold(w, |w, url| w.string(url))
+        };
+        for lobby in &self.lobbies {
+            w = lobby.gathering.write(w.u32(lobby.gid));
+            w = w.u32(lobby.participants.len() as u32);
+            w = lobby.participants.iter().fold(w, player);
+        }
+        w = w.u32(u32::MAX);
+        for (p, gid) in &self.joins {
+            w = player(w.u32(*gid), p);
+        }
+        w.0
+    }
+}
+
+/// What the lobby server asks of the manager.
+#[derive(Debug, Clone)]
 pub enum Intent {
     /// A local player signed in: shadow them on every peer.
-    Present { pid: u32, name: String },
+    Present(LocalPlayer),
     /// A local player left.
     Gone { pid: u32 },
+    /// The lobbies and joins to mirror.
+    Snapshot(Snapshot),
+    /// The player's game asked a peer's players to probe it (NAT traversal):
+    /// the URLs are those of the peer's stations.
+    Probe { pid: u32, targets: Vec<String> },
 }
 
 /// A peer's player, as the lobby server will know them.
@@ -155,14 +213,42 @@ pub struct RemotePlayer {
     pub name: String,
 }
 
-/// What the manager found out.
+/// A peer's player in a lobby, with where their game is reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteParticipant {
+    pub pid: u32,
+    pub urls: Vec<String>,
+}
+
+/// A lobby on a peer, in our terms: synthetic IDs throughout.
+#[derive(Debug, Clone)]
+pub struct RemoteLobby {
+    pub gid: u32,
+    pub gathering: Gathering,
+    pub participants: Vec<RemoteParticipant>,
+}
+
+/// What the manager found out.
+#[derive(Debug, Clone)]
 pub enum Event {
     /// Everybody on a peer who is not one of our own shadows, as of now.
     Presence {
         peer: usize,
         players: Vec<RemotePlayer>,
     },
+    /// The public lobbies on a peer that are not our own mirrors.
+    Lobbies {
+        peer: usize,
+        lobbies: Vec<RemoteLobby>,
+    },
+    /// Who from a peer is in one of our mirrored lobbies.
+    Guests {
+        gid: u32,
+        peer: usize,
+        guests: Vec<RemoteParticipant>,
+    },
+    /// A peer asked us to have local player `pid`'s game probe `url`.
+    Probe { pid: u32, url: String },
 }
 
 /// The side of the manager the lobby server holds.
@@ -170,6 +256,31 @@ pub struct Handle {
     pub intents: Sender<Intent>,
     pub events: Receiver<Event>,
 }
+
+/// A synthetic lobby ID: a stride per peer, then the peer's own ID.
+const GID_STRIDE: u32 = 0x0100_0000;
+
+pub fn synthetic_gid(peer: usize, remote: u32) -> u32 {
+    PEER_GID_BASE + peer as u32 * GID_STRIDE + (remote % GID_STRIDE)
+}
+
+/// The peer and the peer's own ID behind a synthetic lobby ID.
+pub fn split_gid(gid: u32) -> Option<(usize, u32)> {
+    let offset = gid.checked_sub(PEER_GID_BASE)?;
+    let peer = (offset / GID_STRIDE) as usize;
+    (peer < MAX_PEERS).then_some((peer, offset % GID_STRIDE))
+}
+
+/// The name the observer signs in under on every peer. It does not register,
+/// so it is not a player anywhere.
+const OBSERVER: &str = "SplitSecPCLive";
+/// The one kind of lobby the game makes (peers answer every name with
+/// all their lobbies, verified on Revised).
+const LOBBY_KIND: &str = "ATVGameSession";
+/// Most lobbies read from a peer at once.
+const MAX_LOBBIES: u32 = 20;
+/// Our snapshot is reconciled this often even when unchanged, to retry.
+const RECONCILE_EVERY: Duration = Duration::from_secs(1);
 
 /// Starts the manager thread. It is idle (no sockets) until the first
 /// `Present`.
@@ -186,9 +297,12 @@ pub fn start(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>) -> Handle 
 
 /// A local player's sessions on the peers.
 struct Shadow {
-    name: String,
+    player: LocalPlayer,
     /// One slot per peer.
     sessions: Vec<Session>,
+    /// Made for a mirrored lobby (a stand-in) rather than a sign-in: it goes
+    /// when no lobby needs it.
+    for_lobby: bool,
 }
 
 #[derive(Default)]
@@ -200,15 +314,36 @@ struct Session {
     failures: u32,
 }
 
-type Connected = (u32, usize, Result<PeerClient, Error>);
+/// A sign-in to start: who (`None` for the observer), where, as what, and the
+/// stations to register (`None` for the observer, which does not).
+type Wanted = (Option<u32>, usize, String, Option<Vec<String>>);
+
+type Connected = (Option<u32>, usize, Result<PeerClient, Error>);
+
+/// One of our lobbies as it stands on a peer.
+struct Mirror {
+    remote_gid: u32,
+    /// The local owner, whose shadow made it.
+    owner: u32,
+    /// What was last sent, to send changes only.
+    sent: Vec<u8>,
+}
 
 struct Manager {
     config: PeerConfig,
     accounts: Option<Arc<dyn Accounts>>,
     events: Sender<Event>,
     shadows: BTreeMap<u32, Shadow>,
+    /// Per peer, the session that polls: signed in, never registered.
+    observers: Vec<Session>,
     /// Per peer, the last list of players sent.
     published: Vec<Vec<RemotePlayer>>,
+    /// Per peer, the names of everyone the last poll listed, by their own PID.
+    names: Vec<HashMap<u32, String>>,
+    /// Per peer, the last lobby list sent, as bytes.
+    published_lobbies: Vec<Vec<u8>>,
+    /// The last guests sent per (peer, local lobby).
+    published_guests: HashMap<(usize, u32), Vec<RemoteParticipant>>,
     /// Per peer, when a poll last got an answer.
     answered: Vec<Option<Instant>>,
     next_poll: Vec<Instant>,
@@ -217,6 +352,12 @@ struct Manager {
     poll_failures: Vec<u32>,
     /// (peer, lowercase name) to synthetic PID, reused for the whole run.
     allocated: HashMap<(usize, String), u32>,
+    /// Our lobbies on the peers, by (peer, local lobby).
+    mirrors: HashMap<(usize, u32), Mirror>,
+    /// Which (peer, player, remote lobby) a shadow has joined.
+    joined: HashSet<(usize, u32, u32)>,
+    want: Snapshot,
+    next_reconcile: Instant,
     connected_tx: Sender<Connected>,
     connected_rx: Receiver<Connected>,
 }
@@ -230,14 +371,30 @@ impl Manager {
             accounts,
             events,
             shadows: BTreeMap::new(),
+            observers: (0..peers).map(|_| Session::default()).collect(),
             published: vec![Vec::new(); peers],
+            names: vec![HashMap::new(); peers],
+            published_lobbies: vec![Vec::new(); peers],
+            published_guests: HashMap::new(),
             answered: vec![None; peers],
             next_poll: vec![Instant::now(); peers],
             poll_failures: vec![0; peers],
             allocated: HashMap::new(),
+            mirrors: HashMap::new(),
+            joined: HashSet::new(),
+            want: Snapshot::default(),
+            next_reconcile: Instant::now(),
             connected_tx,
             connected_rx,
         }
+    }
+
+    fn peers(&self) -> usize {
+        self.config.peers.len()
+    }
+
+    fn label(&self, peer: usize) -> &str {
+        &self.config.peers[peer].label
     }
 
     fn run(mut self, intents: Receiver<Intent>) {
@@ -257,65 +414,127 @@ impl Manager {
             }
             self.tick(Instant::now());
         }
+        self.hang_up_all();
+    }
+
+    fn hang_up_all(&mut self) {
         for shadow in self.shadows.values_mut() {
             shadow.hang_up();
+        }
+        for observer in &mut self.observers {
+            if let Some(client) = &mut observer.client {
+                client.disconnect();
+            }
+            observer.client = None;
         }
     }
 
     fn intent(&mut self, intent: Intent) {
         match intent {
-            Intent::Present { pid, name } => {
-                // A player's `Register` may be repeated: keep their sessions.
-                if self.shadows.get(&pid).is_some_and(|s| s.name == name) {
-                    return;
-                }
-                let sessions = (0..self.config.peers.len())
-                    .map(|_| Session::default())
-                    .collect();
-                if let Some(mut old) = self.shadows.insert(pid, Shadow { name, sessions }) {
-                    old.hang_up();
-                }
-            }
+            Intent::Present(player) => self.shadow(player, false),
             Intent::Gone { pid } => {
                 if let Some(mut shadow) = self.shadows.remove(&pid) {
                     shadow.hang_up();
                 }
+                self.forget_joins(pid);
                 if self.shadows.is_empty() {
                     self.go_idle();
                 }
             }
+            Intent::Snapshot(sync) => {
+                self.want = sync;
+                self.next_reconcile = Instant::now();
+            }
+            Intent::Probe { pid, targets } => self.probe(pid, &targets),
         }
     }
 
-    /// Nobody is present: nothing stays open and every synthetic player goes.
+    /// Makes sure `player` has sessions; a changed name or station list is a
+    /// new sign-in.
+    fn shadow(&mut self, player: LocalPlayer, for_lobby: bool) {
+        if let Some(old) = self.shadows.get_mut(&player.pid) {
+            if old.player == player {
+                // A real sign-in outlives the lobby it was first made for.
+                old.for_lobby &= for_lobby;
+                return;
+            }
+        }
+        let sessions = (0..self.peers()).map(|_| Session::default()).collect();
+        let pid = player.pid;
+        if let Some(mut old) = self.shadows.insert(
+            pid,
+            Shadow {
+                player,
+                sessions,
+                for_lobby,
+            },
+        ) {
+            old.hang_up();
+        }
+        self.forget_joins(pid);
+    }
+
+    fn forget_joins(&mut self, pid: u32) {
+        self.joined.retain(|&(_, p, _)| p != pid);
+    }
+
+    /// Nobody is present: nothing stays open and everything synthetic goes.
     fn go_idle(&mut self) {
-        for peer in 0..self.config.peers.len() {
-            if !self.published[peer].is_empty() {
-                self.published[peer].clear();
+        self.want = Snapshot::default();
+        self.mirrors.clear();
+        self.joined.clear();
+        for peer in 0..self.peers() {
+            if let Some(client) = &mut self.observers[peer].client {
+                client.disconnect();
+            }
+            self.observers[peer] = Session::default();
+            let stale = std::mem::take(&mut self.published[peer]);
+            if !stale.is_empty() {
                 let _ = self.events.send(Event::Presence {
                     peer,
                     players: Vec::new(),
                 });
             }
+            if !std::mem::take(&mut self.published_lobbies[peer]).is_empty() {
+                let _ = self.events.send(Event::Lobbies {
+                    peer,
+                    lobbies: Vec::new(),
+                });
+            }
+            self.names[peer].clear();
             self.answered[peer] = None;
+            self.poll_failures[peer] = 0;
             self.next_poll[peer] = Instant::now();
         }
+        self.published_guests.clear();
     }
 
     fn tick(&mut self, now: Instant) {
         self.collect_sign_ins();
         self.service(now);
         self.connect_missing(now);
-        self.poll_presence(now);
+        if now >= self.next_reconcile {
+            self.next_reconcile = now + RECONCILE_EVERY;
+            self.reconcile();
+        }
+        for peer in 0..self.peers() {
+            if now >= self.next_poll[peer] && !self.shadows.is_empty() {
+                self.next_poll[peer] = now + PRESENCE_EVERY;
+                self.poll(peer, now);
+            }
+        }
     }
 
     fn collect_sign_ins(&mut self) {
         while let Ok((pid, peer, result)) = self.connected_rx.try_recv() {
-            let Some(session) = self
-                .shadows
-                .get_mut(&pid)
-                .and_then(|shadow| shadow.sessions.get_mut(peer))
-            else {
+            let session = match pid {
+                None => Some(&mut self.observers[peer]),
+                Some(pid) => self
+                    .shadows
+                    .get_mut(&pid)
+                    .and_then(|shadow| shadow.sessions.get_mut(peer)),
+            };
+            let Some(session) = session else {
                 // The player left while the sign-in was under way.
                 if let Ok(mut client) = result {
                     client.disconnect();
@@ -323,9 +542,13 @@ impl Manager {
                 continue;
             };
             session.connecting = false;
+            let label = self.config.peers[peer].label.clone();
             match result {
                 Ok(client) => {
-                    log_info!("Peering: PID {pid} is on {}", self.config.peers[peer].label);
+                    log_info!(
+                        "Peering: {} is on {label}",
+                        pid.map_or("the observer".to_string(), |pid| format!("PID {pid}"))
+                    );
                     session.failures = 0;
                     session.client = Some(client);
                 }
@@ -334,10 +557,7 @@ impl Manager {
                     let delay =
                         (RETRY_MIN * 2u32.saturating_pow(session.failures - 1)).min(RETRY_MAX);
                     session.retry_at = Some(Instant::now() + delay);
-                    log_warn!(
-                        "Peering: signing PID {pid} in on {} failed: {error}",
-                        self.config.peers[peer].label
-                    );
+                    log_warn!("Peering: signing in on {label} failed: {error}");
                 }
             }
         }
@@ -346,42 +566,87 @@ impl Manager {
     /// Answers acknowledgements and the peer's own calls, and notices a lost
     /// connection.
     fn service(&mut self, now: Instant) {
+        let mut probes = Vec::new();
         for (&pid, shadow) in &mut self.shadows {
             for (peer, session) in shadow.sessions.iter_mut().enumerate() {
                 let Some(client) = &mut session.client else {
                     continue;
                 };
                 let alive = client.pump(Duration::ZERO).is_ok() && !client.is_closed();
-                // Notices and probe requests are for later phases.
-                client.take_incoming();
+                for call in client.take_incoming() {
+                    // NAT traversal: InitiateProbe(url) asks this player's
+                    // game to probe the peer's station at `url`.
+                    if call.protocol == crate::server::PROTOCOL_NAT && call.method == 2 {
+                        if let Some(url) = Reader(&call.parameters).string() {
+                            probes.push(Event::Probe { pid, url });
+                        }
+                    }
+                }
                 if !alive {
                     log_warn!("Peering: PID {pid} lost its session on peer {peer}");
                     session.client = None;
                     session.retry_at = Some(now + RETRY_MIN);
+                    self.joined.retain(|&(p, q, _)| !(p == peer && q == pid));
+                    self.mirrors
+                        .retain(|&(p, _), m| !(p == peer && m.owner == pid));
+                }
+            }
+        }
+        for event in probes {
+            let _ = self.events.send(event);
+        }
+        for (peer, observer) in self.observers.iter_mut().enumerate() {
+            if let Some(client) = &mut observer.client {
+                client.take_incoming();
+                if client.pump(Duration::ZERO).is_err() || client.is_closed() {
+                    log_warn!("Peering: the observer lost its session on peer {peer}");
+                    observer.client = None;
+                    observer.retry_at = Some(now + RETRY_MIN);
                 }
             }
         }
     }
 
     fn connect_missing(&mut self, now: Instant) {
-        for (&pid, shadow) in &mut self.shadows {
-            for (peer, session) in shadow.sessions.iter_mut().enumerate() {
-                if session.client.is_some()
-                    || session.connecting
-                    || session.retry_at.is_some_and(|at| now < at)
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for (&pid, shadow) in &self.shadows {
+            for (peer, session) in shadow.sessions.iter().enumerate() {
+                if session.client.is_none()
+                    && !session.connecting
+                    && !session.retry_at.is_some_and(|at| now < at)
                 {
-                    continue;
+                    wanted.push((
+                        Some(pid),
+                        peer,
+                        shadow.player.name.clone(),
+                        Some(shadow.player.urls.clone()),
+                    ));
                 }
-                session.connecting = true;
-                let address = self.config.peers[peer].address.clone();
-                let password = self.config.peers[peer].password.clone();
-                let name = shadow.name.clone();
-                let done = self.connected_tx.clone();
-                std::thread::spawn(move || {
-                    let result = PeerClient::sign_in(&address, &name, &password, &[]);
-                    let _ = done.send((pid, peer, result));
-                });
             }
+        }
+        if !self.shadows.is_empty() {
+            for (peer, session) in self.observers.iter().enumerate() {
+                if session.client.is_none()
+                    && !session.connecting
+                    && !session.retry_at.is_some_and(|at| now < at)
+                {
+                    wanted.push((None, peer, OBSERVER.to_string(), None));
+                }
+            }
+        }
+        for (pid, peer, name, urls) in wanted {
+            let session = match pid {
+                None => &mut self.observers[peer],
+                Some(pid) => &mut self.shadows.get_mut(&pid).expect("listed").sessions[peer],
+            };
+            session.connecting = true;
+            let address = self.config.peers[peer].address.clone();
+            let password = self.config.peers[peer].password.clone();
+            let done = self.connected_tx.clone();
+            std::thread::spawn(move || {
+                let result = PeerClient::sign_in(&address, &name, &password, urls.as_deref());
+                let _ = done.send((pid, peer, result));
+            });
         }
     }
 
@@ -415,75 +680,448 @@ impl Manager {
         pid
     }
 
-    fn poll_presence(&mut self, now: Instant) {
-        for peer in 0..self.config.peers.len() {
-            if now < self.next_poll[peer] || self.shadows.is_empty() {
+    /// The remote PIDs of our own shadows on a peer.
+    fn own_remote_pids(&self, peer: usize) -> HashSet<u32> {
+        self.shadows
+            .values()
+            .filter_map(|shadow| shadow.sessions[peer].client.as_ref().map(|c| c.pid))
+            .collect()
+    }
+
+    /// One observer round for a peer: players, then lobbies and who is in them.
+    fn poll(&mut self, peer: usize, now: Instant) {
+        let own = self.own_remote_pids(peer);
+        let label = self.label(peer).to_string();
+        let Some(observer) = self.observers[peer].client.as_mut() else {
+            self.expire(peer, now);
+            return;
+        };
+        let friends = observer.call_within(
+            PROTOCOL_FRIENDS,
+            10,
+            &Writer::default().u8(FRIENDS[0]).u8(FRIENDS[1]).0,
+            POLL_TIMEOUT,
+        );
+        let found = match friends {
+            Ok(data) => read_friends(&data),
+            Err(error) => {
+                log_warn!("Peering: asking {label} for its players failed: {error}");
+                self.poll_failures[peer] += 1;
+                let delay = (PRESENCE_EVERY * 2u32.saturating_pow(self.poll_failures[peer]))
+                    .min(POLL_BACKOFF_MAX);
+                self.next_poll[peer] = now + delay;
+                self.expire(peer, now);
+                return;
+            }
+        };
+        self.answered[peer] = Some(now);
+        self.poll_failures[peer] = 0;
+        let Some(found) = found else {
+            log_warn!("Peering: {label} sent a friends list that did not parse");
+            return;
+        };
+        self.names[peer] = found.iter().cloned().collect();
+        let mut players: Vec<RemotePlayer> = Vec::new();
+        for (remote, name) in found {
+            if own.contains(&remote) || name.is_empty() {
                 continue;
             }
-            self.next_poll[peer] = now + PRESENCE_EVERY;
-            let own: HashSet<u32> = self
-                .shadows
-                .values()
-                .filter_map(|shadow| shadow.sessions[peer].client.as_ref().map(|c| c.pid))
-                .collect();
-            // Any shadow can ask: the first one that is signed in.
-            let asked = self.shadows.values_mut().find_map(|shadow| {
-                let client = shadow.sessions[peer].client.as_mut()?;
-                Some(client.call_within(
-                    PROTOCOL_FRIENDS,
-                    10,
-                    &Writer::default().u8(FRIENDS[0]).u8(FRIENDS[1]).0,
-                    POLL_TIMEOUT,
-                ))
-            });
-            match asked {
-                Some(Ok(data)) => {
-                    self.answered[peer] = Some(now);
-                    self.poll_failures[peer] = 0;
-                    let Some(found) = read_friends(&data) else {
-                        log_warn!(
-                            "Peering: {} sent a friends list that did not parse",
-                            self.config.peers[peer].label
-                        );
-                        continue;
-                    };
-                    let mut players: Vec<RemotePlayer> = Vec::new();
-                    for (remote, name) in found {
-                        if own.contains(&remote) || name.is_empty() {
-                            continue;
-                        }
-                        let pid = self.synthetic(peer, &name);
-                        if !players.iter().any(|p| p.pid == pid) {
-                            players.push(RemotePlayer { pid, name });
-                        }
-                    }
-                    players.sort_by_key(|p| p.pid);
-                    if players != self.published[peer] {
-                        self.published[peer] = players.clone();
-                        let _ = self.events.send(Event::Presence { peer, players });
-                    }
-                }
-                Some(Err(error)) => {
-                    let label = &self.config.peers[peer].label;
-                    log_warn!("Peering: asking {label} for its players failed: {error}");
-                    self.poll_failures[peer] += 1;
-                    let delay = (PRESENCE_EVERY * 2u32.saturating_pow(self.poll_failures[peer]))
-                        .min(POLL_BACKOFF_MAX);
-                    self.next_poll[peer] = now + delay;
-                }
-                None => {}
+            let pid = self.synthetic(peer, &name);
+            if !players.iter().any(|p| p.pid == pid) {
+                players.push(RemotePlayer { pid, name });
             }
-            let stale = self.answered[peer].is_none_or(|at| now - at > PEER_EXPIRY);
-            if stale && !self.published[peer].is_empty() {
-                log_warn!(
-                    "Peering: {} stopped answering; its players are removed",
-                    self.config.peers[peer].label
-                );
-                self.published[peer].clear();
-                let _ = self.events.send(Event::Presence {
+        }
+        players.sort_by_key(|p| p.pid);
+        if players != self.published[peer] {
+            self.published[peer] = players.clone();
+            let _ = self.events.send(Event::Presence { peer, players });
+        }
+        self.poll_lobbies(peer, &own);
+    }
+
+    /// A peer that stopped answering loses its synthetic players.
+    fn expire(&mut self, peer: usize, now: Instant) {
+        let stale = self.answered[peer].is_none_or(|at| now - at > PEER_EXPIRY);
+        if stale && !self.published[peer].is_empty() {
+            log_warn!(
+                "Peering: {} stopped answering; its players are removed",
+                self.label(peer)
+            );
+            self.published[peer].clear();
+            let _ = self.events.send(Event::Presence {
+                peer,
+                players: Vec::new(),
+            });
+            if !std::mem::take(&mut self.published_lobbies[peer]).is_empty() {
+                let _ = self.events.send(Event::Lobbies {
                     peer,
-                    players: Vec::new(),
+                    lobbies: Vec::new(),
                 });
+            }
+        }
+    }
+
+    fn poll_lobbies(&mut self, peer: usize, own: &HashSet<u32>) {
+        let Some(observer) = self.observers[peer].client.as_mut() else {
+            return;
+        };
+        let found = observer.call_within(
+            PROTOCOL_MATCHMAKING,
+            17,
+            &Writer::default()
+                .string(LOBBY_KIND)
+                .u32(0)
+                .u32(MAX_LOBBIES)
+                .0,
+            POLL_TIMEOUT,
+        );
+        let Some(gatherings) = found.ok().and_then(|data| read_gatherings(&data)) else {
+            return;
+        };
+        // Our own mirrors by their ID on the peer.
+        let ours: HashMap<u32, u32> = self
+            .mirrors
+            .iter()
+            .filter(|((p, _), _)| *p == peer)
+            .map(|((_, gid), m)| (m.remote_gid, *gid))
+            .collect();
+        let mut lobbies = Vec::new();
+        let mut guests: Vec<(u32, Vec<RemoteParticipant>)> = Vec::new();
+        for gathering in gatherings {
+            let remote_gid = gathering.id;
+            let local = ours.get(&remote_gid).copied();
+            let mine = local.is_some() || own.contains(&gathering.owner);
+            if !mine && gathering.is_public() != Some(true) {
+                continue;
+            }
+            let Some(observer) = self.observers[peer].client.as_mut() else {
+                return;
+            };
+            let urls = observer.call_within(
+                PROTOCOL_MATCHMAKING,
+                16,
+                &Writer::default().u32(remote_gid).0,
+                POLL_TIMEOUT,
+            );
+            let Ok(urls) = urls else { continue };
+            let participants = self.read_participants(peer, &urls, own);
+            if let Some(local) = local {
+                guests.push((local, participants));
+                continue;
+            }
+            if mine {
+                continue;
+            }
+            let (Some(owner), Some(host)) = (
+                self.names[peer].get(&gathering.owner).cloned(),
+                self.names[peer].get(&gathering.host).cloned(),
+            ) else {
+                continue;
+            };
+            let gathering = Gathering {
+                id: synthetic_gid(peer, remote_gid),
+                owner: self.synthetic(peer, &owner),
+                host: self.synthetic(peer, &host),
+                participants: Vec::new(),
+                ..gathering
+            };
+            lobbies.push(RemoteLobby {
+                gid: gathering.id,
+                gathering,
+                participants,
+            });
+        }
+        let key: Vec<u8> = lobbies
+            .iter()
+            .fold(Writer::default(), |w, lobby| {
+                let w = lobby.gathering.write(w.u32(lobby.gid));
+                lobby.participants.iter().fold(w, |w, p| {
+                    p.urls.iter().fold(w.u32(p.pid), |w, url| w.string(url))
+                })
+            })
+            .0;
+        if key != self.published_lobbies[peer] {
+            self.published_lobbies[peer] = key;
+            let _ = self.events.send(Event::Lobbies { peer, lobbies });
+        }
+        for (gid, now) in guests {
+            if self.published_guests.get(&(peer, gid)) != Some(&now) {
+                self.published_guests.insert((peer, gid), now.clone());
+                let _ = self.events.send(Event::Guests {
+                    gid,
+                    peer,
+                    guests: now,
+                });
+            }
+        }
+    }
+
+    /// The players in a `GetParticipantsURLs` answer, with their URLs: the
+    /// URLs say whose they are (`PID=`). Our shadows, the unregistered
+    /// caller (an empty URL) and players with no known name are left out.
+    fn read_participants(
+        &mut self,
+        peer: usize,
+        data: &[u8],
+        own: &HashSet<u32>,
+    ) -> Vec<RemoteParticipant> {
+        let mut reader = Reader(data);
+        let mut by_pid: Vec<(u32, Vec<String>)> = Vec::new();
+        for _ in 0..reader.u32().unwrap_or(0).min(64) {
+            let Some(url) = reader.string().filter(|url| !url.is_empty()) else {
+                continue;
+            };
+            let Some(remote) = url_pid(&url) else {
+                continue;
+            };
+            match by_pid.iter_mut().find(|(pid, _)| *pid == remote) {
+                Some((_, urls)) => urls.push(url),
+                None => by_pid.push((remote, vec![url])),
+            }
+        }
+        let mut found = Vec::new();
+        for (remote, urls) in by_pid {
+            if own.contains(&remote) {
+                continue;
+            }
+            let Some(name) = self.names[peer].get(&remote).cloned() else {
+                continue;
+            };
+            found.push(RemoteParticipant {
+                pid: self.synthetic(peer, &name),
+                urls,
+            });
+        }
+        found
+    }
+
+    /// Brings the peers in line with `want`: our public lobbies shown there,
+    /// their players in them, and our players inside theirs.
+    fn reconcile(&mut self) {
+        if self.shadows.is_empty() {
+            return;
+        }
+        let want = self.want.clone();
+        // Stand-ins and the like have no sign-in of their own: they are
+        // present exactly while a mirrored lobby holds them.
+        let mut needed: HashSet<u32> = HashSet::new();
+        for lobby in &want.lobbies {
+            for player in &lobby.participants {
+                needed.insert(player.pid);
+                if !self.shadows.contains_key(&player.pid) {
+                    self.shadow(player.clone(), true);
+                }
+            }
+        }
+        let gone: Vec<u32> = self
+            .shadows
+            .iter()
+            .filter(|(pid, s)| s.for_lobby && !needed.contains(pid))
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in gone {
+            if let Some(mut shadow) = self.shadows.remove(&pid) {
+                shadow.hang_up();
+            }
+            self.forget_joins(pid);
+        }
+        for peer in 0..self.peers() {
+            self.reconcile_peer(peer, &want);
+        }
+    }
+
+    fn client(&mut self, pid: u32, peer: usize) -> Option<&mut PeerClient> {
+        self.shadows
+            .get_mut(&pid)?
+            .sessions
+            .get_mut(peer)?
+            .client
+            .as_mut()
+    }
+
+    fn reconcile_peer(&mut self, peer: usize, want: &Snapshot) {
+        let mut live: HashSet<u32> = HashSet::new();
+        for lobby in &want.lobbies {
+            let owner = lobby.gathering.owner;
+            let Some(remote_owner) = self.client(owner, peer).map(|c| c.pid) else {
+                continue;
+            };
+            live.insert(lobby.gid);
+            let existing = self.mirrors.get(&(peer, lobby.gid)).map(|m| m.remote_gid);
+            let wire = Gathering {
+                id: existing.unwrap_or(0),
+                owner: remote_owner,
+                host: remote_owner,
+                participants: Vec::new(),
+                ..lobby.gathering.clone()
+            };
+            let bytes = wire.write(Writer::default()).0;
+            match existing {
+                None => {
+                    let made = self
+                        .client(owner, peer)
+                        .map(|c| c.call_within(PROTOCOL_MATCHMAKING, 1, &bytes, POLL_TIMEOUT));
+                    match made {
+                        Some(Ok(data)) => {
+                            let Some(remote_gid) = Reader(&data).u32() else {
+                                continue;
+                            };
+                            log_info!(
+                                "Peering: lobby {} is lobby {remote_gid} on {}",
+                                lobby.gid,
+                                self.label(peer)
+                            );
+                            self.mirrors.insert(
+                                (peer, lobby.gid),
+                                Mirror {
+                                    remote_gid,
+                                    owner,
+                                    sent: bytes,
+                                },
+                            );
+                        }
+                        Some(Err(error)) => {
+                            log_warn!("Peering: showing lobby {} failed: {error}", lobby.gid)
+                        }
+                        None => {}
+                    }
+                }
+                Some(_) => {
+                    let changed = self.mirrors[&(peer, lobby.gid)].sent != bytes;
+                    if changed {
+                        let updated = self
+                            .client(owner, peer)
+                            .map(|c| c.call_within(PROTOCOL_MATCHMAKING, 4, &bytes, POLL_TIMEOUT));
+                        if let Some(Ok(_)) = updated {
+                            if let Some(m) = self.mirrors.get_mut(&(peer, lobby.gid)) {
+                                m.sent = bytes;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(remote_gid) = self.mirrors.get(&(peer, lobby.gid)).map(|m| m.remote_gid)
+            else {
+                continue;
+            };
+            let here: HashSet<u32> = lobby
+                .participants
+                .iter()
+                .map(|p| p.pid)
+                .filter(|&pid| pid != owner)
+                .collect();
+            for &pid in &here {
+                self.join(peer, pid, remote_gid);
+            }
+            let leaving: Vec<u32> = self
+                .joined
+                .iter()
+                .filter(|&&(p, pid, gid)| p == peer && gid == remote_gid && !here.contains(&pid))
+                .map(|&(_, pid, _)| pid)
+                .collect();
+            for pid in leaving {
+                self.leave(peer, pid, remote_gid);
+            }
+        }
+        // Lobbies that closed.
+        let closed: Vec<(u32, u32, u32)> = self
+            .mirrors
+            .iter()
+            .filter(|((p, gid), _)| *p == peer && !live.contains(gid))
+            .map(|((_, gid), m)| (*gid, m.remote_gid, m.owner))
+            .collect();
+        for (gid, remote_gid, owner) in closed {
+            if let Some(client) = self.client(owner, peer) {
+                let _ = client.call_within(
+                    PROTOCOL_MATCHMAKING,
+                    2,
+                    &Writer::default().u32(remote_gid).0,
+                    POLL_TIMEOUT,
+                );
+            }
+            self.mirrors.remove(&(peer, gid));
+            self.joined
+                .retain(|&(p, _, g)| !(p == peer && g == remote_gid));
+            self.published_guests.remove(&(peer, gid));
+        }
+        // Our players in the peer's lobbies.
+        let mirrored: HashSet<u32> = self
+            .mirrors
+            .iter()
+            .filter(|((p, _), _)| *p == peer)
+            .map(|(_, m)| m.remote_gid)
+            .collect();
+        let mut wanted: HashSet<(u32, u32)> = HashSet::new();
+        for (player, gid) in &want.joins {
+            if let Some((p, remote_gid)) = split_gid(*gid) {
+                if p == peer {
+                    wanted.insert((player.pid, remote_gid));
+                    self.join(peer, player.pid, remote_gid);
+                }
+            }
+        }
+        let leaving: Vec<(u32, u32)> = self
+            .joined
+            .iter()
+            .filter(|&&(p, pid, gid)| {
+                p == peer && !mirrored.contains(&gid) && !wanted.contains(&(pid, gid))
+            })
+            .map(|&(_, pid, gid)| (pid, gid))
+            .collect();
+        for (pid, gid) in leaving {
+            self.leave(peer, pid, gid);
+        }
+    }
+
+    fn join(&mut self, peer: usize, pid: u32, remote_gid: u32) {
+        if self.joined.contains(&(peer, pid, remote_gid)) {
+            return;
+        }
+        let joined = self.client(pid, peer).map(|c| {
+            c.call_within(
+                PROTOCOL_MATCHMAKING,
+                11,
+                &Writer::default().u32(remote_gid).string("").0,
+                POLL_TIMEOUT,
+            )
+        });
+        match joined {
+            Some(Ok(_)) => {
+                log_info!("Peering: PID {pid} joined lobby {remote_gid} on peer {peer}");
+                self.joined.insert((peer, pid, remote_gid));
+            }
+            Some(Err(error)) => {
+                log_warn!("Peering: PID {pid} could not join lobby {remote_gid}: {error}")
+            }
+            None => {}
+        }
+    }
+
+    fn leave(&mut self, peer: usize, pid: u32, remote_gid: u32) {
+        if let Some(client) = self.client(pid, peer) {
+            let _ = client.call_within(
+                PROTOCOL_MATCHMAKING,
+                12,
+                &Writer::default().u32(remote_gid).0,
+                POLL_TIMEOUT,
+            );
+        }
+        self.joined.remove(&(peer, pid, remote_gid));
+    }
+
+    /// Passes a local game's probe request on to the peer whose stations it
+    /// names.
+    fn probe(&mut self, pid: u32, targets: &[String]) {
+        let parameters = targets
+            .iter()
+            .fold(Writer::default().u32(targets.len() as u32), |w, t| {
+                w.string(t)
+            })
+            .0;
+        for peer in 0..self.peers() {
+            if let Some(client) = self.client(pid, peer) {
+                let _ =
+                    client.call_within(crate::server::PROTOCOL_NAT, 1, &parameters, POLL_TIMEOUT);
             }
         }
     }
@@ -500,9 +1138,16 @@ impl Shadow {
     }
 }
 
+/// The `PID=` a station URL names.
+fn url_pid(url: &str) -> Option<u32> {
+    url.split(';')
+        .find_map(|part| part.strip_prefix("PID="))
+        .and_then(|pid| pid.parse().ok())
+}
+
 /// A friends list: the count, then for each the PID, name, relationship,
-/// details and status. The layout is assumed from other Quazal servers; it is
-/// our own server's and unverified against Revised.
+/// details and status. The layout is our own server's and verified against
+/// Revised's.
 pub fn read_friends(data: &[u8]) -> Option<Vec<(u32, String)>> {
     let mut reader = Reader(data);
     let count = reader.u32()?.min(1024);
@@ -523,8 +1168,8 @@ pub fn read_friends(data: &[u8]) -> Option<Vec<(u32, String)>> {
 /// by hand (the plan's phase 0). It disconnects again at the end.
 pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
     use crate::hex;
-    use crate::server::PROTOCOL_MATCHMAKING;
-    let mut client = PeerClient::sign_in(address, name, password, &[])?;
+    let register = std::env::var("SPLITSECPC_SPIKE_NOREGISTER").is_err();
+    let mut client = PeerClient::sign_in(address, name, password, register.then_some(&[][..]))?;
     println!(
         "signed in as PID {}, our station there: {}",
         client.pid, client.public_url
@@ -551,7 +1196,39 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
     for kind in ["ATVGameSession", "ATVPrivateSession", "ATVSession"] {
         let parameters = Writer::default().string(kind).u32(0).u32(20).0;
         match client.call(PROTOCOL_MATCHMAKING, 17, &parameters) {
-            Ok(data) => println!("FindByType {kind}: {} bytes\n  {}", data.len(), hex(&data)),
+            Ok(data) => {
+                println!(
+                    "FindByType {kind}: {} bytes
+  {}",
+                    data.len(),
+                    hex(&data)
+                );
+                for lobby in crate::matchmaking::read_gatherings(&data).unwrap_or_default() {
+                    println!(
+                        "  lobby {} {:?} owner {} host {} {}-{} settings {:?} {:?} tail {}",
+                        lobby.id,
+                        lobby.kind,
+                        lobby.owner,
+                        lobby.host,
+                        lobby.min,
+                        lobby.max,
+                        lobby.settings,
+                        lobby.description,
+                        hex(&lobby.tail)
+                    );
+                    let urls =
+                        client.call(PROTOCOL_MATCHMAKING, 16, &Writer::default().u32(lobby.id).0);
+                    match urls {
+                        Ok(data) => {
+                            let mut reader = Reader(&data);
+                            for _ in 0..reader.u32().unwrap_or(0) {
+                                println!("    participant URL {:?}", reader.string());
+                            }
+                        }
+                        Err(error) => println!("    participants: {error}"),
+                    }
+                }
+            }
             Err(error) => println!("FindByType {kind}: {error}"),
         }
     }
@@ -659,44 +1336,46 @@ mod tests {
         use crate::peerclient::testing::{loopback, Anyone};
         let peer = loopback(Arc::new(Anyone::default()));
         // Somebody already on the peer, and registered there.
-        let mut remote = PeerClient::sign_in(&peer.auth, "Remote Bob", "password", &[]).unwrap();
+        let mut remote =
+            PeerClient::sign_in(&peer.auth, "Remote Bob", "password", Some(&[])).unwrap();
         let config = parse(&peer.auth).unwrap();
         let handle = start(config, None);
+
+        // What the peer's own players see of us.
+        let sees_ann = |remote: &mut PeerClient| {
+            let list = remote
+                .call(PROTOCOL_FRIENDS, 10, &Writer::default().u8(1).u8(0).0)
+                .unwrap();
+            read_friends(&list)
+                .unwrap()
+                .iter()
+                .any(|(_, name)| name == "Local Ann")
+        };
 
         // Nobody is present here, so the manager signs nobody in anywhere.
         std::thread::sleep(Duration::from_millis(1500));
         assert!(handle.events.try_recv().is_err());
-        assert!(peer
-            .config
-            .matchmaking
-            .lock()
-            .unwrap()
-            .stations_of(2001)
-            .is_none());
+        assert!(!sees_ann(&mut remote));
 
         handle
             .intents
-            .send(Intent::Present {
+            .send(Intent::Present(LocalPlayer {
                 pid: 1000,
                 name: "Local Ann".into(),
-            })
+                urls: Vec::new(),
+            }))
             .unwrap();
         let players = wait_for(&handle.events, |event| match event {
             Event::Presence { peer: 0, players } if !players.is_empty() => Some(players.clone()),
             _ => None,
         });
-        // Bob only: Ann's own shadow is not shown back to her.
+        // Bob only: Ann's own shadow is not shown back to her, and the
+        // observer is not a player at all.
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].name, "Remote Bob");
         assert!(is_peer_pid(players[0].pid));
         // The shadow is a player on the peer.
-        assert!(peer
-            .config
-            .matchmaking
-            .lock()
-            .unwrap()
-            .stations_of(2001)
-            .is_some());
+        assert!(sees_ann(&mut remote));
 
         handle.intents.send(Intent::Gone { pid: 1000 }).unwrap();
         wait_for(&handle.events, |event| match event {
@@ -705,14 +1384,7 @@ mod tests {
         });
         // The shadow signed out of the peer again.
         let until = Instant::now() + Duration::from_secs(10);
-        while peer
-            .config
-            .matchmaking
-            .lock()
-            .unwrap()
-            .stations_of(2001)
-            .is_some()
-        {
+        while sees_ann(&mut remote) {
             assert!(Instant::now() < until, "the shadow stayed on the peer");
             remote.pump(Duration::from_millis(50)).unwrap();
         }
@@ -726,9 +1398,11 @@ mod tests {
         let second = loopback(Arc::new(Anyone::default()));
         // Nothing answers here: a peer that is down.
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut one = PeerClient::sign_in(&first.auth, "Same Name", "password", &[]).unwrap();
-        let mut two = PeerClient::sign_in(&second.auth, "Same Name", "password", &[]).unwrap();
-        let mut two_more = PeerClient::sign_in(&second.auth, "Other", "password", &[]).unwrap();
+        let mut one = PeerClient::sign_in(&first.auth, "Same Name", "password", Some(&[])).unwrap();
+        let mut two =
+            PeerClient::sign_in(&second.auth, "Same Name", "password", Some(&[])).unwrap();
+        let mut two_more =
+            PeerClient::sign_in(&second.auth, "Other", "password", Some(&[])).unwrap();
         let list = format!(
             "dead={},first={},second={}",
             silent.local_addr().unwrap(),
@@ -738,10 +1412,11 @@ mod tests {
         let handle = start(parse(&list).unwrap(), None);
         handle
             .intents
-            .send(Intent::Present {
+            .send(Intent::Present(LocalPlayer {
                 pid: 1000,
                 name: "Local Ann".into(),
-            })
+                urls: Vec::new(),
+            }))
             .unwrap();
         let mut seen: HashMap<usize, Vec<RemotePlayer>> = HashMap::new();
         let until = Instant::now() + Duration::from_secs(30);
@@ -765,6 +1440,152 @@ mod tests {
         ));
         assert!(seen.get(&0).is_none_or(|p| p.is_empty()));
         for client in [&mut one, &mut two, &mut two_more] {
+            client.disconnect();
+        }
+    }
+
+    fn lobby_bytes(description: &str) -> Vec<u8> {
+        // Attribute 0 is 1 for a public lobby.
+        let mut tail = vec![0u8; 40];
+        tail[0] = 1;
+        Gathering {
+            kind: "ATVGameSession".into(),
+            id: 0,
+            owner: 0,
+            host: 0,
+            min: 2,
+            max: 8,
+            settings: [1, 0, 0, 0],
+            description: description.into(),
+            tail,
+            participants: Vec::new(),
+        }
+        .write(Writer::default())
+        .0
+    }
+
+    fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(25);
+        while !check() {
+            assert!(Instant::now() < until, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn lobbies_are_mirrored_both_ways_and_joins_cross() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        use crate::server::PROTOCOL_MATCHMAKING as MM;
+        let peer = loopback(Arc::new(Anyone::default()));
+        let ours = loopback(Arc::new(Anyone::default()));
+        let handle = start(parse(&peer.auth).unwrap(), None);
+        ours.config.matchmaking.lock().unwrap().set_peering(handle);
+
+        // A host on the peer with a public lobby.
+        let host_urls = vec!["prudp:/address=10.1.1.1;port=9103;sid=15;type=3".to_string()];
+        let mut host =
+            PeerClient::sign_in(&peer.auth, "Peer Host", "password", Some(&host_urls)).unwrap();
+        let made = host.call(MM, 1, &lobby_bytes("hosted there")).unwrap();
+        let theirs = Reader(&made).u32().unwrap();
+        // The game joins its own lobby after making it.
+        host.call(MM, 11, &Writer::default().u32(theirs).string("").0)
+            .unwrap();
+
+        // Our player signs in here.
+        let ann_urls = vec!["prudp:/address=10.2.2.2;port=9103;sid=15;type=3".to_string()];
+        let mut ann =
+            PeerClient::sign_in(&ours.auth, "Local Ann", "password", Some(&ann_urls)).unwrap();
+
+        // The peer's lobby is listed to her, under a synthetic ID.
+        let mut found = None;
+        eventually("the peer's lobby is listed here", || {
+            let list = ann
+                .call(
+                    MM,
+                    17,
+                    &Writer::default().string("ATVGameSession").u32(0).u32(20).0,
+                )
+                .unwrap();
+            found = crate::matchmaking::read_gatherings(&list)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.description == "hosted there");
+            found.is_some()
+        });
+        let lobby = found.unwrap();
+        assert_eq!(split_gid(lobby.id), Some((0, theirs)));
+        assert!(is_peer_pid(lobby.owner));
+        // Joining it joins her shadow on the peer.
+        ann.call(MM, 11, &Writer::default().u32(lobby.id).string("").0)
+            .unwrap();
+        eventually("her shadow joined the peer's lobby", || {
+            let urls = host.call(MM, 16, &Writer::default().u32(theirs).0).unwrap();
+            // The host is first and the caller's own last; a joiner is
+            // between: three entries (the host listed to itself is alone).
+            Reader(&urls).u32().unwrap() >= 1 && {
+                let found = peer.config.matchmaking.lock().unwrap().snapshot();
+                found
+                    .lobbies
+                    .iter()
+                    .any(|l| l.id == theirs && l.participants.len() == 2)
+            }
+        });
+
+        // Her own public lobby is shown on the peer, and a guest there joins.
+        let made = ann.call(MM, 1, &lobby_bytes("hosted here")).unwrap();
+        let mine = Reader(&made).u32().unwrap();
+        ann.call(MM, 11, &Writer::default().u32(mine).string("").0)
+            .unwrap();
+        eventually("her lobby is shown on the peer", || {
+            peer.config
+                .matchmaking
+                .lock()
+                .unwrap()
+                .snapshot()
+                .lobbies
+                .iter()
+                .any(|l| l.description == "hosted here")
+        });
+        let mut guest =
+            PeerClient::sign_in(&peer.auth, "Peer Guest", "password", Some(&host_urls)).unwrap();
+        let shown = peer
+            .config
+            .matchmaking
+            .lock()
+            .unwrap()
+            .snapshot()
+            .lobbies
+            .into_iter()
+            .find(|l| l.description == "hosted here")
+            .unwrap();
+        guest
+            .call(MM, 11, &Writer::default().u32(shown.id).string("").0)
+            .unwrap();
+        eventually("the guest is in her lobby here", || {
+            ours.config
+                .matchmaking
+                .lock()
+                .unwrap()
+                .snapshot()
+                .lobbies
+                .iter()
+                .any(|l| l.description == "hosted here" && l.participants.len() == 2)
+        });
+
+        // When her lobby closes, it goes from the peer.
+        ann.call(MM, 2, &Writer::default().u32(mine).0).unwrap();
+        eventually("her lobby is gone from the peer", || {
+            !peer
+                .config
+                .matchmaking
+                .lock()
+                .unwrap()
+                .snapshot()
+                .lobbies
+                .iter()
+                .any(|l| l.description == "hosted here")
+        });
+        for client in [&mut host, &mut guest, &mut ann] {
             client.disconnect();
         }
     }
