@@ -949,9 +949,55 @@ game's own banner system is `Hud::cMessageElement` (RTTI at `0xD1F6C8`;
 GFx externals `GfxSetText`/`GfxShow`/`GfxHide`/`GfxShowNewMessage`/
 `GfxOverrideMessage`/`GfxSetIsPositive`, name strings at `0xBB0734`
 "SetText" and `0xBD2914` "ShowNewMessage") — the "POWER PLAY"/takedown
-banners come from it. Driving it from the overlay (its live instance and
-C++ setter) is future work; the overlay banner is drawn by the overlay
-itself until then.
+banners come from it. The overlay drives it by *calling* (never
+patching) the show functions on the live instance: the dispatcher
+singleton at `[0xD7491C]` holds two message objects, the 16-entry one
+at +0x28C and a 2-big-entry one at +0x290 (routed only message id 13).
+Show-message `0x5619E0` (`__fastcall`, object in ecx; text key, id, a3,
+a4, duration seconds) creates or updates an entry; the danger sibling
+`0x561DB0` clears the whole queue (set-id 0 through the size at +0x10),
+sets the object's +0x2C/+0x2E bytes and delegates. Measured live in an
+elimination (2026-12-14): `TEXT_DANGER` is id 87, a3=0, **a4=2**,
+1.0 s; `ELIMINATED` id 86 the same; the elimination countdown id 90
+a3=1, a4=2. a4=2 is what renders the orange alert banner (a4=0 renders
+plain cyan), so steering back in dispatches "AUTODRIVE DISENGAGED"
+(kind0 object, danger fn, a3=0, a4=2, our id 200) while F11 toggles
+stay on the plain queue. Kind0 entry fields: id +0x8C, countdown
++0x90, a3 +0x94, a4 +0x98 (kind1: +0x100C/+0x1010/+0x1014/+0x1018).
+Calling these repeatedly sprouts no worker pairs (gate stays 257) —
+the pool reaction is to *patching* the code, not calling it (below).
+
+### The frame limiter, and why not to patch it (2026-12-14)
+
+The tick at `0x50CF60` stores the clamped frame dt (QPC delta over
+frequency, clamped against the qword at `0xBC0130`) at `[0xD72320]`.
+The frame waiter at `0x558880` accumulates that dt into
+`[0xD747F4]` against a 1/30 step (`[0xBA0C14]` = 0.0333333): per whole
+step it adds 2 to the count passed to the update vfunc (vt+0x14, i.e.
+2x1/60 physics steps) and sleeps the remainder
+((step - accumulator) * 1000 ms, via the Sleep IAT kept in ebx);
+a separate 60 Hz accumulator (`0x50E400`, step `[0xBA0D20]` = 1/60,
+counter `[0xD72330]`, getter `0x50D2C0`) feeds animation timing.
+Presents therefore lock to 33.33 ms even on a 119 Hz display.
+
+A dev-only unlock experiment (halving `[0xBA0C14]` to 1/60 and the two
+`esi=2` immediates at `0x5588E6`/`0x55895C` to 1) reached ~57 fps but
+ran the physics fast, and — decisively — a worker pair
+(`SplitSecond.exe+0x1253DC0`/`+0x12525E0` via `CreateRemoteThreadEx`
+from `game+0xF8072E`, CPU jumping to ~170%) spawned 34 s after the
+patch was applied. The SecuROM pool reaction is to code patches
+generally, not only the old `0x5619E0` route hook: do not patch game
+code from the overlay. The experiment was removed unshipped.
+
+Related, and easily confused with that degradation: pinning the game
+to 2 physical cores (affinity `0xF000` on the 5800X3D = logical
+12-15) at BelowNormal priority reproduced the geometry break-up
+(streaming starvation: 30 fps held, gate 257, no pairs, no hot
+thread) and lifting the affinity cured it in the same race. The
+affinity guard that did this was a containment measure for the
+runaway workers and is retired now that the patch reaction is fixed
+at the root (the `0x5619E0` hook removed); the game runs at normal
+priority on all cores.
 
 ### The menu cursor and focus (overlay, 2026-12-13)
 
