@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
 use crate::metrics;
+use crate::peer::{self, is_peer_gid, is_peer_pid};
 use crate::racetunnel::RaceTunnels;
 use crate::rmc::{Reader, Writer};
 use crate::stats::ModeCounts;
@@ -237,6 +238,20 @@ pub struct Matchmaking {
     standin_delay: Duration,
     /// Lobby ID to when its delayed stand-in top-up falls due.
     standin_due: HashMap<u32, Instant>,
+    /// Peering (`SPLITSECPC_PEERS`): the manager thread's channels. Absent
+    /// when peering is off.
+    peering: Option<peer::Handle>,
+    /// Players of peer servers, by synthetic PID: which peer and the name.
+    /// They have entries in `names` and `stations` too, so that friends
+    /// lists and lookups treat them as signed in.
+    peer_players: HashMap<u32, PeerPlayer>,
+}
+
+/// A player of a peer server, known here by a synthetic PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerPlayer {
+    pub peer: usize,
+    pub name: String,
 }
 
 #[derive(Clone)]
@@ -523,27 +538,60 @@ impl Matchmaking {
 
     /// Everything to carry over a restart.
     pub fn save(&self) -> Vec<u8> {
+        // Peers' players and lobbies are not kept: a restart starts the
+        // manager afresh and it finds them again.
+        let local_gatherings: Vec<&Gathering> = self
+            .gatherings
+            .values()
+            .filter(|g| !is_peer_gid(g.id))
+            .collect();
         let mut w = Writer::default().u32(self.last_id);
-        w = w.u32(self.gatherings.len() as u32);
-        for gathering in self.gatherings.values() {
-            w = gathering.write(w).u32(gathering.participants.len() as u32);
-            w = gathering.participants.iter().fold(w, |w, &pid| w.u32(pid));
+        w = w.u32(local_gatherings.len() as u32);
+        for gathering in local_gatherings {
+            let present: Vec<u32> = gathering
+                .participants
+                .iter()
+                .copied()
+                .filter(|&p| !is_peer_pid(p))
+                .collect();
+            w = gathering.write(w).u32(present.len() as u32);
+            w = present.iter().fold(w, |w, &pid| w.u32(pid));
         }
-        w = w.u32(self.stations.len() as u32);
-        for (&pid, urls) in &self.stations {
+        let stations: Vec<_> = self
+            .stations
+            .iter()
+            .filter(|&(&pid, _)| !is_peer_pid(pid))
+            .collect();
+        w = w.u32(stations.len() as u32);
+        for (&pid, urls) in stations {
             w = w.u32(pid).u32(urls.len() as u32);
             w = urls.iter().fold(w, |w, url| w.string(url));
         }
-        w = w.u32(self.names.len() as u32);
-        for (&pid, name) in &self.names {
+        let names: Vec<_> = self
+            .names
+            .iter()
+            .filter(|&(&pid, _)| !is_peer_pid(pid))
+            .collect();
+        w = w.u32(names.len() as u32);
+        for (&pid, name) in names {
             w = w.u32(pid).string(name);
         }
-        w = w.u32(self.friendships.len() as u32);
-        for &(a, b) in &self.friendships {
+        let friendships: Vec<_> = self
+            .friendships
+            .iter()
+            .filter(|&&(a, b)| !is_peer_pid(a) && !is_peer_pid(b))
+            .collect();
+        w = w.u32(friendships.len() as u32);
+        for &&(a, b) in &friendships {
             w = w.u32(a).u32(b);
         }
-        w = w.u32(self.invitations.len() as u32);
-        for i in &self.invitations {
+        let invitations: Vec<_> = self
+            .invitations
+            .iter()
+            .filter(|i| !is_peer_gid(i.gathering) && !is_peer_pid(i.guest))
+            .collect();
+        w = w.u32(invitations.len() as u32);
+        for i in invitations {
             w = w.u32(i.gathering).u32(i.guest).string(&i.message);
         }
         w = w.u32(self.tunnelled.len() as u32);
@@ -598,6 +646,12 @@ impl Matchmaking {
             let pid = r.u32()?;
             let name = r.string()?;
             self.standins.push(Standin { pid, name });
+        }
+        // Signed-in players are shadowed on the peers again.
+        let mut present: Vec<u32> = self.stations.keys().copied().collect();
+        present.sort_unstable();
+        for pid in present {
+            self.peer_present(pid);
         }
         let saved = r.buffer()?;
         if let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| !saved.is_empty()) {
@@ -668,6 +722,82 @@ impl Matchmaking {
     /// Remembers where a player can be reached, from `Register`.
     pub fn register_stations(&mut self, pid: u32, urls: Vec<String>) {
         self.stations.insert(pid, urls);
+        self.peer_present(pid);
+    }
+
+    /// Peering is on: starts the manager that shadows players on the peers.
+    pub fn set_peering(&mut self, handle: peer::Handle) {
+        self.peering = Some(handle);
+    }
+
+    pub fn peering_enabled(&self) -> bool {
+        self.peering.is_some()
+    }
+
+    /// Tells the peering manager a real player is signed in. A player
+    /// who is not (a guest, a synthetic one) has no shadows.
+    fn peer_present(&self, pid: u32) {
+        let Some(peering) = &self.peering else {
+            return;
+        };
+        let Some(name) = self.names.get(&pid).filter(|_| !is_peer_pid(pid)) else {
+            return;
+        };
+        if self.is_standin(pid) {
+            return;
+        }
+        let _ = peering.intents.send(peer::Intent::Present {
+            pid,
+            name: name.clone(),
+        });
+    }
+
+    /// Whether `pid` is a player of a peer server.
+    pub fn is_peer_player(&self, pid: u32) -> bool {
+        self.peer_players.contains_key(&pid)
+    }
+
+    /// Applies what the peering manager found since the last tick.
+    pub fn apply_peer_events(&mut self) {
+        let Some(peering) = &self.peering else {
+            return;
+        };
+        let events: Vec<peer::Event> = peering.events.try_iter().collect();
+        for event in events {
+            match event {
+                peer::Event::Presence { peer, players } => self.apply_presence(peer, players),
+            }
+        }
+    }
+
+    /// Makes the players of `peer` exactly `players`.
+    fn apply_presence(&mut self, peer: usize, players: Vec<peer::RemotePlayer>) {
+        let wanted: HashSet<u32> = players.iter().map(|p| p.pid).collect();
+        let gone: Vec<u32> = self
+            .peer_players
+            .iter()
+            .filter(|&(pid, p)| p.peer == peer && !wanted.contains(pid))
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in gone {
+            self.peer_players.remove(&pid);
+            self.names.remove(&pid);
+            self.friendships.retain(|&(a, b)| a != pid && b != pid);
+            // Takes their stations, invitations and participations along.
+            self.player_gone(pid);
+        }
+        for player in players {
+            let new = PeerPlayer {
+                peer,
+                name: player.name.clone(),
+            };
+            if self.peer_players.get(&player.pid) != Some(&new) {
+                self.peer_players.insert(player.pid, new);
+                self.names.insert(player.pid, player.name);
+            }
+            // An empty station list: present, but with nothing to dial yet.
+            self.stations.entry(player.pid).or_default();
+        }
     }
 
     /// For NAT traversal: `pid` wants these stations to probe it. Returns,
@@ -1297,6 +1427,11 @@ impl Matchmaking {
 
     /// A player left: their gatherings go and their participations end.
     pub fn player_gone(&mut self, pid: u32) {
+        if let Some(peering) = &self.peering {
+            if !is_peer_pid(pid) {
+                let _ = peering.intents.send(peer::Intent::Gone { pid });
+            }
+        }
         if let Some(tunnel) = &mut self.race_tunnel {
             tunnel.forget(pid);
         }

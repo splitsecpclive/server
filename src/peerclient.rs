@@ -194,7 +194,8 @@ impl Link {
                         continue;
                     }
                     // A damaged datagram is not worth failing for.
-                    if let Ok(packet) = Packet::parse(&buffer[..length]) {
+                    if let Ok(mut packet) = Packet::parse(&buffer[..length]) {
+                        strip_size(&mut packet);
                         return Ok(Some(packet));
                     }
                 }
@@ -488,6 +489,26 @@ pub struct PeerClient {
     pub public_url: String,
 }
 
+/// PRUDP's "has size" flag: the packet carries its payload's length. Revised
+/// sets it on everything it sends (verified live, 2026-12-14); ours never
+/// does. The field sits after the fragment ID of DATA and after the 4
+/// signature bytes of SYN and CONNECT answers.
+const FLAG_HAS_SIZE: u8 = 0x8;
+
+fn strip_size(packet: &mut Packet) {
+    if packet.flags & FLAG_HAS_SIZE == 0 {
+        return;
+    }
+    let at = match packet.kind {
+        TYPE_DATA if packet.flags & FLAG_ACK == 0 => 1,
+        TYPE_SYN | TYPE_CONNECT => 4,
+        _ => return,
+    };
+    if packet.body.len() >= at + 2 {
+        packet.body.drain(at..at + 2);
+    }
+}
+
 /// The address and port inside a `prudp:/address=..;port=..` URL.
 pub fn url_endpoint(url: &str) -> Option<(String, u16)> {
     let field = |name: &str| {
@@ -600,27 +621,40 @@ impl PeerClient {
     }
 }
 
+/// An in-process pair of servers on loopback, for tests here and in `peer`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
     use crate::accounts::{Account, Accounts};
     use crate::server::{serve, Config, Server, Service};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    struct Everybody;
+    /// Any name signs in with the password `password`, as on Revised; PIDs
+    /// are handed out in order of first sight.
+    #[derive(Default)]
+    pub struct Anyone(Mutex<Vec<String>>);
 
-    impl Accounts for Everybody {
+    impl Accounts for Anyone {
         fn by_name(&self, name: &str) -> Result<Option<Account>, String> {
-            Ok((name == "Peer One").then(|| Account::new(1000, "password")))
+            let mut names = self.0.lock().unwrap();
+            let index = match names.iter().position(|n| n == name) {
+                Some(index) => index,
+                None => {
+                    names.push(name.to_string());
+                    names.len() - 1
+                }
+            };
+            Ok(Some(Account::new(2000 + index as u32, "password")))
         }
 
         fn by_pid(&self, pid: u32) -> Result<Option<Account>, String> {
-            Ok((pid == 1000).then(|| Account::new(1000, "password")))
+            let names = self.0.lock().unwrap();
+            let known = pid >= 2000 && ((pid - 2000) as usize) < names.len();
+            Ok(known.then(|| Account::new(pid, "password")))
         }
     }
 
-    /// An in-process authentication and secure server pair on loopback.
     pub(crate) struct Loopback {
         pub auth: String,
         stop: Arc<AtomicBool>,
@@ -656,10 +690,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let address = auth.local_addr().unwrap().to_string();
         let mut threads = Vec::new();
-        for (socket, service) in [
-            (auth, Service::Authentication),
-            (secure, Service::Secure),
-        ] {
+        for (socket, service) in [(auth, Service::Authentication), (secure, Service::Secure)] {
             let server = Server::new(service, Arc::clone(&config));
             let stop = Arc::clone(&stop);
             threads.push(std::thread::spawn(move || {
@@ -673,15 +704,21 @@ mod tests {
             config,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn signs_in_and_registers_on_our_own_server() {
-        let server = loopback(Arc::new(Everybody));
+        let server = loopback(Arc::new(Anyone::default()));
         let urls = vec!["prudp:/address=10.0.0.9;port=9103;sid=15;type=3".to_string()];
         let mut client = PeerClient::sign_in(&server.auth, "Peer One", "password", &urls).unwrap();
-        assert_eq!(client.pid, 1000);
-        // The server now lists nobody else, but answers calls: the friends
-        // list is an empty list.
+        assert_eq!(client.pid, 2000);
+        // Nobody else is signed in: the friends list is empty.
         let answer = client
             .call(
                 crate::server::PROTOCOL_FRIENDS,
@@ -695,18 +732,18 @@ mod tests {
             .matchmaking
             .lock()
             .unwrap()
-            .stations_of(1000)
+            .stations_of(2000)
             .is_some());
         client.disconnect();
     }
 
     #[test]
-    fn an_unknown_name_is_refused() {
-        let server = loopback(Arc::new(Everybody));
-        let error = PeerClient::sign_in(&server.auth, "Nobody", "password", &[])
+    fn a_wrong_password_is_not_accepted() {
+        let server = loopback(Arc::new(Anyone::default()));
+        let error = PeerClient::sign_in(&server.auth, "Peer One", "wrong", &[])
             .err()
             .expect("refused");
-        assert!(matches!(error, Error::Refused(_)), "{error}");
+        assert!(matches!(error, Error::Malformed(_)), "{error}");
     }
 
     #[test]
@@ -718,6 +755,30 @@ mod tests {
             .err()
             .expect("timed out");
         assert!(matches!(error, Error::Timeout(_)), "{error}");
+    }
+
+    #[test]
+    fn a_size_field_is_taken_out_of_data_and_handshake_answers() {
+        let mut data = Packet {
+            source: 0x31,
+            destination: 0x3f,
+            kind: TYPE_DATA,
+            flags: FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            session: 1,
+            signature: [0; 4],
+            sequence: 1,
+            body: vec![0, 3, 0, 9, 8, 7],
+        };
+        strip_size(&mut data);
+        assert_eq!(data.body, [0, 9, 8, 7]);
+        let mut connect = Packet {
+            kind: TYPE_CONNECT,
+            flags: FLAG_ACK | FLAG_HAS_SIZE,
+            body: vec![1, 2, 3, 4, 0, 0],
+            ..data
+        };
+        strip_size(&mut connect);
+        assert_eq!(connect.body, [1, 2, 3, 4]);
     }
 
     #[test]

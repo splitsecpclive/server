@@ -18,6 +18,7 @@ use crate::describe;
 use crate::limits::Buckets;
 use crate::matchmaking::{Matchmaking, NOTIFY_JOIN};
 use crate::metrics;
+use crate::peer;
 use crate::prudp::ParseError;
 use crate::prudp::*;
 use crate::racetunnel::RaceTunnel;
@@ -748,6 +749,8 @@ impl Server {
     /// ones. Returns the datagrams to send.
     pub fn tick(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
         if self.service == Service::Secure {
+            self.lobbies().apply_peer_events();
+            self.send_notices();
             self.sign_out_changed_passwords();
             self.sign_out_closed_lobbies();
             if self.answer_polls_at.is_some_and(|at| now >= at) {
@@ -1570,12 +1573,14 @@ pub fn switched_on(variable: &str) -> bool {
 /// How many players the race tunnel can carry at once: one port for each other
 /// player in a full eight-player lobby, so seven per player. The deployment
 /// says how many ports it exposes; zero when it does not.
-fn race_capacity() -> usize {
-    const PORTS_PER_PLAYER: usize = 7;
+fn race_capacity(peering: bool) -> usize {
+    // With peering each counted player also holds one uplink port for their
+    // shadows, so the worst case is eight ports a player.
+    let ports_per_player: usize = if peering { 8 } else { 7 };
     std::env::var("SPLITSECPC_RACE_PORTS")
         .ok()
         .and_then(|ports| ports.parse::<usize>().ok())
-        .map_or(0, |ports| ports / PORTS_PER_PLAYER)
+        .map_or(0, |ports| ports / ports_per_player)
 }
 
 /// The port Back on Air's patch tunnels through.
@@ -1769,6 +1774,20 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             }
         }
     }
+    // Peering needs the race tunnel (a peer's race traffic is carried by it,
+    // which is how those matches are recorded) and join notices.
+    let mut peering = false;
+    if let Some(peers) = peer::PeerConfig::from_env() {
+        if matchmaking.race_tunnel.is_none() {
+            log_warn!("SPLITSECPC_PEERS needs SPLITSECPC_RACE_TUNNEL; peering is off");
+        } else {
+            log_info!("Peering with {} server(s)", peers.peers.len());
+            notifications = true;
+            peering = true;
+            let handle = peer::start(peers, Some(Arc::clone(&accounts) as Arc<dyn Accounts>));
+            matchmaking.set_peering(handle);
+        }
+    }
     matchmaking.blocks = accounts
         .blocks()
         .map_err(io::Error::other)?
@@ -1790,7 +1809,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         closed: Mutex::default(),
         notifications,
         open_registration: switched_on("SPLITSECPC_OPEN_REGISTRATION"),
-        capacity: race_capacity(),
+        capacity: race_capacity(peering),
         stop: Arc::clone(&stop),
     });
     if config.capacity > 0 {

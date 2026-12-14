@@ -12,6 +12,7 @@ mod live;
 mod matchmaking;
 mod metrics;
 mod migrate;
+mod peer;
 mod peerclient;
 mod raceprotocol;
 mod racetunnel;
@@ -53,6 +54,9 @@ const USAGE: &str = "Usage:
   splitsecpclive relay <remote> [listen]  default: 127.0.0.1:31120
   splitsecpclive account <username> [-]   create or reset a game password;
                                           with -, read it from standard input
+  splitsecpclive peer-spike <address> <name> [password]
+                                          sign in on another server as a client
+                                          and print what it answers (peering)
   splitsecpclive migrate                  create or update the game database
   splitsecpclive replay <file> [cell]     decoded car frames as CSV;
                                           default cell 512, 0 for raw
@@ -101,6 +105,10 @@ Environment:
   SPLITSECPC_STANDIN_AI
                        clear the stand-in slot's human byte so the host
                        remaps it onto an AI driver (experiment)";
+
+fn spike(address: &str, name: &str, password: &str) -> io::Result<()> {
+    peer::spike(address, name, password).map_err(|error| io::Error::other(error.to_string()))
+}
 
 /// Parses a hex string, as used by the captures and the tests.
 fn hex(data: &[u8]) -> String {
@@ -459,6 +467,8 @@ fn main() -> ExitCode {
         ["server", listen] => server(listen),
         ["tunnels"] => tunnels::run(&database_url()),
         ["tunnels", "stop"] => tunnels_stop(),
+        ["peer-spike", address, name] => spike(address, name, "password"),
+        ["peer-spike", address, name, password] => spike(address, name, password),
         ["health"] => health(&format!("127.0.0.1:{DEFAULT_PORT}")),
         ["health", address] => health(address),
         ["status"] => status(&env("SPLITSECPC_API", "127.0.0.1:9470"), false),

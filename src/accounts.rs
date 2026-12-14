@@ -200,6 +200,13 @@ pub trait Accounts: Send + Sync {
         Ok(())
     }
 
+    /// The synthetic PID a peer server's player keeps across logins and
+    /// restarts, allocated on first sight; `None` where nothing is stored
+    /// (the caller then numbers them for the length of its run).
+    fn peer_player(&self, _peer: &str, _name: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+
     /// Stores a match that just started, and returns its ID. The mode and
     /// visibility are from the lobby; the track and cars arrive later.
     fn match_started(
