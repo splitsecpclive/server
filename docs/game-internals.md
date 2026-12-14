@@ -265,7 +265,13 @@ functions above.
    drops, steps its peer state back to 2, deletes its car and game-mode
    objects (its own and the host's copies for the slot), and keeps its
    slot object so a rematch works (a disconnect at load purged the lobby
-   row and no rematch formed, seen 2026-12-12).
+   row and no rematch formed, seen 2026-12-12). With a solo host and two
+   stand-ins (live 2026-12-14) that did not happen: both stand-ins stayed
+   in the race, the results listed them first and third with the host
+   second, and the lobby showed both again with racing number 99 for the
+   next race. Which condition makes a parked stand-in leave at load and
+   which leaves it in the results is open (the two-real-player run, where
+   it left, had a real guest in the room).
 8. **The start gate (decompiled, above).** The countdown starts only
    when the human count (`0x873540`, objects whose type is not 4) meets
    the required number (3 when `DAT_00D6F830+0x5C == 1` and that object's
@@ -321,9 +327,13 @@ polling (its saved connection works), but the stand-in's PRUDP/NetZ
 session state is in memory only, so no race-tunnel traffic resumes and the
 host sits in the lobby. The room has to be left and recreated. Force-
 closing a lobby (`POST /api/v1/lobbies/<id>/close`) ends the participants'
-connections and the game leaves by itself; if the server then restarts
-while the client is mid-call, it stays on "PLEASE WAIT" (the known
-restart-freeze), so close and restart are best kept apart.
+connections and, while they are in the lobby, the game leaves by itself.
+Called during a race it does not: the game played the race out to the
+results and came back to its own lobby screen, while the server had no
+lobby for it (live 2026-12-14), so the operator call belongs in the lobby.
+If the server restarts while a client is mid-call, the client stays on
+"PLEASE WAIT" (the known restart-freeze), so close and restart are best
+kept apart.
 
 
 ## From the car to the update
