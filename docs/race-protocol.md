@@ -686,7 +686,10 @@ listing), it must, per real station:
 - run both PRUDP sessions (answer the peer's initiated session; initiate
   its own back after its `0x14`), with reliable resend, fragmentation,
   1 s pings and the 2 s clock packet (adopting the session clock the host
-  sends; a third station's clock-packet constants are not yet known);
+  sends; the flags are the call role, `0x043C` SyncRequest and `0x083C`
+  SyncResponse, the method ID comes from the class (11/12/13), and the
+  target's mid byte stays `(station - 1) << 8` - live-verified, a
+  hardcoded mid-0 handle made a real guest drop every clock packet);
 - play the joiner's part: `0x14` announce, answer `0x01` with `0x0d` and
   `0x08`s, kind-`0x00` events to the host's twenty-one class-5 objects
   (exact contents **Likely** copied from a captured join), create its
@@ -819,6 +822,16 @@ hosting, two VM guests, 2026-12-14; capture window 125623-157750):
   existing stations' URLs, and each existing guest then opens its
   session to the newcomer. The stand-in's 4 s wait toward non-host
   peers covers that order.
+
+The whole 2-real + 1-stand-in flow ran end to end with the game on
+2026-12-14 (VM host, VM guest, lobby 138): the server added the stand-in
+once the second real player joined, the stand-in read the host's mapping
+(station 3, block 3 from the IDGenerator answers), was listed in the
+lobby and gathered through the host's peer states 3 -> 4 -> 6 -> 7 -> 8
+-> 9 with its owner bundle accepted, the elimination race (track 8)
+started with the two real games racing while the stand-in left the race
+at load by design, the results returned to the lobby, a second race
+started, and the stand-in was removed again when one real player left.
 
 Still not known (needs the library code): how AI updaters split across
 three or more stations (rotation `0x879190`). A stand-in only has to
