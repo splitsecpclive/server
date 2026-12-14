@@ -8,10 +8,28 @@ loopback; assumed is everything else.
 ## Use
 
 ```
-SPLITSECPC_PEERS=live.splitsecond.dev:31120   # comma-separated, at most 8; unset = standalone
-SPLITSECPC_PEER_PASSWORD=password             # Revised's literal password (the default)
+SPLITSECPC_PEERS=revised=live.splitsecond.dev:31120,boa=host:port   # [label=]host:port, at most 8; unset = standalone
+SPLITSECPC_PEER_PASSWORD=password             # the default password (Revised's literal one)
+SPLITSECPC_PEER_PASSWORD_BOA=...              # one peer's own, by its label (upper case, other characters as _)
 SPLITSECPC_RACE_TUNNEL=<ip>                   # required, or peering stays off
 ```
+
+A peer is a `PeerSpec` (`src/peer.rs`): a stable label (logs, the database key of its players,
+its password variable; defaults to the host part of the address), its address and its
+password. Peers are independent: each has its own sessions, its own synthetic PID range, its
+own poll backoff (a peer that is down costs the others nothing: polls wait 1.5 s at most and
+back off to 30 s), and the same name on two peers is two players.
+
+### Adding another kind of peer (Back on Air next)
+
+What Revised let us skip and a peer with real accounts will not: shadows sign in with an
+account's password, so a peer like Back on Air needs per-player credentials or a provisioned
+shadow account (the design's "non-Revised peers" risk), and a name that is invalid there needs
+mangling. Those belong as fields on `PeerSpec` (a name policy, a credentials source) consumed
+in `Manager::connect_missing`, not as branches elsewhere. Wire differences (like Revised's
+size flag) go in `peerclient.rs` where the packet is read, and are tolerant: nothing is
+required of a peer that our own server does not also do. Check each new peer first with
+`peer-spike`, which prints exactly what it answers.
 
 `SPLITSECPC_RACE_TUNNEL_PORT` moves the race tunnel's first port from 31200, for a
 second server beside another on one machine.

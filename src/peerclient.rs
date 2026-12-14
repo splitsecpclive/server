@@ -604,6 +604,17 @@ impl PeerClient {
         self.link.call(protocol, method, parameters)
     }
 
+    /// A call that gives up sooner than `call` does.
+    pub fn call_within(
+        &mut self,
+        protocol: u8,
+        method: u32,
+        parameters: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        self.link.call_within(protocol, method, parameters, timeout)
+    }
+
     pub fn pump(&mut self, wait: Duration) -> Result<bool, Error> {
         self.link.pump(wait)
     }
