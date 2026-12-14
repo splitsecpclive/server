@@ -28,23 +28,23 @@ use crate::tunnel::Tunnel;
 use crate::tunnelcontrol::RemoteTunnels;
 use crate::{hex, is_transient};
 
-const PROTOCOL_AUTHENTICATION: u8 = 0x0a;
-const PROTOCOL_NAT: u8 = 0x03;
-const PROTOCOL_SECURE: u8 = 0x0b;
-const PROTOCOL_FRIENDS: u8 = 0x14;
-const PROTOCOL_MATCHMAKING: u8 = 0x15;
-const PROTOCOL_NOTIFICATIONS: u8 = 0x0e;
-const PROTOCOL_ACCOUNTS: u8 = 0x19;
+pub(crate) const PROTOCOL_AUTHENTICATION: u8 = 0x0a;
+pub(crate) const PROTOCOL_NAT: u8 = 0x03;
+pub(crate) const PROTOCOL_SECURE: u8 = 0x0b;
+pub(crate) const PROTOCOL_FRIENDS: u8 = 0x14;
+pub(crate) const PROTOCOL_MATCHMAKING: u8 = 0x15;
+pub(crate) const PROTOCOL_NOTIFICATIONS: u8 = 0x0e;
+pub(crate) const PROTOCOL_ACCOUNTS: u8 = 0x19;
 
 /// The principal of the secure server, which tickets are issued for.
-const SERVER_PID: u32 = 2;
+pub(crate) const SERVER_PID: u32 = 2;
 /// The account every game knows, which can only create accounts. Its password
 /// is a constant of the retail game (as found by Back on Air).
 const GUEST_PID: u32 = 100;
 const GUEST_NAME: &str = "guest";
 const GUEST_PASSWORD: &[u8] = b"h7fyctiuucf";
 
-const RESULT_OK: u32 = 0x0001_0001;
+pub(crate) const RESULT_OK: u32 = 0x0001_0001;
 /// RendezVous::InvalidUsername
 const ERROR_USERNAME_EXISTS: u32 = 0x8003_0066;
 const ERROR_NOT_IMPLEMENTED: u32 = 0x8001_0002;
@@ -52,7 +52,7 @@ const ERROR_ACCESS_DENIED: u32 = 0x8001_0006;
 const ERROR_INVALID_USERNAME: u32 = 0x8003_0064;
 
 /// Larger than any message we expect, so a peer cannot fill our memory.
-const MAX_MESSAGE: usize = 64 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 512;
 const MAX_PER_ADDRESS: usize = 8;
 /// DATA packets kept while one before them is missing.
@@ -61,9 +61,9 @@ const MAX_AHEAD: u16 = 32;
 const TICKET_LIFETIME: Duration = Duration::from_secs(120);
 pub const RACE_TUNNEL_PORT: u16 = 31200;
 /// Payload bytes of one DATA packet of ours.
-const MAX_FRAGMENT: usize = 900;
-const RESEND_AFTER: Duration = Duration::from_millis(1500);
-const RESEND_TRIES: u8 = 8;
+pub(crate) const MAX_FRAGMENT: usize = 900;
+pub(crate) const RESEND_AFTER: Duration = Duration::from_millis(1500);
+pub(crate) const RESEND_TRIES: u8 = 8;
 /// Silence after which a client is pinged, and again as long as it lasts.
 const PING_AFTER: Duration = Duration::from_secs(10);
 /// Silence after which a client is dropped. The game can be quiet for long
@@ -306,7 +306,7 @@ fn error_code(response: &[u8]) -> Option<u32> {
     (body.u8()? == 0).then(|| body.u32())?
 }
 
-fn unpack(payload: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unpack(payload: &[u8]) -> Option<Vec<u8>> {
     match payload.split_first()? {
         (0, data) => Some(data.to_vec()),
         (_, data) => {
@@ -315,7 +315,7 @@ fn unpack(payload: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn pack(message: &[u8]) -> Vec<u8> {
+pub(crate) fn pack(message: &[u8]) -> Vec<u8> {
     let mut payload = vec![0];
     payload.extend_from_slice(message);
     payload_cipher(&payload)
@@ -1480,7 +1480,7 @@ impl Server {
 }
 
 /// Serves until asked to stop, then hands the server back.
-fn serve(socket: UdpSocket, mut server: Server, stop: &AtomicBool) -> io::Result<Server> {
+pub(crate) fn serve(socket: UdpSocket, mut server: Server, stop: &AtomicBool) -> io::Result<Server> {
     let service = server.service;
     log_info!("LSTN {} {service:?}", socket.local_addr()?);
     let started = SystemTime::now()

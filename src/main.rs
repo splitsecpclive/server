@@ -12,6 +12,7 @@ mod live;
 mod matchmaking;
 mod metrics;
 mod migrate;
+mod peerclient;
 mod raceprotocol;
 mod racetunnel;
 mod replay;
