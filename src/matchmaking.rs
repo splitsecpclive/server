@@ -205,9 +205,8 @@ pub struct Matchmaking {
     /// Lobby ID to the match row its last launch created.
     matches: HashMap<u32, Uuid>,
     /// Fake players for public lobbies, so their automatic countdown
-    /// starts with only two real players (or, with several configured,
-    /// a lone host already sees a full lobby). They have no connection
-    /// of their own.
+    /// starts: two when only the host is in, one beside a second real
+    /// player. They have no connection of their own.
     standins: Vec<Standin>,
     /// The stand-in is a real station answered by the server itself
     /// (`SPLITSECPC_STANDIN_PEER`): its station URL is its own tunnel port
@@ -999,11 +998,12 @@ impl Matchmaking {
         left
     }
 
-    /// Adds or removes the stand-in so a public lobby with two real
-    /// players has a third participant (the game's automatic-countdown
-    /// count): with fewer than two real players none is added (the
-    /// lobby waits, however long a guest takes to join), and it leaves
-    /// again when a real player leaves or a third real player joins.
+    /// Adds or removes stand-ins so a public lobby reaches the three
+    /// participants the game's automatic countdown wants: two beside a
+    /// solo host, one beside two real players. A solo host can start a
+    /// public race with them; the earlier wait-for-a-guest rule was for
+    /// testing by hand. They leave again when a real player leaves (one
+    /// returns) or a third real player joins (both go).
     /// The configured stand-ins are a
     /// server-wide pool
     /// (`SPLITSECPC_MAX_STANDIN_COUNT` is how many may exist in total;
@@ -1038,13 +1038,14 @@ impl Matchmaking {
             } else {
                 usize::from(gathering.max)
             };
-            // One stand-in as the third participant, but only once two
-            // real players are in: a lone host's lobby simply waits in
-            // WAITING (however long the guest takes to join) instead of
-            // filling with stand-ins and counting down. Never beyond
-            // its slot count.
-            let desired = if gathering.is_public() == Some(true) && real.len() == 2 {
-                1usize.min(slots.saturating_sub(real.len()))
+            // Top a public lobby up to the three participants the game
+            // wants to start: two stand-ins beside a solo host, one
+            // beside two real players. A solo host can start a public
+            // race now; the old "wait for a guest" rule was for testing
+            // lobbies by hand. A third real player frees the stand-in
+            // slots. Never beyond its slot count.
+            let desired = if gathering.is_public() == Some(true) && (1..3).contains(&real.len()) {
+                (3 - real.len()).min(slots.saturating_sub(real.len()))
             } else {
                 0
             };
@@ -2017,30 +2018,26 @@ mod tests {
     }
 
     #[test]
-    fn the_standin_joins_once_a_second_real_player_is_in() {
+    fn a_solo_host_gets_the_standin_too() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin("Stand-in");
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
 
-        // The host alone gets no stand-in: the lobby waits in WAITING
-        // until a second real player joins, however long that takes.
+        // A solo host gets the stand-in right away (this mode has one),
+        // so its public lobby can count toward the game's three. The
+        // host is told it joined.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
-
-        // The second real player joining brings the stand-in in as the
-        // third participant (inserted right after the host), and both
-        // real players get a join notice for it.
-        lobby.join(1001, 1, "").unwrap();
-        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
         let notices = lobby.take_notices();
         assert!(notices.iter().any(|notice| notice.to == 1000
             && notice.kind == NOTIFY_JOIN
             && notice.source == STANDIN_PID));
-        assert!(notices.iter().any(|notice| notice.to == 1001
-            && notice.kind == NOTIFY_JOIN
-            && notice.source == STANDIN_PID));
+
+        // A second real player takes the third slot; the stand-in stays.
+        lobby.join(1001, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
     }
 
     #[test]
@@ -2121,24 +2118,23 @@ mod tests {
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
         lobby.register_stations(1002, vec!["prudp:/address=10.0.0.3;port=3".into()]);
 
-        // Host alone: no stand-ins (the lobby waits for a second real
-        // player, however long that takes).
+        // Host alone: both stand-ins join to reach the three the game
+        // wants, so a solo host can start a public race.
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
 
-        // A second real player joining brings one stand-in in as third.
+        // A second real player joining leaves one stand-in as third.
         lobby.join(1001, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
 
-        // When they leave, the stand-in goes again.
+        // When they leave, the second stand-in returns.
         lobby.leave(1001, 1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
-        assert!(!lobby.stations.contains_key(&1024));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1025, 1024]);
 
-        // Two real players again bring the stand-in back; a third real
-        // player frees it for good.
+        // Two real players again bring a stand-in back; a third real
+        // player frees them both.
         lobby.join(1001, 1, "").unwrap();
-        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1025, 1001]);
         lobby.join(1002, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
         assert!(!lobby.stations.contains_key(&1024));
@@ -2211,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn standins_are_not_added_before_the_host_counts() {
+    fn standins_wait_for_the_host_to_be_counted() {
         let mut lobby = Matchmaking::default();
         lobby.set_standin_peers(&[(1024, String::new()), (1025, String::new())]);
         // As registered by the game: no participants yet.
@@ -2220,9 +2216,7 @@ mod tests {
         assert!(lobby.gatherings[&1].participants.is_empty());
         assert!(lobby.take_notices().is_empty());
 
-        // Once the host alone is a participant, still no stand-in; with
-        // a second real player counted, one joins as third and the
-        // players are told.
+        // Once the host is counted, both join and the host is told.
         lobby
             .gatherings
             .get_mut(&1)
@@ -2230,7 +2224,13 @@ mod tests {
             .participants
             .push(1000);
         lobby.refresh_standin(1);
-        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1025]);
+        assert!(lobby
+            .take_notices()
+            .iter()
+            .any(|notice| notice.to == 1000 && notice.kind == NOTIFY_JOIN));
+
+        // A second real player joining leaves one stand-in as third.
         lobby
             .gatherings
             .get_mut(&1)
@@ -2239,10 +2239,6 @@ mod tests {
             .push(1001);
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1024, 1001]);
-        assert!(lobby
-            .take_notices()
-            .iter()
-            .any(|notice| notice.to == 1000 && notice.kind == NOTIFY_JOIN));
     }
 
     #[test]
