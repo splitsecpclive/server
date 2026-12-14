@@ -580,9 +580,26 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
             Err(error) => println!("FindByType {kind}: {error}"),
         }
     }
-    let until = Instant::now() + Duration::from_secs(5);
+    let hold = std::env::var("SPLITSECPC_SPIKE_HOLD")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(5);
+    let until = Instant::now() + Duration::from_secs(hold);
+    let mut last = None;
+    let mut asked = Instant::now() - Duration::from_secs(60);
     while Instant::now() < until {
         client.pump(Duration::from_millis(100))?;
+        if asked.elapsed() >= Duration::from_secs(3) {
+            asked = Instant::now();
+            let now = client
+                .call(PROTOCOL_FRIENDS, 10, &Writer::default().u8(1).u8(0).0)
+                .ok()
+                .and_then(|data| read_friends(&data));
+            if now != last {
+                println!("friends now: {now:?}");
+                last = now;
+            }
+        }
         for call in client.take_incoming() {
             println!(
                 "server call: protocol {:#x} method {} {}",

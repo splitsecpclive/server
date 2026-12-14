@@ -61,6 +61,15 @@ const MAX_AHEAD: u16 = 32;
 /// How long a ticket may be used to connect.
 const TICKET_LIFETIME: Duration = Duration::from_secs(120);
 pub const RACE_TUNNEL_PORT: u16 = 31200;
+
+/// The first race tunnel port: `SPLITSECPC_RACE_TUNNEL_PORT` where a second
+/// server runs beside another on one machine, 31200 otherwise.
+pub fn race_tunnel_port() -> u16 {
+    std::env::var("SPLITSECPC_RACE_TUNNEL_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(RACE_TUNNEL_PORT)
+}
 /// Payload bytes of one DATA packet of ours.
 pub(crate) const MAX_FRAGMENT: usize = 900;
 pub(crate) const RESEND_AFTER: Duration = Duration::from_millis(1500);
@@ -1764,8 +1773,8 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 matchmaking.race_tunnel = Some(Box::new(tunnels));
             }
             None => {
-                log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
-                let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
+                log_info!("Race tunnel on {ip}, from port {}", race_tunnel_port());
+                let mut tunnel = RaceTunnel::new(ip, race_tunnel_port());
                 tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
                 // Stand-in stations are allocated lazily by matchmaking
                 // (which enables them on the tunnel as they are created).

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use crate::accounts::{Accounts, Database, TUNNELS_STATE};
 use crate::metrics;
 use crate::racetunnel::RaceTunnel;
-use crate::server::{race_tunnel_ip, serve_tunnel, switched_on, tunnels_token, RACE_TUNNEL_PORT};
+use crate::server::{race_tunnel_ip, race_tunnel_port, serve_tunnel, switched_on, tunnels_token};
 use crate::tunnel::VirtualAddress;
 use crate::tunnelcontrol;
 
@@ -79,7 +79,7 @@ pub fn run(database: &str) -> io::Result<()> {
         )
     })?;
     let token = tunnels_token()?;
-    let mut tunnel = RaceTunnel::new(ip, RACE_TUNNEL_PORT);
+    let mut tunnel = RaceTunnel::new(ip, race_tunnel_port());
     tunnel.set_accounts(Arc::clone(&accounts) as Arc<dyn Accounts>);
     if let Some(saved) = accounts
         .take_state_as(TUNNELS_STATE)
@@ -94,7 +94,7 @@ pub fn run(database: &str) -> io::Result<()> {
             None => log_warn!("Tunnels: the saved state is damaged; it is discarded"),
         }
     }
-    log_info!("Race tunnel on {ip}, from port {RACE_TUNNEL_PORT}");
+    log_info!("Race tunnel on {ip}, from port {}", race_tunnel_port());
     let tunnel = Arc::new(Mutex::new(tunnel));
 
     let stop = Arc::new(Stop::default());
