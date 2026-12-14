@@ -1530,8 +1530,9 @@ mask it with `0x7FFFFFFF`. `PlayTime*` is in seconds.
 | `championship` | `championshipTable` (eight `player0`..`player7` nodes), `leaderboard` and `oldLeaderboard` (eight `indexN` nodes with `playerIndex`, `championshipPoints` ints) |
 
 An event is `Position` (int), `Score` (int), `Time` (float),
-`ShownUnlockedAnim` (bool). Unplayed events are `-1`/`-1`/`-1`; newer saves use
-`0`/`0`/`0.1` instead. `PlayOrder` is `-1` for an unplayed episode. The
+`ShownUnlockedAnim` (bool). Unplayed events are `-1`/`-1`/`-1`; a positive
+`Time` counts as played, and unlockers write `0`/`0`/`0.1` as a 1st-place
+result. `PlayOrder` is `-1` for an unplayed episode. The
 per-episode `Episode` node holds `PowerplaysTriggered`, `Crashes`,
 `RouteChangersTriggered`, `DistanceDriven`, `NearMisses`, `AirTime`,
 `RivalsWrecked` as ints. `RivalsWrecked` has been seen as `0x00010031` while the
