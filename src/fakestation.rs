@@ -2536,7 +2536,7 @@ impl FakeStation {
         // the then-current indices if an attempt was abandoned.
         let (planned_gamemode, planned_car) = {
             let peer = self.peers.get(&pid).expect("peer");
-            let mid = ((station & 0xFF) - 1) << 8;
+            let mid = self.own_block(station) << 8;
             (
                 (CLASS_GAME_MODE_UPDATER << 22) | mid | peer.own_idx33,
                 (CLASS_PLAYER_UPDATER << 22) | mid | peer.own_idx29,
@@ -2813,6 +2813,7 @@ impl FakeStation {
         let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let (gamemode, car) = {
+            let block = self.own_block(station);
             let peer = self.peers.get_mut(&pid).expect("peer");
             // States 6-7 included: with valid join-time slot refs
             // a guest steps to 6, then 7, on its own (mirroring its
@@ -2826,7 +2827,7 @@ impl FakeStation {
             }
             // Fresh handle indices per attempt, as a real owner's
             // allocator increments (race 1 idx 1, race 2 idx 2).
-            let mid = ((station & 0xFF) - 1) << 8;
+            let mid = block << 8;
             let gamemode = (CLASS_GAME_MODE_UPDATER << 22) | mid | peer.own_idx33;
             let car = (CLASS_PLAYER_UPDATER << 22) | mid | peer.own_idx29;
             peer.own_idx33 = peer.own_idx33.wrapping_add(1);
@@ -4582,5 +4583,161 @@ mod tests {
         junk.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
         fake.on_update(1000, &junk, now, &mut out);
         assert_eq!(fake.own_block(3), 3);
+    }
+
+    /// The whole joiner flow the 2-real-player + 1 stand-in lobby runs,
+    /// in wire order: the host's ver-01 mapping names our station, its
+    /// lobby objects (21 IDGenerators, message pump, room state) make us
+    /// send kind-0 events, its dataset-1 answers grant our ID block, and
+    /// our own objects and owner bundle must then carry that block.
+    #[test]
+    fn joiner_flow_uses_the_mapping_and_the_granted_block() {
+        fn creates_in(out: &[Out]) -> Vec<(u32, u32)> {
+            let mut handles = Vec::new();
+            for (_, packet) in out {
+                let Some((parsed, _)) = parse_packet(packet) else {
+                    continue;
+                };
+                if parsed.kind != DATA {
+                    continue;
+                }
+                let Some(messages) = netz_messages(&parsed.payload) else {
+                    continue;
+                };
+                for message in messages {
+                    if message.len() >= 26 && message[0] == 0x10 {
+                        let handle = u32_at(&message, 9).unwrap_or(0);
+                        handles.push((handle >> 22, handle));
+                    }
+                }
+            }
+            handles
+        }
+
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_sig = [5, 6, 7, 8];
+            peer.my_connected = true;
+        }
+        let now = Instant::now();
+        let mut out = Vec::new();
+
+        // 1. The host's mapping: we are its station 3, it is station 1.
+        let mut mapping = vec![0x01, 0x01];
+        mapping.extend_from_slice(&0x00C0_0003u32.to_le_bytes());
+        mapping.extend_from_slice(&0x00C0_0001u32.to_le_bytes());
+        mapping.extend_from_slice(&0u16.to_le_bytes());
+        fake.on_netz(1000, bundle(&[mapping]), now, &mut out);
+        assert_eq!(fake.peers[&1000].my_station, 0x00C0_0003);
+        assert_eq!(fake.peers[&1000].peer_station, 0x00C0_0001);
+        assert!(!out.is_empty(), "the mapping is acked");
+
+        // 2. The host's lobby objects, in its captured order: the 21
+        // IDGenerators, then the message pump (class 23) and the room
+        // state (class 27, the last create - the trigger).
+        let indexes = [
+            0x02u32, 0x03, 0x04, 0x05, 0x06, 0x0C, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x19, 0x1A,
+            0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21,
+        ];
+        let mut creates = Vec::new();
+        for index in indexes {
+            creates.push(fake.create_message(1000, (CLASS_ID_GENERATOR << 22) | index, &[]));
+        }
+        creates.push(fake.create_message(1000, (CLASS_DO_MESSAGES << 22) | 4, &[]));
+        creates.push(fake.create_message(1000, (CLASS_ROOM_STATE << 22) | 7, &[]));
+        out.clear();
+        fake.on_netz(1000, bundle(&creates), now, &mut out);
+        {
+            let peer = &fake.peers[&1000];
+            assert_eq!(peer.class5.len(), 21);
+            assert!(
+                peer.kind0_sent,
+                "the kind-0 burst follows the lobby objects"
+            );
+            assert_eq!(peer.event_target, (CLASS_DO_MESSAGES << 22) | 4);
+        }
+        // One event per IDGenerator, each 21 bytes (type 0x0a, the
+        // captured [.., 8, 0, 0, station, handle, 4, 0, 0, 1, 0, 0]).
+        let mut events = 0;
+        for (_, packet) in &out {
+            let Some((parsed, _)) = parse_packet(packet) else {
+                continue;
+            };
+            let Some(messages) = netz_messages(&parsed.payload) else {
+                continue;
+            };
+            for message in messages {
+                if message.len() == 21 && message[0] == 0x0A && message[4] == 8 {
+                    events += 1;
+                }
+            }
+        }
+        assert_eq!(events, 21, "one kind-0 event per IDGenerator");
+
+        // 3. The host's answers: dataset 1, `[start][size 0x3FFFFE]`.
+        // The majority start 0x0301 grants block 3; the odd per-class
+        // low bytes (0x0402, 0x0322, 0x0401) must not move it.
+        let mut answers = Vec::new();
+        for (at, index) in indexes.into_iter().enumerate() {
+            let handle = (CLASS_ID_GENERATOR << 22) | index;
+            let start = match at {
+                2 => 0x0402u32,
+                4 => 0x0322,
+                6 => 0x0401,
+                _ => 0x0301,
+            };
+            let mut answer = vec![0x02];
+            answer.extend_from_slice(&handle.to_le_bytes());
+            answer.push(1);
+            answer.extend_from_slice(&start.to_le_bytes());
+            answer.extend_from_slice(&0x003F_FFFEu32.to_le_bytes());
+            answers.push(answer);
+        }
+        out.clear();
+        fake.on_netz(1000, bundle(&answers), now, &mut out);
+        assert!(
+            fake.peers[&1000].creates_sent,
+            "all answers bring our objects"
+        );
+        assert_eq!(fake.own_block(0x00C0_0003), 3);
+
+        // 4. Our join-time objects carry the granted block 3.
+        let handles = creates_in(&out);
+        for (class, expected) in [
+            (CLASS_LIVE_DO_STATION, 0x04C0_0301u32),
+            (CLASS_NET_CHAT_PARTICIPANT, 0x0580_0301),
+            (CLASS_PLAYER_SETUP, 0x0640_0301),
+            (CLASS_PLAYER_DO_HANDLES, 0x0680_0301),
+            (CLASS_PEER_GAME_STATE, 0x0700_0301),
+        ] {
+            assert!(
+                handles.contains(&(class, expected)),
+                "class {class} should be created at {expected:#x}: {handles:?}"
+            );
+        }
+
+        // 5. The owner's setup bundle uses the same block for its
+        // gamemode and car, so the slot refs cannot dangle.
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.peer_state = 5;
+            peer.own_setup_sent = false;
+        }
+        let mut setup_out = Vec::new();
+        fake.send_own_setup(1000, now, &mut setup_out);
+        let owner = creates_in(&setup_out);
+        for (class, expected) in [
+            (CLASS_GAME_MODE_UPDATER, 0x0840_0301u32),
+            (CLASS_PLAYER_UPDATER, 0x0740_0301),
+        ] {
+            assert!(
+                owner.contains(&(class, expected)),
+                "class {class} owner object at {expected:#x}: {owner:?}"
+            );
+        }
     }
 }
