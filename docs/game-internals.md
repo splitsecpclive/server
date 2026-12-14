@@ -167,6 +167,129 @@ setup dataset `mTrack`, `mGameModeIndex`, `mAIDifficulty`,
 `mNumPlayers`, `mEventStartTime`, `mTotalSlots`, `mInviteSlots`. The wire
 layouts that follow from the captures are in `race-protocol.md`.
 
+## A public lobby from the first join to race start
+
+The wire layouts are in `race-protocol.md` ("What a stand-in station must
+do"). This is the order the sessions and objects move in, and what each
+side waits for. **Verified** means seen with the game (the 2026-12-13/14
+captures and live runs); **assumed** is inferred from the decompiled
+functions above.
+
+1. **The host's lobby (verified).** The host creates a public lobby and
+   joins it. The game calls `LaunchSession` about 30 ms after creation,
+   before anyone else is in; the server answers it as registration (a
+   conversation id), not as a start, and the lobby stays open. That call
+   starts nothing.
+2. **The participant count (server policy; verified live 2026-12-14).**
+   The game starts a public race with three participants. The server tops
+   a public lobby up with stand-ins to that count: two beside a solo host,
+   one beside two real players, none once three real players are in
+   (`src/matchmaking.rs`, `refresh_standin`). The top-up waits
+   `SPLITSECPC_STANDIN_DELAY_SECS` (default 12 s) after the lobby is
+   created, so a late guest can still join a lobby that is not counting
+   down yet. A guest who joins during the countdown cannot sync with the
+   host (seen live 2026-12-12: the host does not complete a new station's
+   join while its countdown runs, and the guest times out after ~6.5 s).
+3. **A stand-in becomes a station (verified, lobbies 138/139).** With
+   `SPLITSECPC_STANDIN_PEER` the stand-in is not a listing: it signs in
+   as its own account, gets station URLs that are its own race-tunnel
+   ports, and the server asks the host to probe it (`NAT` 2 with the URL),
+   so the host's own `0x51` probe reaches `src/fakestation.rs` and is
+   answered in the response form. The two PRUDP sessions (the one the host
+   opens, and the one the stand-in opens back) then carry the lobby
+   exchange, and the fake adopts the host's clock (2 s packet, `0x043C`
+   SyncRequest / `0x083C` SyncResponse).
+4. **The join exchange (verified).** The host sends the ver-01 mapping:
+   `A` is the stand-in's station handle `0x00C0000N`, `B` the host's, then
+   the room's station list (a `u16` count, then per station a `u32`
+   handle, `u32` URL count and the URLs as length-prefixed text). The
+   stand-in answers `0x0d` (B then A) and outcomes the host's class-0
+   station registrations by handle index. The host then creates its lobby
+   objects: the 21 class-5 IDGenerators, the class-23 message pump and
+   the class-27 room state. For each IDGenerator the stand-in sends one
+   kind-0 event (`0x0a`, 21 bytes); each generator answers with dataset 1,
+   `m_oMasterRange` `[start u32][size 0x3FFFFE]`, and `start >> 8` is the
+   0x100 object block this station owns (the per-class low bytes vary; the
+   majority carries the block). The stand-in then creates classes 19
+   (live station), 22 (chat participant), 25 (player setup, mirroring the
+   host's vehicle data), 26 (player DO handles) and 28 (peer game state)
+   at that block, plus the class-30 physics updater in the host's form,
+   and answers the host's equivalent creates; it accepts the AI updaters
+   the host migrates to it later (`0x08` answers keyed by the created
+   handle's index).
+5. **A second station in the same room (verified in the 4-station
+   capture; open live).** A newcomer's mapping lists the stations already
+   in the room, and the host sends it the existing stations' URLs; each
+   existing guest then opens its session to the newcomer, so every
+   station ends up with a session to every other. Live on 2026-12-14 with
+   a solo host and two stand-ins the host kept one stand-in's row at
+   `SYNCING` and its gather reset 4→2 without reaching 6; the two fake
+   stations had no session with each other. Whether that guest-guest
+   session is exactly what clears `SYNCING` is the open question below.
+6. **The gather (verified at 2 real + 1 stand-in, 2026-12-14).** At the
+   end of the lobby countdown the host refreshes its player data (peer
+   state 3), then finalizes the slot (the long car create and the slot
+   broadcast, UPD26) and steps to peer state 4. The stand-in waits for
+   that, then sends the owner's bundle in its own handles (game-mode
+   updater class 33 and car class 29 at the granted block, with the slot
+   stream: gamemode, local byte, name padded to 17, peer game state,
+   setup handle, car handle, human byte) and its car-state placed event
+   (kind `0x67`, state 3) so the guest queues the placement for load.
+   Seen live: 3→4 at t, the owner bundle 225 ms later, 6→7 another ~440 ms
+   on. The car and game-mode objects must exist before the placement (the
+   guest aborts 8→12 at load otherwise), and echoing the host's handles
+   back loops its setup.
+7. **Load and 8→9 (verified).** The host steps to 8 (setup done) and,
+   about 18 s later (the track load), to 9 (race loaded). At 9 the
+   stand-in quits the race, not the room: it parks its car with node-0
+   drops, steps its peer state back to 2, deletes its car and game-mode
+   objects (its own and the host's copies for the slot), and keeps its
+   slot object so a rematch works (a disconnect at load purged the lobby
+   row and no rematch formed, seen 2026-12-12).
+8. **The start gate (decompiled, above).** The countdown starts only
+   when the human count (`0x873540`, objects whose type is not 4) meets
+   the required number (3 when `DAT_00D6F830+0x5C == 1` and that object's
+   `+0xB0` is 0, else 2, or 1 when the manager's `+0x180` flag is set),
+   every gathered slot is a valid human slot (`0x8843B0`, byte `+0x5C`),
+   and `Peer_HasAllPlayerDOHandles` (`0x878170`) finds every slot 0–7's
+   duplicate and its referenced objects valid. A stand-in slot must
+   therefore be the host's finalized human slot with valid setup and
+   peer-state objects; a slot whose handles point into another object
+   block fails the gate even though the count is met. The guest shows the
+   stand-in's car from load onward, not during the countdown: the host
+   introduces it at load only, and the guest defers the stand-in's burst
+   to load.
+9. **Countdown zero (verified).** The stand-in does not reach the guest's
+   clock directly; the host→guest clock frame is tapped
+   (`note_host_guest_clock`) so the stand-in appears at countdown zero
+   with no clock jump.
+
+Remaining unknowns, flagged:
+
+- What clears a joining station's `SYNCING` row in the host's lobby
+  list. The live solo + two-stand-in run points at the guest-guest
+  session, but that is not proven, and the same run's gather reset 4→2
+  is not explained separately.
+- What the host waits for between the peer-state-4 echo and 6: which of
+  the owner's bundle, the placed event (kind `0x67`) and the object
+  creates it actually requires (all are sent now; removing them
+  one-by-one has not been tried).
+- The AI updater rotation (`0x879190`) for three or more stations: which
+  AI cars a stand-in is handed, and how many updaters one station may
+  own.
+- Station numbering beyond four: the capture covers stations 1–4 only
+  (`0x00C0000N` is extrapolated).
+- The order of room-state writes that satisfies the start gate: the
+  function's inputs are known, the exact sequence of stamp and slot
+  writes that ends with a passing gate is not.
+- What triggers the guest's deferred flush of the stand-in's burst at
+  load (the burst FETCH ack lands ~29–32 s after the burst in every
+  combined capture; the trigger itself is unknown).
+- Whether a stand-in→guest clock session would work, instead of tapping
+  the host's frame (only the tap is verified).
+- Whether all 21 kind-0 events are needed or a subset suffices (all are
+  sent today).
+
 ## From the car to the update
 
 **Read.** `PlayerInput::cRemoteDataNetUpdater::SetState` (`0xABA8C0`) copies
