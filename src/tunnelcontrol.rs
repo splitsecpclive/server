@@ -53,6 +53,12 @@ const SHUTDOWN: u8 = 9;
 const LIVE_POLL: u8 = 10;
 /// The matches under way with car traffic.
 const LIST_LIVE: u8 = 11;
+/// A stand-in station to answer for: its account PID and display name.
+const ENABLE_FAKE: u8 = 12;
+/// Drop a stand-in station's peer sessions (it left its last lobby).
+const FORGET_STANDIN: u8 = 13;
+/// The stand-in stations now in one lobby: pair them with each other.
+const SET_STANDIN_PEERS: u8 = 14;
 
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -116,6 +122,11 @@ struct Snapshot {
     players: BTreeMap<u32, SocketAddr>,
     /// Sessions being recorded, with their players and lobby.
     sessions: BTreeMap<Uuid, (Vec<u32>, MatchInfo)>,
+    /// The stand-in stations the lobby allocated, by account PID.
+    fakes: BTreeMap<u32, String>,
+    /// The stand-in groups per lobby (the pairing lists last sent), so a
+    /// restarted tunnels process pairs them again.
+    standin_peers: Vec<Vec<u32>>,
 }
 
 impl Snapshot {
@@ -127,6 +138,14 @@ impl Snapshot {
         w = w.u32(self.sessions.len() as u32);
         for (&id, (pids, info)) in &self.sessions {
             w = write_info(write_pids(write_uuid(w, id), pids), info);
+        }
+        w = w.u32(self.fakes.len() as u32);
+        for (&pid, name) in &self.fakes {
+            w = w.u32(pid).string(name);
+        }
+        w = w.u32(self.standin_peers.len() as u32);
+        for group in &self.standin_peers {
+            w = write_pids(w, group);
         }
         w
     }
@@ -141,6 +160,13 @@ impl Snapshot {
             let id = read_uuid(r)?;
             let pids = read_pids(r)?;
             snapshot.sessions.insert(id, (pids, read_info(r)?));
+        }
+        for _ in 0..r.u32()? {
+            let pid = r.u32()?;
+            snapshot.fakes.insert(pid, r.string()?);
+        }
+        for _ in 0..r.u32()? {
+            snapshot.standin_peers.push(read_pids(r)?);
         }
         Some(snapshot)
     }
@@ -313,6 +339,38 @@ impl RaceTunnels for RemoteTunnels {
     fn end_match(&mut self, session: Uuid) {
         self.snapshot.sessions.remove(&session);
         self.call(&write_uuid(Writer::default().u8(END_MATCH), session).0);
+    }
+
+    fn enable_fake_station(&mut self, pid: u32, name: &str) {
+        self.snapshot.fakes.insert(pid, name.to_string());
+        let request = Writer::default().u8(ENABLE_FAKE).u32(pid).string(name);
+        self.call(&request.0);
+    }
+
+    fn forget_standin(&mut self, pid: u32) {
+        // The station stays in the pool (a pooled stand-in keeps its
+        // station for the next lobby); only its peer sessions go, and it
+        // is out of its lobby's pair.
+        for group in &mut self.snapshot.standin_peers {
+            group.retain(|&member| member != pid);
+        }
+        self.snapshot
+            .standin_peers
+            .retain(|group| !group.is_empty());
+        self.call(&Writer::default().u8(FORGET_STANDIN).u32(pid).0);
+    }
+
+    fn set_standin_peers(&mut self, present: &[u32]) {
+        // A lobby declares its whole stand-in group at once: replace any
+        // earlier group that shares a member with it.
+        self.snapshot
+            .standin_peers
+            .retain(|group| !group.iter().any(|pid| present.contains(pid)));
+        if !present.is_empty() {
+            self.snapshot.standin_peers.push(present.to_vec());
+        }
+        let request = write_pids(Writer::default().u8(SET_STANDIN_PEERS), present);
+        self.call(&request.0);
     }
 
     fn ports(&self) -> Option<usize> {
@@ -543,6 +601,21 @@ fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
             tunnel.end_match(read_uuid(r)?);
             Some(done)
         }
+        ENABLE_FAKE => {
+            let pid = r.u32()?;
+            let name = r.string()?;
+            tunnel.enable_fake_station(pid, &name);
+            Some(done)
+        }
+        FORGET_STANDIN => {
+            tunnel.forget_standin(r.u32()?);
+            Some(done)
+        }
+        SET_STANDIN_PEERS => {
+            let present = read_pids(r)?;
+            tunnel.set_standin_peers(&present);
+            Some(done)
+        }
         _ => None,
     }
 }
@@ -583,11 +656,29 @@ fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
         .keys()
         .filter(|id| !running.contains(id))
         .count();
+    // Stand-in stations: keep the ones the lobby still lists (their
+    // sessions come from the tunnels' own saved state), create any it
+    // knows and these do not, and re-apply the pairs.
+    let standing = tunnel.fakes();
+    for &pid in &standing {
+        if !snapshot.fakes.contains_key(&pid) {
+            tunnel.forget_standin(pid);
+        }
+    }
+    for (&pid, name) in &snapshot.fakes {
+        if !standing.contains(&pid) {
+            tunnel.enable_fake_station(pid, name);
+        }
+    }
+    for group in &snapshot.standin_peers {
+        tunnel.set_standin_peers(group);
+    }
     ports_gauge(tunnel);
     log_info!(
-        "Tunnels: synced with the lobby: {} players ({forgotten} forgotten), {} sessions{}",
+        "Tunnels: synced with the lobby: {} players ({forgotten} forgotten), {} sessions, {} stand-ins{}",
         snapshot.players.len(),
         snapshot.sessions.len(),
+        snapshot.fakes.len(),
         if unknown > 0 {
             format!(", {unknown} unknown here and left unrecorded")
         } else {
@@ -645,6 +736,29 @@ mod tests {
             tunnel.lock().unwrap().players(),
             [(1000, "127.0.0.1:5000".parse().unwrap())]
         );
+    }
+
+    #[test]
+    fn a_tunnels_process_is_told_about_the_standin_stations() {
+        let (tunnel, address) = tunnels();
+        let mut remote = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
+        remote.connect_now();
+        remote.enable_fake_station(1024, "Stand-in");
+        remote.enable_fake_station(1025, "Stand-in 2");
+        remote.set_standin_peers(&[1024, 1025]);
+        assert_eq!(tunnel.lock().unwrap().fakes(), [1024, 1025]);
+        // The lobby's snapshot carries them, so a tunnels process that
+        // restarted empty gets them back on the next sync.
+        let saved = remote.save();
+        let (fresh, fresh_address) = tunnels();
+        let mut again = RemoteTunnels::new(fresh_address, "secret".into(), Ipv4Addr::LOCALHOST);
+        again.restore(&saved).unwrap();
+        again.connect_now();
+        assert_eq!(fresh.lock().unwrap().fakes(), [1024, 1025]);
+        // A stand-in leaving its lobby keeps its station (the pool reuses
+        // it) and only loses its sessions; the call must reach the tunnel.
+        again.forget_standin(1025);
+        assert_eq!(fresh.lock().unwrap().fakes(), [1024, 1025]);
     }
 
     #[test]

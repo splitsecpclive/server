@@ -56,11 +56,13 @@ Phase-0 spike items, but they are technical, not permission, questions.
   `src/fakestation.rs`) — synthetic participants injected into lobbies, a pool
   of dedicated accounts, join notifications forced on, exclusion from match
   rows/stats; the **separate tunnels process** (`src/tunnelcontrol.rs`) —
-  stand-in peer mode is refused there ("the separate tunnels process cannot
-  answer for it", `src/server.rs:1715`) because the fake station synthesizes
-  packets where the ports are bound, but a peer uplink only forwards between
+  stand-in peer mode used to be refused there ("the separate tunnels process
+  cannot answer for it") and now works over the control connection: the lobby
+  sends the stand-in stations it allocates (ENABLE_FAKE / FORGET_STANDIN /
+  SET_STANDIN_PEERS, kept in the lobby's snapshot so a restarted tunnels
+  process is brought back in step); a peer uplink only forwards between
   sockets the tunnels process owns, so peering supports the separate tunnels
-  process in v1 by extending `tunnelcontrol` (§5.3); the secure server's
+  process in v1 by extending `tunnelcontrol` (section 5.3); the secure server's
   500 ms `tick()` (`src/server.rs:719,1466`) is
   where peer events are applied, because blocking call answering freezes games
   (`src/server.rs:598`).

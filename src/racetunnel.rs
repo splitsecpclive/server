@@ -1280,6 +1280,14 @@ impl RaceTunnel {
         sessions
     }
 
+    /// The stand-in stations it answers for (account PIDs).
+    pub fn fakes(&self) -> Vec<u32> {
+        let table = self.table.lock().expect("tunnel lock");
+        let mut fakes: Vec<u32> = table.fakes.keys().copied().collect();
+        fakes.sort_unstable();
+        fakes
+    }
+
     /// When the race still under way will count as over (`RACE_END_GAP`
     /// after its last car update, if nothing more comes); `None` when no car
     /// is racing. For a stop that waits for races to finish.
@@ -1307,15 +1315,16 @@ pub trait RaceTunnels: Send {
     fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo);
     fn add_player(&mut self, session: Uuid, pid: u32);
     /// Answers ports to and from `pid` with a stand-in station instead of
-    /// forwarding them. Only the in-process tunnel can do this.
+    /// forwarding them (in this process, or in the tunnels process over its
+    /// control connection).
     fn enable_fake_station(&mut self, _pid: u32, _name: &str) {}
     /// Drops a stand-in station's peer sessions, for when it leaves
-    /// its last lobby. Only the in-process tunnel can do this.
+    /// its last lobby.
     fn forget_standin(&mut self, _pid: u32) {}
     /// The stand-in stations now in one lobby: they are stations to
     /// each other, so they hold the guest-guest session a room with
     /// three or more stations has. Stand-ins no longer listed have
-    /// their sessions dropped. Only the in-process tunnel can do this.
+    /// their sessions dropped.
     fn set_standin_peers(&mut self, _present: &[u32]) {}
     fn end_match(&mut self, session: Uuid);
     /// Ports in use, when this process can count them.

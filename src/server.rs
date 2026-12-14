@@ -1687,6 +1687,20 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
         .ok()
         .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
+    // SPLITSECPC_MAX_STANDIN_COUNT caps how many stand-in stations may
+    // exist on the server in total; unset is unlimited.
+    let standin_limit = || {
+        std::env::var("SPLITSECPC_MAX_STANDIN_COUNT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|count| count.max(1))
+    };
+    let log_standin_pool = |limit: Option<usize>, how: &str| match limit {
+        Some(limit) => {
+            log_info!("Public lobby stand-in pool: up to {limit} peer station(s), {how}")
+        }
+        None => log_info!("Public lobby stand-in pool: unlimited peer stations, {how}"),
+    };
     if let Some(name) = standin_name {
         let name = if name == "1" {
             "\u{200B}".to_string()
@@ -1694,33 +1708,17 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             name
         };
         if standin_peer {
-            // The stand-in pool: SPLITSECPC_MAX_STANDIN_COUNT caps how
-            // many stand-in stations may exist on the server in total;
-            // unset is unlimited. They are allocated lazily, topping
-            // public lobbies up to three participants. The account name
-            // (the database key) and
-            // the display name sent to the games are the same unless the
-            // display name is empty, in which case the account keeps the
-            // default name.
-            let limit = std::env::var("SPLITSECPC_MAX_STANDIN_COUNT")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .map(|count| count.max(1));
+            // The account name (the database key) and the display name
+            // sent to the games are the same unless the display name is
+            // empty, in which case the account keeps the default name.
+            let limit = standin_limit();
             let account_base = if name.is_empty() {
                 "\u{200B}".to_string()
             } else {
                 name.clone()
             };
-            matchmaking.set_standin_pool(limit, &account_base, &name);
-            match limit {
-                Some(limit) => log_info!(
-                    "Public lobby stand-in pool: up to {limit} peer station(s), \
-                     display name {name:?}"
-                ),
-                None => log_info!(
-                    "Public lobby stand-in pool: unlimited peer stations, display name {name:?}"
-                ),
-            }
+            matchmaking.set_standin_pool(limit, &account_base, &name, false);
+            log_standin_pool(limit, &format!("display name {name:?}"));
         } else {
             matchmaking.set_standin(&name);
             log_info!("Public lobby stand-in: {name}, with join notifications on");
@@ -1730,10 +1728,14 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         // is refused.
         notifications = true;
     } else if standin_peer {
-        log_error!(
-            "SPLITSECPC_STANDIN_PEER needs SPLITSECPC_STANDIN or SPLITSECPC_STANDIN_NAME \
-             to name the stand-in"
-        );
+        // No name configured: the stand-ins take their names from the AI
+        // driver table (`aidrivers::pool_driver_name`, one surname per
+        // station), whose 92 surnames are reserved accounts, so SPLITSECPC_STANDIN_NAME
+        // is optional. Their accounts keep the "Stand-in N" series.
+        let limit = standin_limit();
+        matchmaking.set_standin_pool(limit, "Stand-in", "", true);
+        log_standin_pool(limit, "names from the AI driver table");
+        notifications = true;
     }
     // With SPLITSECPC_TUNNELS, both tunnels run in their own process
     // (`splitsecpclive tunnels`), so that races outlive a restart of this one.
@@ -1748,13 +1750,6 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         match &remote {
             Some(address) => {
                 let token = tunnels_token()?;
-                if matchmaking.standin_peer {
-                    log_warn!(
-                        "Stand-in peer: the separate tunnels process cannot answer for it; \
-                         the lobby-only stand-in is used instead"
-                    );
-                    matchmaking.standin_peer = false;
-                }
                 log_info!("Race tunnel on {ip}, in the tunnels process at {address}");
                 let tunnels = RemoteTunnels::new(address.clone(), token.clone(), ip);
                 live_source = Arc::new(crate::tunnelcontrol::LiveClient::new(

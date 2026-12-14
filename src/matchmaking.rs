@@ -220,6 +220,9 @@ pub struct Matchmaking {
     standin_account_base: String,
     /// Display-name base for allocated stand-ins (may be empty).
     standin_display_base: String,
+    /// Allocated stand-ins are named from the AI driver table
+    /// (idrivers::pool_driver_name) instead of the display base.
+    standin_ai_names: bool,
     /// How long after a public lobby is created its stand-in
     /// top-up waits (`SPLITSECPC_STANDIN_DELAY_SECS`, default
     /// 12 s when the pool is configured, 0 = immediate): a real
@@ -385,18 +388,21 @@ impl Matchmaking {
     /// Configures the stand-in pool for real stations
     /// (`SPLITSECPC_STANDIN_PEER`): at most `limit` stations may exist in
     /// total (`None`: unlimited), allocated lazily as lobbies need them.
-    /// Account names and the names shown to games derive from the bases
-    /// (the first station uses the base, later ones a number suffix; an
-    /// empty display base stays empty).
+    /// Account names derive from `account_base` (the first station uses
+    /// the base, later ones a number suffix). Display names are AI-pool
+    /// surnames when `ai_names` (or `SPLITSECPC_STANDIN_AI`) is set, else
+    /// `display_base` with the same suffix rule (empty stays empty).
     pub fn set_standin_pool(
         &mut self,
         limit: Option<usize>,
         account_base: &str,
         display_base: &str,
+        ai_names: bool,
     ) {
         self.standin_limit = limit;
         self.standin_account_base = account_base.to_string();
         self.standin_display_base = display_base.to_string();
+        self.standin_ai_names = ai_names || crate::server::switched_on("SPLITSECPC_STANDIN_AI");
         self.standin_peer = true;
         // Delayed top-up (see the `standin_delay` field):
         // SPLITSECPC_STANDIN_DELAY_SECS, default 12, 0 = immediate.
@@ -443,11 +449,8 @@ impl Matchmaking {
         // notifications and the stand-in's player data/slot, so
         // lobby, records and the host's "player left" toast
         // cannot desync.
-        let display_name = standin_display_name(
-            index,
-            crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
-            &self.standin_display_base,
-        );
+        let display_name =
+            standin_display_name(index, self.standin_ai_names, &self.standin_display_base);
         let existing = accounts.by_name(&account_name).ok().flatten();
         let pid = match existing {
             Some(account) => Some(account.pid),
@@ -2236,7 +2239,7 @@ mod tests {
     #[test]
     fn standins_are_allocated_lazily_up_to_the_cap() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(Some(2), "Stand-in", "");
+        lobby.set_standin_pool(Some(2), "Stand-in", "", false);
         let accounts = Arc::new(RecordingAccounts::default());
         lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
         lobby
@@ -2274,9 +2277,30 @@ mod tests {
     }
 
     #[test]
+    fn an_ai_named_pool_needs_no_name_env() {
+        // With no name configured the stand-ins are named from the AI
+        // driver table, one surname per station, while their accounts keep
+        // the "Stand-in N" series.
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_pool(None, "Stand-in", "", true);
+        let accounts = Arc::new(RecordingAccounts::default());
+        lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants.len(), 3);
+        let names: Vec<&str> = lobby.standins.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ARMSTRONG", "SMITH"]);
+        assert_eq!(
+            *accounts.0.lock().unwrap(),
+            ["Stand-in".to_string(), "Stand-in 2".to_string()]
+        );
+    }
+
+    #[test]
     fn an_unlimited_pool_allocates_as_needed() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(None, "Stand-in", "Stand-in");
+        lobby.set_standin_pool(None, "Stand-in", "Stand-in", false);
         lobby.accounts =
             Some(Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>);
         for id in 1..=3u32 {

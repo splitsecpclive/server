@@ -94,8 +94,12 @@ Environment:
                        server in total; unset is unlimited. At most two
                        join any one public lobby, allocated as needed
   SPLITSECPC_STANDIN_PEER
-                       answer the stand-in as a peer station (needs
-                       SPLITSECPC_STANDIN and the in-process race tunnel)";
+                       answer the stand-in as a peer station; without a
+                       name variable the stations are named from the AI
+                       driver table (one surname each)
+  SPLITSECPC_STANDIN_AI
+                       clear the stand-in slot's human byte so the host
+                       remaps it onto an AI driver (experiment)";
 
 /// Parses a hex string, as used by the captures and the tests.
 fn hex(data: &[u8]) -> String {
