@@ -1930,7 +1930,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     Ok(())
 }
 
-const STATE_VERSION: u8 = 5;
+const STATE_VERSION: u8 = 6; // 6: the stand-in pool and the stand-ins' sessions
 
 /// What is kept in the database between two runs.
 struct SavedState {

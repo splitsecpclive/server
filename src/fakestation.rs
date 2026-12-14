@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::classes::*;
 use crate::prudp::{checksum_with, FLAG_ACK, FLAG_NEED_ACK, FLAG_RELIABLE};
+use crate::rmc::Reader;
 
 const SRC: u8 = 0x11;
 const DST: u8 = 0x11;
@@ -4017,6 +4018,452 @@ impl Peer {
     }
 }
 
+// What a stand-in station keeps across a server restart. A game that is
+// mid-session never handshakes again: after a restart it keeps sending on
+// the same PRUDP session and sequences and waits for the station to carry
+// on. So the whole per-peer session state is written, with instants as
+// ages relative to one `now` and rebased on restore. The transient
+// pieces (out-of-order `ahead` packets, partial `fragments`, and the
+// per-bundle `pending_answers` queue) are dropped: they live for at most
+// one datagram or one bundle.
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_bool(out: &mut Vec<u8>, value: bool) {
+    out.push(u8::from(value));
+}
+
+fn put_string(out: &mut Vec<u8>, value: &str) {
+    put_u16(out, value.len() as u16 + 1);
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
+}
+
+fn put_buffer(out: &mut Vec<u8>, value: &[u8]) {
+    put_u32(out, value.len() as u32);
+    out.extend_from_slice(value);
+}
+
+fn put_opt_buffer(out: &mut Vec<u8>, value: &Option<Vec<u8>>) {
+    match value {
+        Some(bytes) => {
+            out.push(1);
+            put_buffer(out, bytes);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_opt_u32(out: &mut Vec<u8>, value: Option<u32>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            put_u32(out, value);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_age(out: &mut Vec<u8>, now: Instant, at: Instant) {
+    let ms = now.duration_since(at).as_millis().min(u128::from(u32::MAX)) as u32;
+    put_u32(out, ms);
+}
+
+fn put_opt_age(out: &mut Vec<u8>, now: Instant, at: Option<Instant>) {
+    match at {
+        Some(at) => {
+            out.push(1);
+            put_age(out, now, at);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_opt_clock(out: &mut Vec<u8>, now: Instant, base: Option<(u32, Instant)>) {
+    match base {
+        Some((value, at)) => {
+            out.push(1);
+            put_u32(out, value);
+            put_age(out, now, at);
+        }
+        None => out.push(0),
+    }
+}
+
+fn get_age(r: &mut Reader, now: Instant) -> Option<Instant> {
+    let ms = u64::from(r.u32()?);
+    Some(now.checked_sub(Duration::from_millis(ms)).unwrap_or(now))
+}
+
+fn get_opt_age(r: &mut Reader, now: Instant) -> Option<Option<Instant>> {
+    match r.u8()? {
+        0 => Some(None),
+        _ => Some(Some(get_age(r, now)?)),
+    }
+}
+
+fn get_opt_u32(r: &mut Reader) -> Option<Option<u32>> {
+    match r.u8()? {
+        0 => Some(None),
+        _ => Some(Some(r.u32()?)),
+    }
+}
+
+fn get_opt_clock(r: &mut Reader, now: Instant) -> Option<Option<(u32, Instant)>> {
+    match r.u8()? {
+        0 => Some(None),
+        _ => Some(Some((r.u32()?, get_age(r, now)?))),
+    }
+}
+
+fn get_opt_buffer(r: &mut Reader) -> Option<Option<Vec<u8>>> {
+    match r.u8()? {
+        0 => Some(None),
+        _ => Some(Some(r.buffer()?.to_vec())),
+    }
+}
+
+fn get_sig(r: &mut Reader) -> Option<[u8; 4]> {
+    r.bytes(4)?.try_into().ok()
+}
+
+fn write_peer(out: &mut Vec<u8>, now: Instant, peer: &Peer) {
+    put_string(out, &peer.addr.map(|a| a.to_string()).unwrap_or_default());
+    put_bool(out, peer.want);
+    put_string(out, &peer.announce_url);
+    out.push(peer.my_id);
+    out.extend_from_slice(&peer.my_sig);
+    out.push(peer.peer_id);
+    out.extend_from_slice(&peer.peer_sig);
+    put_u32(out, peer.peer_station);
+    put_u32(out, peer.my_station);
+    let mut flags = 0u8;
+    for (bit, value) in [
+        peer.peer_syn,
+        peer.peer_connected,
+        peer.my_syn_sent,
+        peer.my_syn_acked,
+        peer.my_connect_sent,
+        peer.my_connected,
+        peer.announced,
+        peer.registered,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if value {
+            flags |= 1 << bit;
+        }
+    }
+    out.push(flags);
+    put_u16(out, peer.reliable_out);
+    put_u16(out, peer.unreliable_out);
+    put_u16(out, peer.ping_out);
+    put_u16(out, peer.reliable_in_next);
+    put_u32(out, peer.unacked.len() as u32);
+    for (&sequence, unacked) in &peer.unacked {
+        put_u16(out, sequence);
+        put_buffer(out, &unacked.datagram);
+        put_age(out, now, unacked.sent);
+        out.push(unacked.tries);
+    }
+    put_age(out, now, peer.last_ping);
+    put_age(out, now, peer.syn_sent_at);
+    put_opt_age(out, now, peer.syn_at);
+    put_u32(out, peer.create_counter);
+    put_u16(out, peer.event_counter);
+    put_u32(out, peer.event_target);
+    put_u32(out, peer.objects.len() as u32);
+    for (&handle, &(class, master)) in &peer.objects {
+        put_u32(out, handle);
+        put_u32(out, class);
+        put_u32(out, master);
+    }
+    put_u32(out, peer.class5.len() as u32);
+    for &handle in &peer.class5 {
+        put_u32(out, handle);
+    }
+    put_bool(out, peer.seen_room_state);
+    put_bool(out, peer.lobby_objects_done);
+    put_bool(out, peer.creates_sent);
+    put_bool(out, peer.kind0_sent);
+    put_u32(out, peer.kind0_answers as u32);
+    put_opt_age(out, now, peer.kind0_at);
+    put_bool(out, peer.established_sent);
+    put_u32(out, peer.established_cls5.len() as u32);
+    for &handle in &peer.established_cls5 {
+        put_u32(out, handle);
+    }
+    put_u32(out, peer.kind0_answers_sent as u32);
+    put_bool(out, peer.kind0_from_peer_done);
+    put_bool(out, peer.guest_slot_seen);
+    out.push(peer.peer_state);
+    put_opt_clock(out, now, peer.clock_base);
+    put_opt_clock(out, now, peer.host_clock_base);
+    for slot in peer.room_slots {
+        put_u32(out, slot);
+    }
+    put_u32(out, peer.room_seed);
+    match peer.difficulty {
+        Some(difficulty) => {
+            out.push(1);
+            out.push(difficulty);
+        }
+        None => out.push(0),
+    }
+    put_bool(out, peer.slot_finalized);
+    put_bool(out, peer.host_slot_objects);
+    put_opt_age(out, now, peer.slot_objects_at);
+    put_opt_age(out, now, peer.setup4_at);
+    put_bool(out, peer.own_setup_sent);
+    put_bool(out, peer.load_events_sent);
+    put_bool(out, peer.kind69_sent);
+    match peer.kind69_stage2 {
+        Some((stage, at)) => {
+            out.push(1);
+            put_u32(out, stage);
+            put_age(out, now, at);
+        }
+        None => out.push(0),
+    }
+    put_u32(out, peer.pending_slot_upd.len() as u32);
+    for (stream, due, include_peer_state) in &peer.pending_slot_upd {
+        put_buffer(out, stream);
+        put_age(out, now, *due);
+        put_bool(out, *include_peer_state);
+    }
+    put_opt_age(out, now, peer.last_own_setup_at);
+    put_u32(out, peer.own_idx33);
+    put_u32(out, peer.own_idx29);
+    put_u32(out, peer.own_gamemode);
+    put_u32(out, peer.own_car);
+    put_u32(out, peer.host_copy_handles.len() as u32);
+    for &handle in &peer.host_copy_handles {
+        put_u32(out, handle);
+    }
+    put_opt_buffer(out, &peer.grid_state);
+    put_opt_buffer(out, &peer.host_vehicle_ds2);
+    put_opt_buffer(out, &peer.host_vehicle_segment);
+    put_opt_buffer(out, &peer.vehicle_sent);
+    put_bool(out, peer.racing);
+    put_age(out, now, peer.last_clock);
+    put_age(out, now, peer.last_cars);
+    put_age(out, now, peer.created);
+}
+
+fn read_peer(r: &mut Reader, now: Instant) -> Option<Peer> {
+    let mut peer = Peer::new(now);
+    let addr = r.string()?;
+    if !addr.is_empty() {
+        peer.addr = Some(addr.parse().ok()?);
+    }
+    peer.want = r.u8()? != 0;
+    peer.announce_url = r.string()?;
+    peer.my_id = r.u8()?;
+    peer.my_sig = get_sig(r)?;
+    peer.peer_id = r.u8()?;
+    peer.peer_sig = get_sig(r)?;
+    peer.peer_station = r.u32()?;
+    peer.my_station = r.u32()?;
+    let flags = r.u8()?;
+    peer.peer_syn = flags & 1 != 0;
+    peer.peer_connected = flags & 2 != 0;
+    peer.my_syn_sent = flags & 4 != 0;
+    peer.my_syn_acked = flags & 8 != 0;
+    peer.my_connect_sent = flags & 16 != 0;
+    peer.my_connected = flags & 32 != 0;
+    peer.announced = flags & 64 != 0;
+    peer.registered = flags & 128 != 0;
+    peer.reliable_out = r.u16()?;
+    peer.unreliable_out = r.u16()?;
+    peer.ping_out = r.u16()?;
+    peer.reliable_in_next = r.u16()?;
+    for _ in 0..r.u32()? {
+        let sequence = r.u16()?;
+        let datagram = r.buffer()?.to_vec();
+        let sent = get_age(r, now)?;
+        let tries = r.u8()?;
+        peer.unacked.insert(
+            sequence,
+            Unacked {
+                datagram,
+                sent,
+                tries,
+            },
+        );
+    }
+    peer.last_ping = get_age(r, now)?;
+    peer.syn_sent_at = get_age(r, now)?;
+    peer.syn_at = get_opt_age(r, now)?;
+    peer.create_counter = r.u32()?;
+    peer.event_counter = r.u16()?;
+    peer.event_target = r.u32()?;
+    for _ in 0..r.u32()? {
+        let handle = r.u32()?;
+        let class = r.u32()?;
+        let master = r.u32()?;
+        peer.objects.insert(handle, (class, master));
+    }
+    for _ in 0..r.u32()? {
+        peer.class5.push(r.u32()?);
+    }
+    peer.seen_room_state = r.u8()? != 0;
+    peer.lobby_objects_done = r.u8()? != 0;
+    peer.creates_sent = r.u8()? != 0;
+    peer.kind0_sent = r.u8()? != 0;
+    peer.kind0_answers = r.u32()? as usize;
+    peer.kind0_at = get_opt_age(r, now)?;
+    peer.established_sent = r.u8()? != 0;
+    for _ in 0..r.u32()? {
+        peer.established_cls5.push(r.u32()?);
+    }
+    peer.kind0_answers_sent = r.u32()? as usize;
+    peer.kind0_from_peer_done = r.u8()? != 0;
+    peer.guest_slot_seen = r.u8()? != 0;
+    peer.peer_state = r.u8()?;
+    peer.clock_base = get_opt_clock(r, now)?;
+    peer.host_clock_base = get_opt_clock(r, now)?;
+    for slot in &mut peer.room_slots {
+        *slot = r.u32()?;
+    }
+    peer.room_seed = r.u32()?;
+    peer.difficulty = if r.u8()? != 0 { Some(r.u8()?) } else { None };
+    peer.slot_finalized = r.u8()? != 0;
+    peer.host_slot_objects = r.u8()? != 0;
+    peer.slot_objects_at = get_opt_age(r, now)?;
+    peer.setup4_at = get_opt_age(r, now)?;
+    peer.own_setup_sent = r.u8()? != 0;
+    peer.load_events_sent = r.u8()? != 0;
+    peer.kind69_sent = r.u8()? != 0;
+    peer.kind69_stage2 = if r.u8()? != 0 {
+        let stage = r.u32()?;
+        let at = get_age(r, now)?;
+        Some((stage, at))
+    } else {
+        None
+    };
+    for _ in 0..r.u32()? {
+        let stream = r.buffer()?.to_vec();
+        let due = get_age(r, now)?;
+        let include_peer_state = r.u8()? != 0;
+        peer.pending_slot_upd
+            .push((stream, due, include_peer_state));
+    }
+    peer.last_own_setup_at = get_opt_age(r, now)?;
+    peer.own_idx33 = r.u32()?;
+    peer.own_idx29 = r.u32()?;
+    peer.own_gamemode = r.u32()?;
+    peer.own_car = r.u32()?;
+    for _ in 0..r.u32()? {
+        peer.host_copy_handles.push(r.u32()?);
+    }
+    peer.grid_state = get_opt_buffer(r)?;
+    peer.host_vehicle_ds2 = get_opt_buffer(r)?;
+    peer.host_vehicle_segment = get_opt_buffer(r)?;
+    peer.vehicle_sent = get_opt_buffer(r)?;
+    peer.racing = r.u8()? != 0;
+    peer.last_clock = get_age(r, now)?;
+    peer.last_cars = get_age(r, now)?;
+    peer.created = get_age(r, now)?;
+    Some(peer)
+}
+
+impl FakeStation {
+    /// The station's account PID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The whole station, to carry across a server restart. Without it a
+    /// restored lobby keeps the stand-in in its player list, the host keeps
+    /// polling, and the stand-in has forgotten the session the host is
+    /// still sending on: no stand-in traffic ever resumes.
+    pub fn save(&self, now: Instant) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, self.pid);
+        put_string(&mut out, &self.name);
+        put_bool(&mut out, self.ai_slot);
+        put_u32(
+            &mut out,
+            self.start_delay.as_millis().min(u128::from(u32::MAX)) as u32,
+        );
+        put_age(&mut out, now, self.created);
+        put_opt_u32(&mut out, self.host_pid);
+        put_opt_u32(&mut out, self.room_host_pid);
+        put_bool(&mut out, self.id_block_frozen);
+        put_u32(&mut out, self.id_block_votes.len() as u32);
+        for (&block, &votes) in &self.id_block_votes {
+            put_u32(&mut out, block);
+            put_u32(&mut out, votes);
+        }
+        put_u32(&mut out, self.station_list.len() as u32);
+        for (handle, urls) in &self.station_list {
+            put_u32(&mut out, *handle);
+            put_u32(&mut out, urls.len() as u32);
+            for url in urls {
+                put_string(&mut out, url);
+            }
+        }
+        put_opt_buffer(&mut out, &self.cls0_sub3_template);
+        put_opt_buffer(&mut out, &self.cls0_sub1_template);
+        put_opt_clock(&mut out, now, self.clock_base);
+        put_u32(&mut out, self.order.len() as u32);
+        for &pid in &self.order {
+            put_u32(&mut out, pid);
+        }
+        put_u32(&mut out, self.peers.len() as u32);
+        for (&pid, peer) in &self.peers {
+            put_u32(&mut out, pid);
+            write_peer(&mut out, now, peer);
+        }
+        out
+    }
+
+    /// Reads what `save` wrote. `None` if it is damaged.
+    pub fn restore(data: &[u8]) -> Option<FakeStation> {
+        let now = Instant::now();
+        let mut r = Reader(data);
+        let pid = r.u32()?;
+        let name = r.string()?;
+        let mut fake = FakeStation::new(pid, &name);
+        fake.ai_slot = r.u8()? != 0;
+        fake.start_delay = Duration::from_millis(u64::from(r.u32()?));
+        fake.created = get_age(&mut r, now)?;
+        fake.host_pid = get_opt_u32(&mut r)?;
+        fake.room_host_pid = get_opt_u32(&mut r)?;
+        fake.id_block_frozen = r.u8()? != 0;
+        for _ in 0..r.u32()? {
+            let block = r.u32()?;
+            let votes = r.u32()?;
+            fake.id_block_votes.insert(block, votes);
+        }
+        for _ in 0..r.u32()? {
+            let handle = r.u32()?;
+            let urls = (0..r.u32()?)
+                .map(|_| r.string())
+                .collect::<Option<Vec<_>>>()?;
+            fake.station_list.push((handle, urls));
+        }
+        fake.cls0_sub3_template = get_opt_buffer(&mut r)?;
+        fake.cls0_sub1_template = get_opt_buffer(&mut r)?;
+        fake.clock_base = get_opt_clock(&mut r, now)?;
+        for _ in 0..r.u32()? {
+            fake.order.push(r.u32()?);
+        }
+        for _ in 0..r.u32()? {
+            let peer_pid = r.u32()?;
+            let peer = read_peer(&mut r, now)?;
+            fake.peers.insert(peer_pid, peer);
+        }
+        Some(fake)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4268,6 +4715,128 @@ mod tests {
         // Another station's answer does not move us.
         fake.note_id_block(1039, 0x301, 0x003F_FFFE);
         assert_eq!(fake.own_block(0x00C0_0002), 2);
+    }
+
+    #[test]
+    fn a_station_round_trips_through_the_saved_state() {
+        // A server restart must not lose the session the host is still
+        // sending on (live 2026-12-14: after a restart the host kept
+        // polling and the stand-in answered nothing).
+        let now = Instant::now();
+        let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.want_peer(
+            1039,
+            Some("10.0.0.5:9103".parse().unwrap()),
+            "prudp:/address=10.0.0.1;port=4000".into(),
+        );
+        fake.room_host_pid = Some(1039);
+        fake.id_block_votes.insert(2, 21);
+        fake.id_block_frozen = true;
+        fake.station_list
+            .push((0x00C0_0002, vec!["prudp:/address=10.0.0.2;port=2".into()]));
+        fake.clock_base = Some((12345, now - Duration::from_secs(3)));
+        fake.cls0_sub1_template = Some(vec![0x16, 1, 2, 3]);
+        {
+            let peer = fake.peers.get_mut(&1039).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_id = 9;
+            peer.peer_sig = [5, 6, 7, 8];
+            peer.peer_station = 0x00C0_0001;
+            peer.my_station = 0x00C0_0002;
+            peer.peer_connected = true;
+            peer.my_connected = true;
+            peer.announced = true;
+            peer.registered = true;
+            peer.reliable_out = 41;
+            peer.unreliable_out = 17;
+            peer.ping_out = 3;
+            peer.reliable_in_next = 23;
+            peer.create_counter = 77;
+            peer.event_counter = 500;
+            peer.objects.insert(0x1234_0005, (5, 0x0140_0005));
+            peer.objects.insert(0x8C00_0201, (35, 0));
+            peer.class5.push(0x0140_0005);
+            peer.event_target = 0x5C00_0001;
+            peer.seen_room_state = true;
+            peer.lobby_objects_done = true;
+            peer.creates_sent = true;
+            peer.kind0_sent = true;
+            peer.kind0_answers = 21;
+            peer.peer_state = 4;
+            peer.room_slots[2] = 0x00C0_0002;
+            peer.room_seed = 330;
+            peer.difficulty = Some(1);
+            peer.slot_finalized = true;
+            peer.own_setup_sent = true;
+            peer.own_idx33 = 2;
+            peer.own_idx29 = 2;
+            peer.own_car = 0x7400_0201;
+            peer.host_copy_handles.push(0x7400_0202);
+            peer.grid_state = Some(vec![1, 2, 3]);
+            peer.racing = true;
+            peer.unacked.insert(
+                22,
+                Unacked {
+                    datagram: vec![9, 9],
+                    sent: now,
+                    tries: 1,
+                },
+            );
+        }
+        let handle_before = fake.handle(0x00C0_0002, CLASS_PLAYER_UPDATER);
+
+        let saved = fake.save(now);
+        let restored = FakeStation::restore(&saved).expect("restores");
+        assert_eq!(restored.pid, 1024);
+        assert_eq!(restored.name, "Stand-in");
+        assert_eq!(restored.host_pid, Some(1039));
+        assert_eq!(restored.room_host_pid, Some(1039));
+        assert_eq!(restored.id_block_votes.get(&2), Some(&21));
+        assert!(restored.id_block_frozen);
+        assert_eq!(restored.station_list, fake.station_list);
+        assert_eq!(restored.cls0_sub1_template, Some(vec![0x16, 1, 2, 3]));
+        assert_eq!(restored.clock_base.map(|(v, _)| v), Some(12345));
+        assert_eq!(
+            restored.handle(0x00C0_0002, CLASS_PLAYER_UPDATER),
+            handle_before
+        );
+        let peer = restored.peers.get(&1039).expect("peer restored");
+        assert_eq!(
+            (peer.my_id, peer.my_sig, peer.peer_id, peer.peer_sig),
+            (7, [1, 2, 3, 4], 9, [5, 6, 7, 8])
+        );
+        assert_eq!(
+            (peer.my_station, peer.peer_station),
+            (0x00C0_0002, 0x00C0_0001)
+        );
+        assert!(peer.peer_connected && peer.my_connected && peer.announced && peer.registered);
+        assert_eq!(
+            (
+                peer.reliable_out,
+                peer.unreliable_out,
+                peer.ping_out,
+                peer.reliable_in_next
+            ),
+            (41, 17, 3, 23)
+        );
+        assert_eq!(peer.objects.len(), 2);
+        assert_eq!(peer.objects.get(&0x1234_0005), Some(&(5, 0x0140_0005)));
+        assert_eq!(peer.class5, vec![0x0140_0005]);
+        assert_eq!(peer.event_target, 0x5C00_0001);
+        assert_eq!(peer.peer_state, 4);
+        assert_eq!(peer.room_slots[2], 0x00C0_0002);
+        assert_eq!(peer.room_seed, 330);
+        assert_eq!(peer.difficulty, Some(1));
+        assert_eq!(peer.own_idx33, 2);
+        assert_eq!(peer.own_car, 0x7400_0201);
+        assert_eq!(peer.host_copy_handles, vec![0x7400_0202]);
+        assert_eq!(peer.grid_state, Some(vec![1, 2, 3]));
+        assert!(peer.racing);
+        assert_eq!(
+            peer.unacked.get(&22).map(|u| u.datagram.clone()),
+            Some(vec![9, 9])
+        );
     }
 
     #[test]

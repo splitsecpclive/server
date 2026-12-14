@@ -547,6 +547,12 @@ impl Matchmaking {
         for (&pid, &(vip, ip)) in &self.tunnelled {
             w = w.u32(pid).bytes(&vip).string(&ip.to_string());
         }
+        // The stand-in pool: without it a restored lobby's stand-ins would
+        // be taken for real players (no top-up, no removal, no pairing).
+        w = w.u32(self.standins.len() as u32);
+        for standin in &self.standins {
+            w = w.u32(standin.pid).string(&standin.name);
+        }
         let tunnel = self.race_tunnel.as_ref().map(|tunnel| tunnel.save());
         w.buffer(&tunnel.unwrap_or_default()).0
     }
@@ -585,12 +591,38 @@ impl Matchmaking {
             let vip = r.bytes(4)?.try_into().ok()?;
             self.tunnelled.insert(pid, (vip, r.string()?.parse().ok()?));
         }
+        for _ in 0..r.u32()? {
+            let pid = r.u32()?;
+            let name = r.string()?;
+            self.standins.push(Standin { pid, name });
+        }
         let saved = r.buffer()?;
         if let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| !saved.is_empty()) {
             // Saved by a server whose tunnel ran in another form (in this
             // process, or a separate one): the lobbies and sessions still count.
             if tunnel.restore(saved).is_none() {
                 log_warn!("Race tunnel: its saved part is of another kind; starting it empty");
+            }
+        }
+        // Re-arm the stand-in sessions' peer lists: the tunnel restored the
+        // ports and the stations' sessions, and this redoes what every
+        // pairing pass does for the rooms carried over (no-op when the
+        // session already holds the pair).
+        let rooms: Vec<Vec<u32>> = self
+            .gatherings
+            .values()
+            .map(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|pid| self.is_standin(*pid))
+                    .collect()
+            })
+            .collect();
+        if let Some(tunnel) = &mut self.race_tunnel {
+            for present in rooms {
+                tunnel.set_standin_peers(&present);
             }
         }
         Some(())
@@ -2070,6 +2102,34 @@ mod tests {
         // A second real player takes the third slot; the stand-in stays.
         lobby.join(1001, 1, "").unwrap();
         assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID, 1001]);
+    }
+
+    #[test]
+    fn the_standin_pool_survives_a_save_and_restore() {
+        // A restart keeps the lobby's stand-in participants, so the pool
+        // has to know them as stand-ins: otherwise they count as real
+        // players (no top-up, no removal, no pairing) and the tunnel's
+        // restored stations are orphaned.
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin("Stand-in");
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(STANDIN_PID, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, STANDIN_PID]);
+
+        let saved = lobby.save();
+        let mut restored = Matchmaking::default();
+        restored.restore(&saved).expect("restores");
+        assert_eq!(restored.standins.len(), 1);
+        assert_eq!(restored.standins[0].pid, STANDIN_PID);
+        assert_eq!(restored.standins[0].name, "Stand-in");
+        assert!(restored.is_standin(STANDIN_PID));
+        // A refresh keeps the same single stand-in, and it can be removed.
+        restored.refresh_standin(1);
+        assert_eq!(restored.gatherings[&1].participants, [1000, STANDIN_PID]);
+        restored.remove_standin(1, false);
+        assert_eq!(restored.gatherings[&1].participants, [1000]);
     }
 
     #[test]

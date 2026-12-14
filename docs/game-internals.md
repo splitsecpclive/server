@@ -321,11 +321,21 @@ Remaining unknowns, flagged:
 - Whether all 21 kind-0 events are needed or a subset suffices (all are
   sent today).
 
-Also known to be unsupported: a stand-in station does not survive a
-server restart. The lobby and its player list are restored, the host keeps
-polling (its saved connection works), but the stand-in's PRUDP/NetZ
-session state is in memory only, so no race-tunnel traffic resumes and the
-host sits in the lobby. The room has to be left and recreated. Force-
+A stand-in station **does survive a server restart** (since 2026-12-14,
+saved state version 6): the saved lobby state carries the stand-in pool
+and each station's whole session - PRUDP ids, signatures and sequence
+numbers, the NetZ object handles, counters, peer state and block votes,
+the handle indices of its own objects (so a rematch after the restart
+uses the next index), its clock epochs and its paired peer. A game that
+is mid-session never handshakes again, so without that it kept polling
+while the restored stand-in answered nothing. Verified live: a solo
+host's lobby restarted during the countdown, the restored stations
+carried the gather 3→4→6→7→8→9 and the race reached the grid, and the
+following race gathered again with handle index 2. Not carried over: the
+out-of-order packet buffer, partial fragments and the per-bundle answer
+queue (each lives for one datagram or one bundle), and the tunnel's
+in-progress match records (replay/live tracking of a race under way).
+Force-
 closing a lobby (`POST /api/v1/lobbies/<id>/close`) ends the participants'
 connections and, while they are in the lobby, the game leaves by itself.
 Called during a race it does not: the game played the race out to the

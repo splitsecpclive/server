@@ -1131,6 +1131,14 @@ impl RaceTunnel {
             let seen = port.seen.map(|a| a.to_string()).unwrap_or_default();
             w = w.u32(viewer).u32(target).u16(port.number).string(&seen);
         }
+        // The stand-in stations: their whole sessions, since the games
+        // that were talking to them keep their side of the handshake
+        // across a restart (see `FakeStation::save`).
+        let now = Instant::now();
+        w = w.u32(table.fakes.len() as u32);
+        for fake in table.fakes.values() {
+            w = w.buffer(&fake.save(now));
+        }
         w.0
     }
 
@@ -1149,6 +1157,13 @@ impl RaceTunnel {
                 continue;
             }
             table.ports.get_mut(&(viewer, target))?.seen = seen;
+        }
+        for _ in 0..r.u32()? {
+            let saved = r.buffer()?;
+            let fake = crate::fakestation::FakeStation::restore(saved)?;
+            let pid = fake.pid();
+            let mut table = self.table.lock().expect("tunnel lock");
+            table.fakes.insert(pid, fake);
         }
         Some(())
     }
