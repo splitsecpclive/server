@@ -724,9 +724,27 @@ impl Manager {
             .collect()
     }
 
-    /// One observer round for a peer: players, then lobbies and who is in them.
+    /// The remote PIDs of our own shadows on a peer, with their local names.
+    fn own_remote_names(&self, peer: usize) -> HashMap<u32, String> {
+        self.shadows
+            .values()
+            .filter_map(|shadow| {
+                shadow.sessions[peer]
+                    .client
+                    .as_ref()
+                    .map(|c| (c.pid, shadow.player.name.clone()))
+            })
+            .collect()
+    }
+
+    /// One observer round for a peer: players, then lobbies and who is in
+    /// them. Peers without a usable friends list (Back on Air always answers
+    /// it empty) still have players: those named by the lobbies they own,
+    /// host or take part in are discovered here, with a placeholder name
+    /// when the peer offers none.
     fn poll(&mut self, peer: usize, now: Instant) {
         let own = self.own_remote_pids(peer);
+        let own_names = self.own_remote_names(peer);
         let label = self.label(peer).to_string();
         let Some(observer) = self.observers[peer].client.as_mut() else {
             self.expire(peer, now);
@@ -752,19 +770,104 @@ impl Manager {
         };
         self.answered[peer] = Some(now);
         self.poll_failures[peer] = 0;
-        let Some(found) = found else {
+        let Some(friend_list) = found else {
             log_warn!("Peering: {label} sent a friends list that did not parse");
             return;
         };
-        self.names[peer] = found.iter().cloned().collect();
+        let mut names: HashMap<u32, String> = friend_list.into_iter().collect();
+        for (&remote, name) in &own_names {
+            names.insert(remote, name.clone());
+        }
+
+        // Lobbies first: on a peer whose friends list is empty, the lobby
+        // owners, hosts and participants are the only players we can learn.
+        let gathered = self.observers[peer]
+            .client
+            .as_mut()
+            .and_then(|observer| {
+                observer
+                    .call_within(
+                        PROTOCOL_MATCHMAKING,
+                        17,
+                        &Writer::default()
+                            .string(LOBBY_KIND)
+                            .u32(0)
+                            .u32(MAX_LOBBIES)
+                            .0,
+                        POLL_TIMEOUT,
+                    )
+                    .ok()
+            })
+            .and_then(|data| read_gatherings(&data));
+        let failed = gathered.is_none();
+        let ours: HashMap<u32, u32> = self
+            .mirrors
+            .iter()
+            .filter(|((p, _), _)| *p == peer)
+            .map(|((_, gid), m)| (m.remote_gid, *gid))
+            .collect();
+        let mut scanned: Vec<ScannedLobby> = Vec::new();
+        if let Some(gatherings) = gathered {
+            for gathering in gatherings {
+                let remote_gid = gathering.id;
+                let local = ours.get(&remote_gid).copied();
+                let mine = local.is_some() || own.contains(&gathering.owner);
+                if !mine && gathering.is_public() != Some(true) {
+                    continue;
+                }
+                let Some(observer) = self.observers[peer].client.as_mut() else {
+                    return;
+                };
+                let urls = observer.call_within(
+                    PROTOCOL_MATCHMAKING,
+                    16,
+                    &Writer::default().u32(remote_gid).0,
+                    POLL_TIMEOUT,
+                );
+                let Ok(urls) = urls else { continue };
+                let listed = participant_urls(&urls);
+                for remote in std::iter::once(gathering.owner)
+                    .chain(std::iter::once(gathering.host))
+                    .chain(listed.iter().map(|(remote, _)| *remote))
+                {
+                    if let Some(name) = own_names.get(&remote) {
+                        names.insert(remote, name.clone());
+                    } else {
+                        names
+                            .entry(remote)
+                            .or_insert_with(|| placeholder_name(remote));
+                    }
+                }
+                scanned.push(ScannedLobby {
+                    gathering,
+                    listed,
+                    local,
+                    mine,
+                });
+            }
+        } else {
+            // Keep what an earlier lobby scan discovered while the list is
+            // unavailable; the next successful poll drops who is gone.
+            for (&remote, name) in &self.names[peer] {
+                names.entry(remote).or_insert_with(|| name.clone());
+            }
+        }
+        if failed {
+            log_warn!("Peering: asking {label} for its lobbies failed");
+        }
+        self.names[peer] = names.clone();
+
         let mut players: Vec<RemotePlayer> = Vec::new();
-        for (remote, name) in found {
+        for (&remote, name) in &names {
             if own.contains(&remote) || name.is_empty() {
                 continue;
             }
-            let pid = self.synthetic(peer, &name);
+            let pid = self.synthetic(peer, name);
             if !players.iter().any(|p| p.pid == pid) {
-                players.push(RemotePlayer { pid, name });
+                players.push(RemotePlayer {
+                    pid,
+                    name: name.clone(),
+                });
             }
         }
         players.sort_by_key(|p| p.pid);
@@ -772,75 +875,18 @@ impl Manager {
             self.published[peer] = players.clone();
             let _ = self.events.send(Event::Presence { peer, players });
         }
-        self.poll_lobbies(peer, &own);
-    }
 
-    /// A peer that stopped answering loses its synthetic players.
-    fn expire(&mut self, peer: usize, now: Instant) {
-        let stale = self.answered[peer].is_none_or(|at| now - at > PEER_EXPIRY);
-        if stale && !self.published[peer].is_empty() {
-            log_warn!(
-                "Peering: {} stopped answering; its players are removed",
-                self.label(peer)
-            );
-            self.published[peer].clear();
-            let _ = self.events.send(Event::Presence {
-                peer,
-                players: Vec::new(),
-            });
-            if !std::mem::take(&mut self.published_lobbies[peer]).is_empty() {
-                let _ = self.events.send(Event::Lobbies {
-                    peer,
-                    lobbies: Vec::new(),
-                });
-            }
-        }
-    }
-
-    fn poll_lobbies(&mut self, peer: usize, own: &HashSet<u32>) {
-        let Some(observer) = self.observers[peer].client.as_mut() else {
-            return;
-        };
-        let found = observer.call_within(
-            PROTOCOL_MATCHMAKING,
-            17,
-            &Writer::default()
-                .string(LOBBY_KIND)
-                .u32(0)
-                .u32(MAX_LOBBIES)
-                .0,
-            POLL_TIMEOUT,
-        );
-        let Some(gatherings) = found.ok().and_then(|data| read_gatherings(&data)) else {
-            return;
-        };
-        // Our own mirrors by their ID on the peer.
-        let ours: HashMap<u32, u32> = self
-            .mirrors
-            .iter()
-            .filter(|((p, _), _)| *p == peer)
-            .map(|((_, gid), m)| (m.remote_gid, *gid))
-            .collect();
         let mut lobbies = Vec::new();
         let mut guests: Vec<(u32, Vec<RemoteParticipant>)> = Vec::new();
-        for gathering in gatherings {
+        for ScannedLobby {
+            gathering,
+            listed,
+            local,
+            mine,
+        } in scanned
+        {
             let remote_gid = gathering.id;
-            let local = ours.get(&remote_gid).copied();
-            let mine = local.is_some() || own.contains(&gathering.owner);
-            if !mine && gathering.is_public() != Some(true) {
-                continue;
-            }
-            let Some(observer) = self.observers[peer].client.as_mut() else {
-                return;
-            };
-            let urls = observer.call_within(
-                PROTOCOL_MATCHMAKING,
-                16,
-                &Writer::default().u32(remote_gid).0,
-                POLL_TIMEOUT,
-            );
-            let Ok(urls) = urls else { continue };
-            let participants = self.read_participants(peer, &urls, own);
+            let participants = self.participants_from(peer, &listed, &own, &names);
             if let Some(local) = local {
                 guests.push((local, participants));
                 continue;
@@ -848,16 +894,15 @@ impl Manager {
             if mine {
                 continue;
             }
-            let (Some(owner), Some(host)) = (
-                self.names[peer].get(&gathering.owner).cloned(),
-                self.names[peer].get(&gathering.host).cloned(),
-            ) else {
+            let (Some(owner), Some(host)) =
+                (names.get(&gathering.owner), names.get(&gathering.host))
+            else {
                 continue;
             };
             let gathering = Gathering {
                 id: synthetic_gid(peer, remote_gid),
-                owner: self.synthetic(peer, &owner),
-                host: self.synthetic(peer, &host),
+                owner: self.synthetic(peer, owner),
+                host: self.synthetic(peer, host),
                 participants: Vec::new(),
                 ..gathering
             };
@@ -892,40 +937,49 @@ impl Manager {
         }
     }
 
-    /// The players in a `GetParticipantsURLs` answer, with their URLs: the
-    /// URLs say whose they are (`PID=`). Our shadows, the unregistered
-    /// caller (an empty URL) and players with no known name are left out.
-    fn read_participants(
-        &mut self,
-        peer: usize,
-        data: &[u8],
-        own: &HashSet<u32>,
-    ) -> Vec<RemoteParticipant> {
-        let mut reader = Reader(data);
-        let mut by_pid: Vec<(u32, Vec<String>)> = Vec::new();
-        for _ in 0..reader.u32().unwrap_or(0).min(64) {
-            let Some(url) = reader.string().filter(|url| !url.is_empty()) else {
-                continue;
-            };
-            let Some(remote) = url_pid(&url) else {
-                continue;
-            };
-            match by_pid.iter_mut().find(|(pid, _)| *pid == remote) {
-                Some((_, urls)) => urls.push(url),
-                None => by_pid.push((remote, vec![url])),
+    /// A peer that stopped answering loses its synthetic players.
+    fn expire(&mut self, peer: usize, now: Instant) {
+        let stale = self.answered[peer].is_none_or(|at| now - at > PEER_EXPIRY);
+        if stale && !self.published[peer].is_empty() {
+            log_warn!(
+                "Peering: {} stopped answering; its players are removed",
+                self.label(peer)
+            );
+            self.published[peer].clear();
+            let _ = self.events.send(Event::Presence {
+                peer,
+                players: Vec::new(),
+            });
+            if !std::mem::take(&mut self.published_lobbies[peer]).is_empty() {
+                let _ = self.events.send(Event::Lobbies {
+                    peer,
+                    lobbies: Vec::new(),
+                });
             }
         }
+    }
+
+    /// The players in a `GetParticipantsURLs` answer, with their URLs: the
+    /// URLs say whose they are (`PID=`). Our shadows and the unregistered
+    /// caller (an empty URL) are left out.
+    fn participants_from(
+        &mut self,
+        peer: usize,
+        listed: &[(u32, Vec<String>)],
+        own: &HashSet<u32>,
+        names: &HashMap<u32, String>,
+    ) -> Vec<RemoteParticipant> {
         let mut found = Vec::new();
-        for (remote, urls) in by_pid {
-            if own.contains(&remote) {
+        for (remote, urls) in listed {
+            if own.contains(remote) {
                 continue;
             }
-            let Some(name) = self.names[peer].get(&remote).cloned() else {
+            let Some(name) = names.get(remote) else {
                 continue;
             };
             found.push(RemoteParticipant {
-                pid: self.synthetic(peer, &name),
-                urls,
+                pid: self.synthetic(peer, name),
+                urls: urls.clone(),
             });
         }
         found
@@ -1049,6 +1103,10 @@ impl Manager {
             else {
                 continue;
             };
+            // The registering game joins its own lobby too (the retail game
+            // sends Participate after RegisterGathering); without this the
+            // peer's participants list omits the host.
+            self.join(peer, owner, remote_gid);
             let here: HashSet<u32> = lobby
                 .participants
                 .iter()
@@ -1061,7 +1119,9 @@ impl Manager {
             let leaving: Vec<u32> = self
                 .joined
                 .iter()
-                .filter(|&&(p, pid, gid)| p == peer && gid == remote_gid && !here.contains(&pid))
+                .filter(|&&(p, pid, gid)| {
+                    p == peer && gid == remote_gid && pid != owner && !here.contains(&pid)
+                })
                 .map(|&(_, pid, _)| pid)
                 .collect();
             for pid in leaving {
@@ -1188,6 +1248,42 @@ fn url_pid(url: &str) -> Option<u32> {
     url.split(';')
         .find_map(|part| part.strip_prefix("PID="))
         .and_then(|pid| pid.parse().ok())
+}
+
+/// One lobby found by an observer round, with the participants' URLs and
+/// whether it is one of ours or our own mirror.
+struct ScannedLobby {
+    gathering: Gathering,
+    listed: Vec<(u32, Vec<String>)>,
+    local: Option<u32>,
+    mine: bool,
+}
+
+/// The station URLs in a `GetParticipantsURLs` answer, grouped by the PID
+/// their `PID=` names. The unregistered caller (an empty URL) is skipped.
+fn participant_urls(data: &[u8]) -> Vec<(u32, Vec<String>)> {
+    let mut reader = Reader(data);
+    let mut by_pid: Vec<(u32, Vec<String>)> = Vec::new();
+    for _ in 0..reader.u32().unwrap_or(0).min(64) {
+        let Some(url) = reader.string().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        let Some(remote) = url_pid(&url) else {
+            continue;
+        };
+        match by_pid.iter_mut().find(|(pid, _)| *pid == remote) {
+            Some((_, urls)) => urls.push(url),
+            None => by_pid.push((remote, vec![url])),
+        }
+    }
+    by_pid
+}
+
+/// The local name used for a peer player whose name the peer does not give
+/// out (Back on Air's friends list is always empty). It carries the peer's
+/// PID, so every such player gets a distinct, stable synthetic identity.
+fn placeholder_name(remote: u32) -> String {
+    format!("Player {remote}")
 }
 
 /// A friends list: the count, then for each the PID, name, relationship,

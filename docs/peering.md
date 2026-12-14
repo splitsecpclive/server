@@ -1,9 +1,9 @@
-# Peering with Revised (issue #6): what exists
+# Peering with Revised and Back on Air: what exists
 
 The design and the reasons are in `docs/peering-plan.md`. This file is what has
 been built and what was seen against the real thing. Verified means seen
-against live Revised (`live.splitsecond.dev:31120`) or our own server over
-loopback; assumed is everything else.
+against live Revised (`live.splitsecond.dev:31120`), Back on Air's local
+`rdvd` server, or our own server over loopback; assumed is everything else.
 
 ## Use
 
@@ -20,16 +20,37 @@ password. Peers are independent: each has its own sessions, its own synthetic PI
 own poll backoff (a peer that is down costs the others nothing: polls wait 1.5 s at most and
 back off to 30 s), and the same name on two peers is two players.
 
-### Adding another kind of peer (Back on Air next)
+### Peer differences (Back on Air)
 
-What Revised let us skip and a peer with real accounts will not: shadows sign in with an
-account's password, so a peer like Back on Air needs per-player credentials or a provisioned
-shadow account (the design's "non-Revised peers" risk), and a name that is invalid there needs
-mangling. Those belong as fields on `PeerSpec` (a name policy, a credentials source) consumed
-in `Manager::connect_missing`, not as branches elsewhere. Wire differences (like Revised's
-size flag) go in `peerclient.rs` where the packet is read, and are tolerant: nothing is
-required of a peer that our own server does not also do. Check each new peer first with
-`peer-spike`, which prints exactly what it answers.
+Back on Air has real accounts and always answers the friends list empty. Our
+`PeerClient::sign_in` handles both automatically: when a peer refuses `Login`
+with `ERR_INVALID_USERNAME`, it logs in as `guest` on the same authentication
+connection, creates the account through the guest secure connection with
+`CreateAccount` (the `65000 x MD5` password key, as its game client does), and
+then signs in as the new account. If Back on Air rejects the name (3 to 16
+characters, safe character set, not reserved), `back_on_air_name` gives it a
+deterministic valid form (`Al_F8FFA2`), so the same local player always maps to
+the same account there; a second `CreateAccount` for that form returns
+`ERR_USERNAME_EXISTS` if it already exists. The observer account is
+`SplitSecPCLive`, and secure `CONNECT` tries the wrapped payload first and
+falls back to plain: Back on Air requires wrapped, Revised was only seen with
+plain, and ours accepts both.
+
+Back on Air's per-address limits (about 12 `Login` calls a minute with burst 8,
+30 new connections a minute with burst 12, and 5 account creations an hour
+after a burst of 5) mean a burst of new local players can take several
+sign-in backoff retries (5 s doubling to 120 s) before all their shadows
+appear there.
+
+Because Back on Air's friends list is empty, the manager discovers players
+from public lobby owners, hosts and `GetParticipantsURLs` `PID=` tags. Names
+are only known for our own shadows (mapped back by remote PID to local names);
+everyone else gets the placeholder `Player <pid>`, which keeps their synthetic
+identity distinct and stable.
+
+Wire differences go in `peerclient.rs` where the packet is read or written and
+stay tolerant: nothing is required of a peer that our own server does not also
+do. Check each new peer first with `peer-spike`, which prints what it answers.
 
 `SPLITSECPC_RACE_TUNNEL_PORT` moves the race tunnel's first port from 31200, for a
 second server beside another on one machine.
@@ -43,11 +64,14 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   reassembly, pings, answers to the server's own calls, `Login` → ticket → secure
   `CONNECT` → `Register`). Tested against our `Server` over loopback.
 - `src/peer.rs`: the manager thread. One shadow session per local player per peer, signed in
-  under the player's exact name; presence polled every 2 s through any signed-in shadow
-  (no separate observer: a shadow can ask, and an extra named player would show on the
-  peer); synthetic PIDs from `0x2000_0000`, one stride of `0x0400_0000` per peer, one per
-  (peer, lowercase name) for the whole run; own shadows are filtered out of what is
-  published back. The idle rule holds: with nobody present there are no sockets (tested).
+  under the player's exact name (mangled deterministically where the peer rejects it), plus
+  one unregistered observer per peer (`SplitSecPCLive`) that polls friends lists, public
+  lobbies and `GetParticipantsURLs` every 2 s; players without a usable name from the peer's
+  friends list are named `Player <pid>` from lobby owners/hosts/participants; synthetic PIDs
+  from `0x2000_0000`, one stride of `0x0400_0000` per peer, one per (peer, lowercase name)
+  for the whole run; own shadows are filtered out of what is published back. Replaying a
+  local lobby also sends `Participate` for its shadow owner so the peer's participant list
+  includes the host. The idle rule holds: with nobody present there are no sockets (tested).
 - `src/matchmaking.rs`: the registry of peer players (`peer_players`), `apply_peer_events`
   on the secure server's tick, `Present`/`Gone` hooks on `Register`/`player_gone`, restored
   sign-ins shadowed again after a restart, synthetic entries left out of the saved state,
@@ -89,9 +113,38 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   connected through the tunnel station URLs; the lobby countdown started and the race
   loaded to the grid. Revised's public lobby list and joins work both ways.
 
+## Verified against Back on Air's local rdvd (2026-12-14)
+
+Tested with our server peering to `rdvd_server.py` on loopback, non-tunnelled
+(direct station URLs), with scripted clients on both sides:
+
+- The idle rule holds: before any local player signs in, no account is created
+  on Back on Air and no peer traffic happens; after the last local player
+  leaves, the observer and shadows sign out and polling stops.
+- Observer `SplitSecPCLive` and a local player's shadow (`LocalAnn`) are
+  created automatically on Back on Air; an invalid local name (`Al`) becomes
+  a deterministic valid account (`Al_F8FFA2`); own shadows are not echoed
+  back as remote players.
+- A Back on Air public lobby is mirrored locally with a synthetic owner, the
+  owner's presence appears as `Player <pid>`, and its participants (including
+  a second Back on Air player) appear in the local lobby. A Back on Air private
+  lobby is listed by Back on Air's `FindByType` but not mirrored here.
+- A local player joining the Back on Air lobby sends `Participate` as their
+  shadow; Back on Air's participants list includes the shadow and the local
+  lobby shows the synthetic participants and their URLs.
+- A local public lobby is mirrored to Back on Air; the shadow host is sent
+  `Participate` and `UpdateGathering`; a Back on Air guest joins it, sees the
+  shadow host before itself in the probe list, and appears in our lobby.
+- A local private lobby stays out of `FindByType`/`FindByDescription` on both
+  servers while still reachable by `FindBySingleID` and joinable.
+- Closing a mirrored lobby on either side removes the mirror on the other.
+
 ## Not built yet
 
 Invitations across, the `peer_players` table and its use in match history and the live
 viewer, cross-server blocks, and stand-in driving in AI mode (the current stand-ins are
 parked human stations; replay/host-follow driving is still being worked on once there is
-enough recorded track data).
+enough recorded track data). Back on Air's patched clients tunnel through its own
+relay with virtual `10.254.x.y` station addresses; bridging those virtual stations
+and relay SEND/DELIVER traffic to our race tunnel is not built yet, so only direct
+(non-tunnelled) Back on Air peering has been verified locally.

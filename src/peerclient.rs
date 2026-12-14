@@ -18,9 +18,10 @@ use crate::crypto::{self, derive_key, payload_cipher};
 use crate::prudp::*;
 use crate::rmc::{Reader, Request, Writer};
 use crate::server::{
-    pack, unpack, MAX_FRAGMENT, MAX_MESSAGE, PROTOCOL_AUTHENTICATION, PROTOCOL_SECURE,
-    RESEND_AFTER, RESEND_TRIES, RESULT_OK,
+    pack, unpack, MAX_FRAGMENT, MAX_MESSAGE, PROTOCOL_ACCOUNTS, PROTOCOL_AUTHENTICATION,
+    PROTOCOL_SECURE, RESEND_AFTER, RESEND_TRIES, RESULT_OK,
 };
+use sha2::{Digest, Sha256};
 
 /// The ends our packets name, as in a real game's.
 const SOURCE: u8 = 0x3f;
@@ -109,6 +110,14 @@ impl Link {
     /// link and the body the server answered CONNECT with (after the 4
     /// signature bytes).
     pub fn connect(server: SocketAddr, payload: &[u8]) -> Result<(Self, Vec<u8>), Error> {
+        Self::connect_within(server, payload, HANDSHAKE_TIMEOUT)
+    }
+
+    fn connect_within(
+        server: SocketAddr,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(Self, Vec<u8>), Error> {
         let bind = if server.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -145,7 +154,7 @@ impl Link {
             sequence: 0,
             body: vec![0; 4],
         };
-        let reply = link.handshake(&syn, TYPE_SYN)?;
+        let reply = link.handshake(&syn, TYPE_SYN, timeout)?;
         link.signature = reply
             .body
             .get(..4)
@@ -161,17 +170,17 @@ impl Link {
             body,
             ..syn
         };
-        let reply = link.handshake(&connect, TYPE_CONNECT)?;
+        let reply = link.handshake(&connect, TYPE_CONNECT, timeout)?;
         let rest = reply.body.get(4..).unwrap_or_default().to_vec();
         Ok((link, rest))
     }
 
     /// Sends `packet` until its acknowledgement of `kind` comes.
-    fn handshake(&mut self, packet: &Packet, kind: u8) -> Result<Packet, Error> {
+    fn handshake(&mut self, packet: &Packet, kind: u8, timeout: Duration) -> Result<Packet, Error> {
         let datagram = packet.encode();
         for _ in 0..3 {
             self.socket.send_to(&datagram, self.server)?;
-            let deadline = Instant::now() + HANDSHAKE_TIMEOUT / 3;
+            let deadline = Instant::now() + timeout / 3;
             while Instant::now() < deadline {
                 if let Some(reply) = self.receive_one()? {
                     if reply.kind == kind && reply.flags & FLAG_ACK != 0 {
@@ -526,10 +535,226 @@ fn resolve(address: &str) -> Result<SocketAddr, Error> {
         .ok_or(Error::Malformed("address"))
 }
 
+const ERROR_INVALID_USERNAME: u32 = 0x8003_0064;
+const ERROR_USERNAME_EXISTS: u32 = 0x8003_0066;
+const GUEST_NAME: &str = "guest";
+const GUEST_PASSWORD: &str = "h7fyctiuucf";
+/// Back on Air's reserved account names.
+const BACK_ON_AIR_RESERVED: &[&str] = &[
+    "guest",
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "server",
+    "quazal",
+    "rendezvous",
+    "moderator",
+    "eval",
+    "sandboxprobe",
+    "lobbyadministrator",
+    "backgroundplayer0",
+];
+
+/// Back on Air's account name rules: 3 to 16 ASCII characters from a safe
+/// subset, starting with a letter or digit, not ending in a space, no double
+/// spaces, and not reserved.
+fn back_on_air_valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=16).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'.' | b'-'))
+        && !name.contains("  ")
+        && !BACK_ON_AIR_RESERVED
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// A name valid on Back on Air for `name`. Valid names are kept exactly;
+/// anything else gets a deterministic safe form, so the same local player
+/// always maps to the same account there.
+pub fn back_on_air_name(name: &str) -> String {
+    if back_on_air_valid_name(name) {
+        return name.to_string();
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let suffix = format!(
+        "_{:06X}",
+        u32::from_be_bytes(digest[..4].try_into().unwrap()) & 0xff_ffff
+    );
+    let mut prefix = String::new();
+    let mut last_space = false;
+    for ch in name.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            ch
+        } else if ch == ' ' {
+            ' '
+        } else {
+            '_'
+        };
+        if mapped == ' ' {
+            if prefix.is_empty() || last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        prefix.push(mapped);
+    }
+    let trimmed = prefix.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let mut prefix: String = trimmed.chars().take(16 - suffix.len()).collect();
+    while prefix.ends_with(' ') {
+        prefix.pop();
+    }
+    let candidate = if prefix.is_empty() {
+        format!("Player{suffix}")
+    } else {
+        format!("{prefix}{suffix}")
+    };
+    if back_on_air_valid_name(&candidate) {
+        candidate
+    } else {
+        format!("Player{suffix}")
+    }
+}
+
+struct Login {
+    pid: u32,
+    session_key: [u8; 16],
+    internal: Vec<u8>,
+    secure_url: String,
+}
+
+/// Calls Login on an already connected authentication link.
+fn auth_login(link: &mut Link, name: &str, password: &str) -> Result<Login, Error> {
+    let data = link.call(
+        PROTOCOL_AUTHENTICATION,
+        1,
+        &Writer::default().string(name).0,
+    )?;
+    let mut data = Reader(&data);
+    let result = data.u32().ok_or(Error::Malformed("Login"))?;
+    if result != RESULT_OK {
+        return Err(Error::Refused(result));
+    }
+    let pid = data.u32().ok_or(Error::Malformed("Login"))?;
+    let ticket = data.buffer().ok_or(Error::Malformed("Login ticket"))?;
+    let secure_url = data.string().ok_or(Error::Malformed("Login URL"))?;
+    let ticket = crypto::open(&derive_key(password.as_bytes(), pid), ticket)
+        .ok_or(Error::Malformed("ticket (wrong password?)"))?;
+    let mut ticket = Reader(&ticket);
+    let session_key = ticket.bytes(16).ok_or(Error::Malformed("ticket"))?;
+    let _server_pid = ticket.u32().ok_or(Error::Malformed("ticket"))?;
+    let internal = ticket.buffer().ok_or(Error::Malformed("ticket"))?;
+    Ok(Login {
+        pid,
+        session_key: session_key.try_into().expect("16 bytes"),
+        internal: internal.to_vec(),
+        secure_url,
+    })
+}
+
+/// The secure server address from a Login answer, unless that is not an
+/// address we could reach (a wildcard or loopback written by a server that
+/// does not know its public address).
+fn secure_endpoint(url: &str, auth: SocketAddr) -> Result<SocketAddr, Error> {
+    let mut secure = url_endpoint(url)
+        .and_then(|(host, port)| resolve(&format!("{host}:{port}")).ok())
+        .ok_or(Error::Malformed("secure server URL"))?;
+    if secure.ip().is_unspecified() || secure.ip().is_loopback() && !auth.ip().is_loopback() {
+        secure.set_ip(auth.ip());
+    }
+    Ok(secure)
+}
+
+fn connect_payload(login: &Login) -> Vec<u8> {
+    let challenge = u32::from_le_bytes(crypto::random());
+    let check = Writer::default().u32(login.pid).u32(1).u32(challenge);
+    Writer::default()
+        .buffer(&login.internal)
+        .buffer(&crypto::seal(&login.session_key, &check.0))
+        .0
+}
+
+/// Creates `name` through the guest principal, as Back on Air's game client
+/// does. If Back on Air rejects the name, uses the deterministic valid name
+/// from [`back_on_air_name`] instead and tries that on the same guest
+/// connection. Returns the account name that was created or already existed.
+fn create_account(
+    auth: SocketAddr,
+    guest: &Login,
+    name: &str,
+    password: &str,
+) -> Result<String, Error> {
+    let secure = secure_endpoint(&guest.secure_url, auth)?;
+    let raw = connect_payload(guest);
+    // Back on Air requires the wrapped CONNECT payload; our own server takes
+    // both forms, so use the wrapped form here.
+    let (mut link, _) = Link::connect(secure, &pack(&raw))?;
+    let hash = crypto::password_hash(password.as_bytes());
+    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let parameters = |account: &str| {
+        Writer::default()
+            .string(account)
+            .string(&hash)
+            .u32(0x20)
+            .string("racer@example.com")
+            .0
+    };
+    let result = (|| {
+        let parse_retval =
+            |data: Vec<u8>| Reader(&data).u32().ok_or(Error::Malformed("CreateAccount"));
+        let mut retval = parse_retval(link.call(PROTOCOL_ACCOUNTS, 1, &parameters(name))?)?;
+        let mut account = name.to_string();
+        if retval == ERROR_INVALID_USERNAME {
+            account = back_on_air_name(name);
+            retval = if account == name {
+                ERROR_INVALID_USERNAME
+            } else {
+                parse_retval(link.call(PROTOCOL_ACCOUNTS, 1, &parameters(&account))?)?
+            };
+        }
+        if retval != RESULT_OK && retval != ERROR_USERNAME_EXISTS {
+            return Err(Error::Refused(retval));
+        }
+        Ok(account)
+    })();
+    link.disconnect();
+    result
+}
+
+fn login_or_create(
+    link: &mut Link,
+    auth: SocketAddr,
+    name: &str,
+    password: &str,
+) -> Result<Login, Error> {
+    match auth_login(link, name, password) {
+        Ok(found) => Ok(found),
+        Err(Error::Refused(ERROR_INVALID_USERNAME)) => {
+            // One authentication connection can carry the guest login and
+            // the real one too; Back on Air limits new connections and Login
+            // calls per address, so each one is kept to a minimum.
+            let guest = auth_login(link, GUEST_NAME, GUEST_PASSWORD)?;
+            let account = create_account(auth, &guest, name, password)?;
+            auth_login(link, &account, password)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl PeerClient {
     /// Signs `name` in on the peer at `auth_address` (`host:port`), connects
     /// to its secure server and registers `urls` as our stations. With
     /// `None` it does not register: the session is not a player others see.
+    /// A peer with real accounts (Back on Air) has the missing account
+    /// created first, as its game client does.
     pub fn sign_in(
         auth_address: &str,
         name: &str,
@@ -537,51 +762,23 @@ impl PeerClient {
         urls: Option<&[String]>,
     ) -> Result<Self, Error> {
         let auth = resolve(auth_address)?;
-        let (mut link, _) = Link::connect(auth, &[])?;
-        let data = link.call(
-            PROTOCOL_AUTHENTICATION,
-            1,
-            &Writer::default().string(name).0,
-        )?;
-        link.disconnect();
-        let mut data = Reader(&data);
-        let result = data.u32().ok_or(Error::Malformed("Login"))?;
-        if result != RESULT_OK {
-            return Err(Error::Refused(result));
-        }
-        let pid = data.u32().ok_or(Error::Malformed("Login"))?;
-        let ticket = data.buffer().ok_or(Error::Malformed("Login ticket"))?;
-        let url = data.string().ok_or(Error::Malformed("Login URL"))?;
-        let ticket = crypto::open(&derive_key(password.as_bytes(), pid), ticket)
-            .ok_or(Error::Malformed("ticket (wrong password?)"))?;
-        let mut ticket = Reader(&ticket);
-        let session_key = ticket.bytes(16).ok_or(Error::Malformed("ticket"))?;
-        let _server_pid = ticket.u32().ok_or(Error::Malformed("ticket"))?;
-        let internal = ticket.buffer().ok_or(Error::Malformed("ticket"))?;
-
-        // The secure server is where the Login answer says, unless that is
-        // not an address we could reach (a wildcard or loopback written by
-        // a server that does not know its public address).
-        let mut secure = url_endpoint(&url)
-            .and_then(|(host, port)| resolve(&format!("{host}:{port}")).ok())
-            .ok_or(Error::Malformed("secure server URL"))?;
-        if secure.ip().is_unspecified() || secure.ip().is_loopback() && !auth.ip().is_loopback() {
-            secure.set_ip(auth.ip());
-        }
-
-        let challenge = u32::from_le_bytes(crypto::random());
-        let check = Writer::default().u32(pid).u32(1).u32(challenge);
-        let raw = Writer::default()
-            .buffer(internal)
-            .buffer(&crypto::seal(session_key, &check.0))
-            .0;
+        let (mut auth_link, _) = Link::connect(auth, &[])?;
+        let login = login_or_create(&mut auth_link, auth, name, password);
+        auth_link.disconnect();
+        let login = login?;
+        let pid = login.pid;
+        let secure = secure_endpoint(&login.secure_url, auth)?;
+        let raw = connect_payload(&login);
         // Whether the payload is wrapped like DATA is not known for every
-        // server; ours takes both, so try the plain form and then the wrapped.
-        let (mut link, _) = match Link::connect(secure, &raw) {
-            Ok(connected) => connected,
-            Err(Error::Timeout(_)) => Link::connect(secure, &pack(&raw))?,
-            Err(error) => return Err(error),
-        };
+        // server; Back on Air and our own server take the wrapped form (ours
+        // takes the plain form too), while Revised was only seen accepting
+        // the plain form. Try wrapped briefly, then plain.
+        let (mut link, _) =
+            match Link::connect_within(secure, &pack(&raw), Duration::from_millis(900)) {
+                Ok(connected) => connected,
+                Err(Error::Timeout(_)) => Link::connect(secure, &raw)?,
+                Err(error) => return Err(error),
+            };
         let mut public_url = String::new();
         if let Some(urls) = urls {
             let mut parameters = Writer::default().u32(urls.len() as u32);
@@ -806,5 +1003,21 @@ mod tests {
             Some(("203.0.113.5".to_string(), 31121))
         );
         assert_eq!(url_endpoint("nonsense"), None);
+    }
+
+    #[test]
+    fn back_on_air_names_are_kept_or_deterministically_mangled() {
+        assert_eq!(back_on_air_name("SplitSecPCLive"), "SplitSecPCLive");
+        assert!(back_on_air_valid_name("Fox"));
+        for name in ["Al", "guest", "bad!name", "", " a", "x".repeat(40).as_str()] {
+            let mangled = back_on_air_name(name);
+            assert!(
+                back_on_air_valid_name(&mangled),
+                "{name:?} -> {mangled:?} should be valid"
+            );
+            assert_eq!(mangled, back_on_air_name(name), "stable for {name:?}");
+        }
+        assert_ne!(back_on_air_name("Al"), back_on_air_name("Bo"));
+        assert_ne!(back_on_air_name("guest"), "guest");
     }
 }

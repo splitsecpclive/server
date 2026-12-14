@@ -1041,11 +1041,14 @@ impl Matchmaking {
                 });
             }
         }
-        if self.race_tunnel.is_some() {
+        let mut pairs: Vec<(u32, String)> = Vec::new();
+        if let Some(tunnel) = self.race_tunnel.as_ref() {
             // The targets are our ports, one per (target, caller) pair, so
-            // each target is given the caller's URL meant for them.
-            let ip = self.race_tunnel.as_ref()?.ip().to_string();
-            let mut pairs: Vec<(u32, String)> = Vec::new();
+            // each target is given the caller's URL meant for them. A call
+            // may also name stations reached directly (a peer's virtual
+            // address, for example), so these pairs are combined with the
+            // endpoint matches below rather than replacing them.
+            let ip = tunnel.ip().to_string();
             for url in targets {
                 let Some((address, port)) = endpoint(url) else {
                     continue;
@@ -1065,26 +1068,31 @@ impl Matchmaking {
                 };
                 pairs.push((target, own));
             }
-            if !pairs.is_empty() {
-                return Some(pairs);
+        }
+        if let Some(own) = self
+            .stations
+            .get(&pid)
+            .and_then(|urls| urls.first())
+            .map(|url| tag_url(url, pid))
+        {
+            let wanted: Vec<_> = targets.iter().filter_map(|url| endpoint(url)).collect();
+            for (&other, urls) in &self.stations {
+                if other == pid
+                    || is_peer_pid(other)
+                    || pairs.iter().any(|&(target, _)| target == other)
+                {
+                    continue;
+                }
+                if urls
+                    .iter()
+                    .filter_map(|url| endpoint(url))
+                    .any(|e| wanted.contains(&e))
+                {
+                    pairs.push((other, own.clone()));
+                }
             }
         }
-        let own = tag_url(self.stations.get(&pid)?.first()?, pid);
-        let wanted: Vec<_> = targets.iter().filter_map(|url| endpoint(url)).collect();
-        let found: Vec<(u32, String)> = self
-            .stations
-            .iter()
-            .filter(|&(&other, urls)| {
-                other != pid
-                    && !is_peer_pid(other)
-                    && urls
-                        .iter()
-                        .filter_map(|url| endpoint(url))
-                        .any(|e| wanted.contains(&e))
-            })
-            .map(|(&other, _)| (other, own.clone()))
-            .collect();
-        Some(found)
+        Some(pairs)
     }
 
     /// What `viewer` is told about where `target` is.
@@ -2010,12 +2018,13 @@ impl Matchmaking {
                     })
                     .0
             }
-            // FindByType
+            // FindByType: the public lobby search. Private rooms are only
+            // reachable by their single ID (or an invitation), never listed.
             17 => {
                 let kind = reader.string()?;
                 let (offset, size) = (reader.u32()?, reader.u32()?);
                 self.list(offset, size, |g| {
-                    g.kind == kind && self.same_pool(pid, g.owner)
+                    g.kind == kind && g.is_public() == Some(true) && self.same_pool(pid, g.owner)
                 })
             }
             // FindByDescription
@@ -2023,7 +2032,9 @@ impl Matchmaking {
                 let text = reader.string()?;
                 let (offset, size) = (reader.u32()?, reader.u32()?);
                 self.list(offset, size, |g| {
-                    g.description == text && self.same_pool(pid, g.owner)
+                    g.description == text
+                        && g.is_public() == Some(true)
+                        && self.same_pool(pid, g.owner)
                 })
             }
             // FindBySingleID
@@ -2409,6 +2420,76 @@ mod tests {
         lobby.player_gone(1000);
         assert_eq!(lobby.call(1001, 11, &id), Some(Err(ERROR_INVALID_GID)));
         assert_eq!(lobby.call(1001, 1, &[1, 2]), None);
+    }
+
+    #[test]
+    fn private_lobbies_stay_out_of_public_search_but_can_be_joined_by_id() {
+        let mut lobby = Matchmaking::default();
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.gatherings.insert(2, gathering(2, 0, 2, &[1000]));
+        lobby.last_id = 2;
+
+        let by_type = Writer::default().string("ATVGameSession").u32(0).u32(20);
+        let found = lobby.call(1001, 17, &by_type.0).unwrap().unwrap();
+        let ids: Vec<u32> = read_gatherings(&found)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ids, [1]);
+
+        let by_description = Writer::default().string("test").u32(0).u32(20);
+        let found = lobby.call(1001, 18, &by_description.0).unwrap().unwrap();
+        let ids: Vec<u32> = read_gatherings(&found)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ids, [1]);
+
+        // The private room is still reachable by its single ID and joinable.
+        let single = lobby.call(1001, 21, &2u32.to_le_bytes()).unwrap().unwrap();
+        let mut r = Reader(&single);
+        assert_eq!(r.u8(), Some(1));
+        assert_eq!(Gathering::read(&mut r).unwrap().id, 2);
+        let join = Writer::default().u32(2).string("").0;
+        assert_eq!(lobby.call(1001, 11, &join), Some(Ok(vec![1])));
+        assert!(lobby.gatherings[&2].participants.contains(&1001));
+    }
+
+    #[test]
+    fn a_probe_combines_tunnel_targets_and_direct_station_targets() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let tunnel_ip = Ipv4Addr::LOCALHOST;
+        let mut tunnel = crate::racetunnel::RaceTunnel::new(tunnel_ip, 41750);
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_peers(&[(1024, "Stand-in".into())]);
+        let host_url = "prudp:/address=10.254.1.5;port=9103;sid=15";
+        let caller_url = "prudp:/address=192.0.2.77;port=9103;sid=15";
+        lobby.register_stations(1000, vec![host_url.into()]);
+        lobby.register_stations(1002, vec![caller_url.into()]);
+        lobby.register_stations(
+            1024,
+            vec!["prudp:/address=192.0.2.88;port=9103;sid=15".into()],
+        );
+        tunnel.set_player(1002, SocketAddr::from(([127, 0, 0, 1], 40000)));
+        tunnel.set_player(1000, SocketAddr::from(([127, 0, 0, 1], 40001)));
+        tunnel.enable_fake_station(1024, "Stand-in");
+        let port = tunnel.port(1002, 1024).unwrap();
+        lobby.race_tunnel = Some(Box::new(tunnel));
+
+        let targets = vec![
+            format!("prudp:/address={tunnel_ip};port={port};sid=15"),
+            host_url.into(),
+        ];
+        let pairs = lobby.probe(1002, &targets).unwrap();
+        let by_pid: HashMap<u32, String> = pairs.into_iter().collect();
+        assert_eq!(by_pid.len(), 2, "both target stations must be asked");
+        assert!(by_pid.contains_key(&1024));
+        assert!(by_pid.contains_key(&1000));
+        assert!(by_pid[&1000].starts_with("prudp:/address=192.0.2.77;port=9103;sid=15"));
     }
 
     #[test]

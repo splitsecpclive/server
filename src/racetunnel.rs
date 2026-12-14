@@ -280,13 +280,19 @@ impl ReplayFile {
         datagram: &[u8],
     ) -> io::Result<()> {
         let time = now.duration_since(started).as_millis() as u32;
-        let length = u16::try_from(datagram.len()).unwrap_or(u16::MAX);
+        // Station announcements travel inside the race traffic and carry
+        // players' addresses (LAN addresses too, when the game does not use
+        // its tunnel). The recording is a private archive, but it must not
+        // keep those addresses: redact them before writing, rebuilding the
+        // checksums so the datagrams still parse.
+        let sanitized = sanitize_replay_datagram(datagram);
+        let length = u16::try_from(sanitized.len()).unwrap_or(u16::MAX);
         let mut header = [0u8; 10];
         header[..4].copy_from_slice(&time.to_le_bytes());
         header[4..8].copy_from_slice(&sender.to_le_bytes());
         header[8..].copy_from_slice(&length.to_le_bytes());
         self.write(&header)?;
-        self.write(&datagram[..usize::from(length)])?;
+        self.write(&sanitized[..usize::from(length)])?;
         // Put each packet on disk as it arrives. A match only ends when the
         // game leaves the lobby, so without this a crash, a hung match or a
         // long rematch can lose a whole recording that looked like it was
@@ -299,6 +305,185 @@ impl ReplayFile {
         let hash: [u8; 32] = self.hasher.finalize().into();
         Ok((self.name, self.bytes, hash))
     }
+}
+
+/// Redacts the value of every `address=` field in `data` (station URLs),
+/// keeping its length so the message framing stays valid.
+fn redact_address_values(data: &[u8]) -> Vec<u8> {
+    const NEEDLE: &[u8] = b"address=";
+    let mut out = data.to_vec();
+    let mut cursor = 0;
+    while let Some(found) = out[cursor..]
+        .windows(NEEDLE.len())
+        .position(|window| window == NEEDLE)
+    {
+        let start = cursor + found + NEEDLE.len();
+        let mut end = start;
+        while end < out.len()
+            && (out[end].is_ascii_alphanumeric() || matches!(out[end], b'.' | b'-' | b'_' | b':'))
+        {
+            out[end] = b'x';
+            end += 1;
+        }
+        cursor = end.max(start);
+    }
+    out
+}
+
+/// Redacts any dotted-quad IPv4 literal left in `data`, keeping the length.
+fn redact_ipv4_literals(data: &mut [u8]) {
+    let mut at = 0;
+    while at < data.len() {
+        if !data[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < data.len() && (data[end].is_ascii_digit() || data[end] == b'.') {
+            end += 1;
+        }
+        if std::str::from_utf8(&data[at..end])
+            .ok()
+            .and_then(|text| text.parse::<Ipv4Addr>().ok())
+            .is_some()
+        {
+            data[at..end].fill(b'x');
+        }
+        at = end;
+    }
+}
+
+fn sanitize_payload(payload: &[u8]) -> Vec<u8> {
+    let mut out = redact_address_values(payload);
+    redact_ipv4_literals(&mut out);
+    out
+}
+
+/// Redacts addresses in one NetZ payload and rebuilds its size and checksum.
+/// `None` when the payload is not whole NetZ framing.
+fn sanitize_netz(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 6 {
+        return None;
+    }
+    if u32::from_le_bytes(payload[..4].try_into().ok()?) as usize + 5 != payload.len() {
+        return None;
+    }
+    if crate::prudp::checksum_with(0, &payload[..payload.len() - 1]) != payload[payload.len() - 1] {
+        return None;
+    }
+    let body = if payload[4] == 0x0f {
+        let mut messages: Vec<Vec<u8>> = Vec::new();
+        let mut at = 5;
+        loop {
+            if at + 4 > payload.len() - 1 {
+                return None;
+            }
+            let len = u32::from_le_bytes(payload[at..at + 4].try_into().ok()?) as usize;
+            at += 4;
+            if len == 0 {
+                break;
+            }
+            if at + len > payload.len() - 1 {
+                return None;
+            }
+            messages.push(sanitize_payload(&payload[at..at + len]));
+            at += len;
+        }
+        if at != payload.len() - 1 {
+            return None;
+        }
+        let mut rebuilt = Vec::new();
+        for message in &messages {
+            rebuilt.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            rebuilt.extend_from_slice(message);
+        }
+        rebuilt.extend_from_slice(&0u32.to_le_bytes());
+        rebuilt
+    } else {
+        sanitize_payload(&payload[5..payload.len() - 1])
+    };
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
+    out.push(payload[4]);
+    out.extend_from_slice(&body);
+    let sum = crate::prudp::checksum_with(0, &out);
+    out.push(sum);
+    Some(out)
+}
+
+/// Rebuilds one datagram with the addresses in its DATA payloads redacted.
+/// `None` when the datagram is not whole PRUDP framing.
+fn sanitize_packets(datagram: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(datagram.len() + 16);
+    let mut at = 0;
+    while at < datagram.len() {
+        if at + 11 > datagram.len() || datagram[at] != 0x11 || datagram[at + 1] != 0x11 {
+            return None;
+        }
+        let kind = datagram[at + 2] & 0x7;
+        let flags = datagram[at + 2] >> 3;
+        let mut head = at + 10;
+        if kind == crate::prudp::TYPE_SYN || kind == crate::prudp::TYPE_CONNECT {
+            head += 4;
+        } else if kind == crate::prudp::TYPE_DATA {
+            head += 1;
+        }
+        let fragment = if kind == crate::prudp::TYPE_DATA {
+            datagram[head - 1]
+        } else {
+            0
+        };
+        let (size, sized) = if flags & 0x8 != 0 {
+            if head + 2 > datagram.len() {
+                return None;
+            }
+            (
+                usize::from(u16::from_le_bytes(
+                    datagram[head..head + 2].try_into().ok()?,
+                )),
+                true,
+            )
+        } else {
+            (datagram.len().checked_sub(head + 1)?, false)
+        };
+        if sized {
+            head += 2;
+        }
+        if head + size + 1 > datagram.len() {
+            return None;
+        }
+        if crate::prudp::checksum_with(0, &datagram[at..head + size]) != datagram[head + size] {
+            return None;
+        }
+        let payload = &datagram[head..head + size];
+        let new_payload = if kind == crate::prudp::TYPE_DATA {
+            if fragment == 0 {
+                sanitize_netz(payload).unwrap_or_else(|| sanitize_payload(payload))
+            } else {
+                sanitize_payload(payload)
+            }
+        } else {
+            payload.to_vec()
+        };
+        let start = out.len();
+        if sized {
+            out.extend_from_slice(&datagram[at..head - 2]);
+            out.extend_from_slice(&(new_payload.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&datagram[at..head]);
+        }
+        out.extend_from_slice(&new_payload);
+        let sum = crate::prudp::checksum_with(0, &out[start..]);
+        out.push(sum);
+        at = head + size + 1;
+    }
+    (at == datagram.len()).then_some(out)
+}
+
+/// Sanitizes a datagram before it is kept in a replay file: no station URL
+/// address survives. An unparseable datagram is still redacted as raw bytes.
+fn sanitize_replay_datagram(datagram: &[u8]) -> Vec<u8> {
+    sanitize_packets(datagram).unwrap_or_else(|| sanitize_payload(datagram))
 }
 
 /// One change the tunnel found that the database should know about.
@@ -2514,6 +2699,54 @@ mod tests {
         assert_eq!(replay_bytes(&dir), 123);
         assert_eq!(replay_bytes(&dir.join("missing")), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_files_redact_station_addresses_and_keep_framing_valid() {
+        let dir = std::env::temp_dir().join(format!("ssr-replay-redact-{}", std::process::id()));
+        let mut file = ReplayFile::create(&dir, mid(7), &[1, 2]).unwrap();
+        let setup = [0x02, 0x05, 0x00, 0x00, 0x06, 0x01, 0x20, 0, 4];
+        let station = b"prudp:/address=192.168.1.50;port=9103;PID=1;RVCID=1";
+        let mut netz = bundle(&[&setup, station]);
+        let sum = crate::prudp::checksum_with(0, &netz[..netz.len() - 1]);
+        *netz.last_mut().unwrap() = sum;
+        let datagram = packet(&netz);
+        assert!(datagram
+            .windows(b"192.168.1.50".len())
+            .any(|w| w == b"192.168.1.50"));
+        let now = Instant::now();
+        file.packet(now, now, 1, &datagram).unwrap();
+        let (name, _, _) = file.finish().unwrap();
+        let data = std::fs::read(dir.join(&name)).unwrap();
+        assert!(!data
+            .windows(b"192.168.1.50".len())
+            .any(|w| w == b"192.168.1.50"));
+        assert!(data
+            .windows(b"address=xxxxxxxxxxxx;port=9103".len())
+            .any(|w| w == b"address=xxxxxxxxxxxx;port=9103"));
+
+        // Header: magic 8 + version 4 + UUID 16 + count 4 + two PIDs 8.
+        let mut at = 8 + 4 + 16 + 4 + 8;
+        at += 8; // time and sender
+        let length = usize::from(u16::from_le_bytes(data[at..at + 2].try_into().unwrap()));
+        at += 2;
+        let recorded = &data[at..at + length];
+        assert_eq!(
+            crate::raceprotocol::match_info(recorded).setup,
+            Some((0, 4))
+        );
+        // The PRUDP packet and its NetZ payload still checksum correctly.
+        assert_eq!(
+            crate::prudp::checksum_with(0, &recorded[..recorded.len() - 1]),
+            recorded[recorded.len() - 1]
+        );
+        let plen = usize::from(u16::from_le_bytes(recorded[11..13].try_into().unwrap()));
+        let netz = &recorded[13..13 + plen];
+        assert_eq!(
+            crate::prudp::checksum_with(0, &netz[..netz.len() - 1]),
+            netz[netz.len() - 1]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
