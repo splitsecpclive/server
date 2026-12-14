@@ -67,6 +67,11 @@ struct Table {
     ports: HashMap<(u32, u32), Port>,
     /// Where each player's connection to the secure server comes from.
     players: HashMap<u32, SocketAddr>,
+    /// Players of a peer server (`SPLITSECPC_PEERS`), by synthetic PID: no
+    /// connection of ours, only the addresses their station URLs name. A
+    /// stand-in's port is opened to one of these so the peer's game can
+    /// reach the stand-in station.
+    remote_players: HashMap<u32, Vec<SocketAddr>>,
     inspector: Inspector,
     anomalies: u64,
     /// For protocol work: every datagram, as `sender length hex`.
@@ -1101,12 +1106,47 @@ impl RaceTunnel {
     pub fn forget(&mut self, pid: u32) {
         let mut table = self.table.lock().expect("tunnel lock");
         table.players.remove(&pid);
+        table.remote_players.remove(&pid);
         table.active.remove(&pid);
         // Each port's thread then closes it.
         table.ports.retain(|key, _| key.0 != pid && key.1 != pid);
         for fake in table.fakes.values_mut() {
             fake.forget_peer(pid);
         }
+    }
+
+    /// Tells the tunnel about a peer server's player (`SPLITSECPC_PEERS`)
+    /// and where its station URLs say its game is, so that a stand-in
+    /// station can be opened to it.
+    pub fn add_peer_player(&mut self, pid: u32, urls: &[String]) {
+        let mut table = self.table.lock().expect("tunnel lock");
+        let addresses: Vec<SocketAddr> = urls.iter().filter_map(|url| url_address(url)).collect();
+        if table
+            .remote_players
+            .get(&pid)
+            .is_some_and(|old| *old != addresses)
+        {
+            // The game moved to another UDP port (or another lobby on the
+            // same account): forget where the old socket sent from, so the
+            // next datagram goes to the freshly registered station URL.
+            for (key, port) in table.ports.iter_mut() {
+                if key.0 == pid || key.1 == pid {
+                    port.seen = None;
+                }
+            }
+        }
+        table.remote_players.insert(pid, addresses);
+    }
+
+    /// The station URL on which a peer server's game (`viewer`) reaches the
+    /// stand-in station `target`: a tunnel port the stand-in answers, the
+    /// address its shadow registers on the peer.
+    pub fn peer_station(&mut self, viewer: u32, target: u32) -> io::Result<String> {
+        let port = self.port(viewer, target)?;
+        Ok(format!(
+            "prudp:/address={};port={port};sid=15;type=3",
+            self.ip
+        ))
     }
 
     /// Ends every match still in progress, so a graceful stop flushes its
@@ -1183,12 +1223,22 @@ impl RaceTunnel {
             // A stand-in's peer may be another stand-in in the same room:
             // there is no socket behind it, so any address will do (its
             // traffic is delivered in this process).
-            let addr = table.players.get(&real).copied().or_else(|| {
-                table
-                    .fakes
-                    .contains_key(&real)
-                    .then_some(SocketAddr::from(([0, 0, 0, 0], 0)))
-            });
+            let addr = table
+                .players
+                .get(&real)
+                .copied()
+                .or_else(|| {
+                    table
+                        .remote_players
+                        .get(&real)
+                        .and_then(|addresses| addresses.first().copied())
+                })
+                .or_else(|| {
+                    table
+                        .fakes
+                        .contains_key(&real)
+                        .then_some(SocketAddr::from(([0, 0, 0, 0], 0)))
+                });
             let url = table
                 .ports
                 .get(&(real, fake_pid))
@@ -1221,7 +1271,11 @@ impl RaceTunnel {
         if let Some(port) = table.ports.get(&(viewer, target)) {
             return Ok(port.number);
         }
-        let known = |pid: u32| table.players.contains_key(&pid) || table.fakes.contains_key(&pid);
+        let known = |pid: u32| {
+            table.players.contains_key(&pid)
+                || table.fakes.contains_key(&pid)
+                || table.remote_players.contains_key(&pid)
+        };
         if !known(viewer) || !known(target) {
             return Err(io::Error::other("a player is not signed in"));
         }
@@ -1281,6 +1335,14 @@ impl RaceTunnel {
     }
 
     /// The stand-in stations it answers for (account PIDs).
+    /// The peer servers' players the tunnel currently knows.
+    pub fn remote_players(&self) -> Vec<u32> {
+        let table = self.table.lock().expect("tunnel lock");
+        let mut pids: Vec<u32> = table.remote_players.keys().copied().collect();
+        pids.sort_unstable();
+        pids
+    }
+
     pub fn fakes(&self) -> Vec<u32> {
         let table = self.table.lock().expect("tunnel lock");
         let mut fakes: Vec<u32> = table.fakes.keys().copied().collect();
@@ -1326,6 +1388,12 @@ pub trait RaceTunnels: Send {
     /// three or more stations has. Stand-ins no longer listed have
     /// their sessions dropped.
     fn set_standin_peers(&mut self, _present: &[u32]) {}
+    /// A peer server's player and where its station URLs say its game is.
+    fn add_peer_player(&mut self, _pid: u32, _urls: &[String]) {}
+    /// The station URL on which a peer server's game reaches a stand-in.
+    fn peer_station(&mut self, _viewer: u32, _target: u32) -> io::Result<String> {
+        Err(io::Error::other("this tunnel has no peer stations"))
+    }
     fn end_match(&mut self, session: Uuid);
     /// Ports in use, when this process can count them.
     fn ports(&self) -> Option<usize>;
@@ -1370,6 +1438,12 @@ impl RaceTunnels for RaceTunnel {
     }
     fn set_standin_peers(&mut self, present: &[u32]) {
         RaceTunnel::set_standin_peers(self, present);
+    }
+    fn add_peer_player(&mut self, pid: u32, urls: &[String]) {
+        RaceTunnel::add_peer_player(self, pid, urls);
+    }
+    fn peer_station(&mut self, viewer: u32, target: u32) -> io::Result<String> {
+        RaceTunnel::peer_station(self, viewer, target)
     }
     fn end_match(&mut self, session: Uuid) {
         RaceTunnel::end_match(self, session);
@@ -1436,6 +1510,12 @@ fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation
                 let peer = own.and_then(|port| port.seen);
                 peer.or_else(|| back.and_then(|port| port.seen))
                     .or_else(|| table.players.get(&dest).copied())
+                    .or_else(|| {
+                        table
+                            .remote_players
+                            .get(&dest)
+                            .and_then(|a| a.first().copied())
+                    })
             }) else {
                 log_debug!(
                     "Stand-in: no tunnel port to PID {dest}; dropping {} bytes",
@@ -1481,7 +1561,11 @@ fn ensure_pair_port(
     if let Some(port) = table.ports.get(&(viewer, target)) {
         return Some(port.number);
     }
-    let known = |pid: u32| table.players.contains_key(&pid) || table.fakes.contains_key(&pid);
+    let known = |pid: u32| {
+        table.players.contains_key(&pid)
+            || table.fakes.contains_key(&pid)
+            || table.remote_players.contains_key(&pid)
+    };
     if !known(viewer) || !known(target) {
         return None;
     }
@@ -1704,6 +1788,18 @@ fn rewrite_local_direct(
     Some(out)
 }
 
+/// The address a `prudp:` station URL names, if it is a numeric IPv4 one.
+fn url_address(url: &str) -> Option<SocketAddr> {
+    let field = |name: &str| {
+        url.split([':', ';'])
+            .find_map(|part| part.strip_prefix(name))
+            .map(|value| value.trim_start_matches('/'))
+    };
+    let address: Ipv4Addr = field("/address=")?.parse().ok()?;
+    let port: u16 = field("port=")?.parse().ok()?;
+    Some(SocketAddr::from((address, port)))
+}
+
 fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number: u16) {
     let (viewer, target) = key;
     let mut buffer = [0; 65535];
@@ -1747,7 +1843,15 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         // from the real peer it initiated a session to; its signed-in
         // address check does not apply (no such connection exists).
         let from_fake_port = table.fakes.contains_key(&viewer);
-        if !from_fake_port && table.players.get(&viewer).map(SocketAddr::ip) != Some(from.ip()) {
+        // A peer player has no signed-in connection of ours: its port is the
+        // station address it was given, so anyone may reach it (the game
+        // sends from its station socket, which need not be the address the
+        // lobby listed). The stand-in validates the protocol itself.
+        let remote_viewer = table.remote_players.contains_key(&viewer);
+        if !from_fake_port
+            && !remote_viewer
+            && table.players.get(&viewer).map(SocketAddr::ip) != Some(from.ip())
+        {
             metrics::dropped("reason=\"unknown_source\"");
             continue;
         }
@@ -1763,7 +1867,9 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         port.seen = Some(from);
         port.packets += 1;
         let packets = port.packets;
-        if !table.fakes.contains_key(&viewer) {
+        // Match recording and anomaly checks cover our own players only: a
+        // peer's player is not in a match of ours.
+        if !table.fakes.contains_key(&viewer) && !table.remote_players.contains_key(&viewer) {
             table.watch(viewer, &buffer[..length], now);
         }
         // Stand-in clock tap: let each stand-in station learn the
@@ -1808,7 +1914,12 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         let rewritten =
             rewrite_local_direct(&buffer[..length], &mut table, &shared, viewer, target);
         let outgoing: &[u8] = rewritten.as_deref().unwrap_or(&buffer[..length]);
-        let fallback = table.players.get(&target).copied();
+        let fallback = table.players.get(&target).copied().or_else(|| {
+            table
+                .remote_players
+                .get(&target)
+                .and_then(|a| a.first().copied())
+        });
         let back = table.ports.get(&(target, viewer));
         let Some((back, destination)) = back.and_then(|b| Some((b, b.seen.or(fallback)?))) else {
             metrics::dropped("reason=\"no_destination\"");
@@ -2502,5 +2613,50 @@ mod tests {
         // Closed by its thread, the port can be had again.
         thread::sleep(CHECK * 3);
         UdpSocket::bind(("0.0.0.0", to_b)).unwrap();
+    }
+
+    #[test]
+    fn a_peer_station_port_is_answered_by_the_stand_in() {
+        // A peer server's player (synthetic PID, station URL) reaches a
+        // stand-in on a port the tunnel opens for it, and the stand-in
+        // answers there as a station of its own.
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41500);
+        tunnel.enable_fake_station(1024, "Stand-in");
+        let remote = 0x2000_0001;
+        tunnel.add_peer_player(
+            remote,
+            &["prudp:/address=127.0.0.1;port=9103;sid=15;type=3".to_string()],
+        );
+        let url = tunnel.peer_station(remote, 1024).unwrap();
+        assert!(url.starts_with("prudp:/address=127.0.0.1;port="), "{url}");
+        let port: u16 = url
+            .split([';', '='])
+            .skip_while(|part| *part != "port")
+            .nth(1)
+            .and_then(|port| port.parse().ok())
+            .expect("port in the URL");
+
+        // A 24-byte NAT probe, as the game sends one (see fakestation).
+        let mut probe = vec![
+            0x51, 0x51, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        probe.push(crate::prudp::checksum_with(0, &probe));
+        socket.send_to(&probe, ("127.0.0.1", port)).unwrap();
+        let mut buffer = [0; 64];
+        let (length, from) = socket.recv_from(&mut buffer).expect("the stand-in answers");
+        assert_eq!(from.port(), port);
+        assert_eq!(length, 24, "the probe answer: {:?}", &buffer[..length]);
+        assert_eq!(buffer[10], 1, "the answer's direction byte");
+        assert_eq!(
+            u16::from_le_bytes([buffer[11], buffer[12]]),
+            (1024 & 0xFFFF) as u16
+        );
+
+        tunnel.forget(remote);
+        assert!(tunnel.remote_players().is_empty());
     }
 }

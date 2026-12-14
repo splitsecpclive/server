@@ -772,17 +772,34 @@ impl Matchmaking {
     }
 
     /// A participant as the manager needs them: a stand-in stands where its
-    /// lobby's host does, as it does for the games.
-    fn local_player(&self, pid: u32, lobby: &Gathering) -> Option<peer::LocalPlayer> {
+    /// lobby's host does, as it does for the games. In a peer's lobby, a
+    /// stand-in gets its own tunnel station URL, which its shadow registers
+    /// on the peer so that the peer's game can reach the station.
+    fn local_player(&mut self, pid: u32, lobby: &Gathering) -> Option<peer::LocalPlayer> {
         if is_peer_pid(pid) || self.tunnelled.contains_key(&pid) {
             return None;
         }
-        let standin = self.standins.iter().find(|s| s.pid == pid);
-        let name = match standin {
-            Some(standin) => self.names.get(&pid).unwrap_or(&standin.name).clone(),
+        let standin = self
+            .standins
+            .iter()
+            .find(|s| s.pid == pid)
+            .map(|s| s.name.clone());
+        let name = match &standin {
+            Some(standin) => self.names.get(&pid).unwrap_or(standin).clone(),
             None => self.names.get(&pid)?.clone(),
         };
-        let urls = match standin {
+        let urls = match &standin {
+            Some(_) if is_peer_gid(lobby.id) => {
+                // The peer's host is where the station must be reachable
+                // from: give the tunnel its addresses, then ask for the
+                // station URL that reaches the stand-in from it.
+                let host = lobby.host;
+                let host_urls = self.stations.get(&host)?.clone();
+                let tunnel = self.race_tunnel.as_mut()?;
+                tunnel.add_peer_player(host, &host_urls);
+                let url = tunnel.peer_station(host, pid).ok()?;
+                vec![tag_url(&url, pid)]
+            }
             Some(_) => self.stations.get(&lobby.host)?.clone(),
             None => self.stations.get(&pid)?.clone(),
         };
@@ -792,29 +809,39 @@ impl Matchmaking {
     /// Sends the manager the lobbies to show on the peers and our players in
     /// theirs, if that changed.
     fn push_peer_snapshot(&mut self) {
-        let Some(peering) = &self.peering else {
+        // Cloned, so that building the snapshot may use the tunnel
+        // (mutable) for a stand-in's station URL.
+        let Some(peering) = self.peering.as_ref().map(|peering| peering.intents.clone()) else {
             return;
         };
         let mut snapshot = peer::Snapshot::default();
-        for (&gid, gathering) in &self.gatherings {
-            if is_peer_gid(gid) {
+        // Copied out: `local_player` needs the tunnel (mutable) for a
+        // stand-in's station URL in a peer's lobby.
+        let gatherings: Vec<(u32, Gathering)> = self
+            .gatherings
+            .iter()
+            .map(|(&gid, gathering)| (gid, gathering.clone()))
+            .collect();
+        for (gid, gathering) in &gatherings {
+            if is_peer_gid(*gid) {
                 for &pid in &gathering.participants {
                     if let Some(player) = self.local_player(pid, gathering) {
-                        snapshot.joins.push((player, gid));
+                        snapshot.joins.push((player, *gid));
                     }
                 }
             } else if gathering.kind == "ATVGameSession"
                 && gathering.is_public() == Some(true)
                 && !self.is_standin(gathering.owner)
             {
-                let participants: Vec<peer::LocalPlayer> = gathering
-                    .participants
-                    .iter()
-                    .filter_map(|&pid| self.local_player(pid, gathering))
-                    .collect();
+                let mut participants: Vec<peer::LocalPlayer> = Vec::new();
+                for &pid in &gathering.participants {
+                    if let Some(player) = self.local_player(pid, gathering) {
+                        participants.push(player);
+                    }
+                }
                 if participants.iter().any(|p| p.pid == gathering.owner) {
                     snapshot.lobbies.push(peer::LocalLobby {
-                        gid,
+                        gid: *gid,
                         gathering: gathering.clone(),
                         participants,
                     });
@@ -824,7 +851,7 @@ impl Matchmaking {
         let key = snapshot.key();
         if key != self.peer_sent {
             self.peer_sent = key;
-            let _ = peering.intents.send(peer::Intent::Snapshot(snapshot));
+            let _ = peering.send(peer::Intent::Snapshot(snapshot));
         }
     }
 
@@ -844,6 +871,19 @@ impl Matchmaking {
                 }
                 peer::Event::Probe { pid, url } => self.probes.push((pid, url)),
             }
+        }
+        // Peer-hosted public lobbies top up with our stand-ins the same way
+        // local ones do: a solo host on the peer gets the two stations the
+        // game needs to start. Their shadows then join them to that lobby
+        // on the peer (picked up from the snapshot below).
+        let synthetic: Vec<u32> = self
+            .gatherings
+            .keys()
+            .copied()
+            .filter(|&gid| is_peer_gid(gid))
+            .collect();
+        for gid in synthetic {
+            self.refresh_standin(gid);
         }
         self.push_peer_snapshot();
     }
@@ -1494,9 +1534,13 @@ impl Matchmaking {
             }
             // Give it a real, answering address: the host's own. A synthetic
             // URL here made the game ask the stand-in to probe and, with no
-            // game behind it, the real clients left the lobby.
-            if let Some(urls) = self.stations.get(&host).cloned() {
-                self.stations.insert(standin.pid, urls);
+            // game behind it, the real clients left the lobby. A peer's
+            // lobby has no local host: the stand-in's station URL is made
+            // per peer in `local_player`.
+            if !is_peer_pid(host) {
+                if let Some(urls) = self.stations.get(&host).cloned() {
+                    self.stations.insert(standin.pid, urls);
+                }
             }
             // The game resolves a participant's name through the player list;
             // a PID with no name is not counted as a player.
@@ -1510,7 +1554,9 @@ impl Matchmaking {
             if let Some(tunnel) = &mut self.race_tunnel {
                 tunnel.forget_standin(standin.pid);
             }
-            for other in &real {
+            // Peer players hear about it from their own server when the
+            // stand-in's shadow joins there; only ours need the notice.
+            for other in real.iter().filter(|other| !is_peer_pid(**other)) {
                 self.notify(
                     *other,
                     standin.pid,
@@ -1589,7 +1635,7 @@ impl Matchmaking {
                 .map(|gathering| gathering.participants.clone())
                 .unwrap_or_default();
             for other in others {
-                if !self.is_standin(other) {
+                if !self.is_standin(other) && !is_peer_pid(other) {
                     self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
                 }
             }

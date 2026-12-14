@@ -28,7 +28,10 @@ use crate::racetunnel::{MatchInfo, RaceTunnel, RaceTunnels};
 use crate::rmc::{Reader, Writer};
 use uuid::Uuid;
 
-const GREETING: &[u8] = b"SSTC\x02";
+// Version 3 adds the peer-server uplink frames (15/16) and the snapshot's
+// peer players: a mixed pair would drop the control connection on the first
+// peer lobby, so it refuses at the greeting instead.
+const GREETING: &[u8] = b"SSTC\x03";
 const MAX_FRAME: usize = 1 << 20;
 /// The lobby holds its lock while it asks, so it never waits long.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -59,6 +62,10 @@ const ENABLE_FAKE: u8 = 12;
 const FORGET_STANDIN: u8 = 13;
 /// The stand-in stations now in one lobby: pair them with each other.
 const SET_STANDIN_PEERS: u8 = 14;
+/// A peer server's player and the station URLs its game is reached at.
+const ADD_PEER_PLAYER: u8 = 15;
+/// The station URL on which that player's game reaches a stand-in station.
+const PEER_STATION: u8 = 16;
 
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -127,6 +134,9 @@ struct Snapshot {
     /// The stand-in groups per lobby (the pairing lists last sent), so a
     /// restarted tunnels process pairs them again.
     standin_peers: Vec<Vec<u32>>,
+    /// Peer servers' players whose games reach a stand-in station, by
+    /// synthetic PID, with the station URLs their game is at.
+    peer_players: BTreeMap<u32, Vec<String>>,
 }
 
 impl Snapshot {
@@ -146,6 +156,12 @@ impl Snapshot {
         w = w.u32(self.standin_peers.len() as u32);
         for group in &self.standin_peers {
             w = write_pids(w, group);
+        }
+        w = w.u32(self.peer_players.len() as u32);
+        for (&pid, urls) in &self.peer_players {
+            w = urls
+                .iter()
+                .fold(w.u32(pid).u32(urls.len() as u32), |w, url| w.string(url));
         }
         w
     }
@@ -167,6 +183,12 @@ impl Snapshot {
         }
         for _ in 0..r.u32()? {
             snapshot.standin_peers.push(read_pids(r)?);
+        }
+        for _ in 0..r.u32()? {
+            let pid = r.u32()?;
+            let count = r.u32()?.min(16);
+            let urls = (0..count).map(|_| r.string()).collect::<Option<Vec<_>>>()?;
+            snapshot.peer_players.insert(pid, urls);
         }
         Some(snapshot)
     }
@@ -292,6 +314,7 @@ impl RaceTunnels for RemoteTunnels {
 
     fn forget(&mut self, pid: u32) {
         self.snapshot.players.remove(&pid);
+        self.snapshot.peer_players.remove(&pid);
         self.call(&Writer::default().u8(FORGET).u32(pid).0);
     }
 
@@ -371,6 +394,34 @@ impl RaceTunnels for RemoteTunnels {
         }
         let request = write_pids(Writer::default().u8(SET_STANDIN_PEERS), present);
         self.call(&request.0);
+    }
+
+    fn add_peer_player(&mut self, pid: u32, urls: &[String]) {
+        self.snapshot.peer_players.insert(pid, urls.to_vec());
+        let request = urls
+            .iter()
+            .fold(
+                Writer::default()
+                    .u8(ADD_PEER_PLAYER)
+                    .u32(pid)
+                    .u32(urls.len() as u32),
+                |w, url| w.string(url),
+            )
+            .0;
+        self.call(&request);
+    }
+
+    fn peer_station(&mut self, viewer: u32, target: u32) -> io::Result<String> {
+        let request = Writer::default().u8(PEER_STATION).u32(viewer).u32(target);
+        let answer = self
+            .call(&request.0)
+            .ok_or_else(|| io::Error::other("the tunnels cannot be reached"))?;
+        let mut r = Reader(&answer);
+        match r.u8() {
+            Some(1) => r.string().ok_or_else(invalid),
+            Some(0) => Err(io::Error::other(r.string().unwrap_or_default())),
+            _ => Err(invalid()),
+        }
     }
 
     fn ports(&self) -> Option<usize> {
@@ -616,6 +667,22 @@ fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
             tunnel.set_standin_peers(&present);
             Some(done)
         }
+        ADD_PEER_PLAYER => {
+            let pid = r.u32()?;
+            let count = r.u32()?.min(16);
+            let urls = (0..count).map(|_| r.string()).collect::<Option<Vec<_>>>()?;
+            tunnel.add_peer_player(pid, &urls);
+            Some(done)
+        }
+        PEER_STATION => {
+            let (viewer, target) = (r.u32()?, r.u32()?);
+            let reply = match tunnel.peer_station(viewer, target) {
+                Ok(url) => Writer::default().u8(1).string(&url).0,
+                Err(error) => Writer::default().u8(0).string(&error.to_string()).0,
+            };
+            ports_gauge(tunnel);
+            Some(reply)
+        }
         _ => None,
     }
 }
@@ -672,6 +739,16 @@ fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
     }
     for group in &snapshot.standin_peers {
         tunnel.set_standin_peers(group);
+    }
+    // Peer servers' players: any the lobby no longer lists are forgotten,
+    // the rest (and any new ones) are given their station addresses again.
+    for pid in tunnel.remote_players() {
+        if !snapshot.peer_players.contains_key(&pid) {
+            tunnel.forget(pid);
+        }
+    }
+    for (&pid, urls) in &snapshot.peer_players {
+        tunnel.add_peer_player(pid, urls);
     }
     ports_gauge(tunnel);
     log_info!(

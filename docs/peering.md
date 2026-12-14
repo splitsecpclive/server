@@ -52,6 +52,19 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   on the secure server's tick, `Present`/`Gone` hooks on `Register`/`player_gone`, restored
   sign-ins shadowed again after a restart, synthetic entries left out of the saved state,
   `peer` on the operator snapshot's players (and `status`).
+- Lobbies both ways: public lobbies are mirrored to peers (and theirs mirrored back as
+  synthetic gatherings), local and peer players can join across, `FindByType`/join/leave
+  calls are reconciled on each peer, and probe requests are relayed so NAT traversal works.
+  A leave sends matchmaking method 12 before the shadow's session closes, so the peer's
+  client shows the quit instead of waiting for a timeout.
+- Peer uplink in the race tunnel (`src/racetunnel.rs`, `src/tunnelcontrol.rs`): a peer's
+  public lobby is topped up with our stand-in stations just like a local one. Each stand-in
+  shadow registers a tunnel station URL on the peer, answered by `src/fakestation.rs`; the
+  tunnel knows peer players' station addresses and carries the stand-in's traffic to the
+  peer's game. An observer stays online while stand-ins are hosted even with no local game
+  signed in. Control protocol frames 15 (`ADD_PEER_PLAYER`) and 16 (`PEER_STATION`) and the
+  snapshot's peer players require greeting `SSTC\x03`, so the lobby server and tunnels
+  processes must be deployed on the same image.
 - Capacity: with peering on, the statistics divisor is 8 (7 pair ports + 1 uplink), 7 otherwise.
 
 ## Verified against live Revised (2026-12-14)
@@ -71,10 +84,14 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   player can show for that long after leaving.
 - Empty `FindByType` answers for the three type names tried; the lobby formats are not yet
   seen from Revised.
+- With a local game in a live public lobby, the peer mirror listed it, added our two
+  stand-ins (ARMSTRONG and SMITH) through their shadows on Revised, and their fake stations
+  connected through the tunnel station URLs; the lobby countdown started and the race
+  loaded to the grid. Revised's public lobby list and joins work both ways.
 
 ## Not built yet
 
-Lobby mirroring in both directions, invitations across, the race tunnel's uplinks and
-address retargeting (and the `tunnelcontrol` frames), the `peer_players` table and its use
-in match history and the live viewer, cross-server blocks. Until the tunnel half exists a
-player on one side can see the other in the friends list but cannot race with them.
+Invitations across, the `peer_players` table and its use in match history and the live
+viewer, cross-server blocks, and stand-in driving in AI mode (the current stand-ins are
+parked human stations; replay/host-follow driving is still being worked on once there is
+enough recorded track data).

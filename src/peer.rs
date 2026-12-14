@@ -283,11 +283,13 @@ const MAX_LOBBIES: u32 = 20;
 const RECONCILE_EVERY: Duration = Duration::from_secs(1);
 
 /// Starts the manager thread. It is idle (no sockets) until the first
-/// `Present`.
-pub fn start(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>) -> Handle {
+/// `Present`, unless `hosting` is set: a server with stand-in stations of
+/// its own keeps its observer online so it can place them in the peers'
+/// public lobbies (the stand-ins are players hosted here).
+pub fn start(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>, hosting: bool) -> Handle {
     let (intents, intents_in) = channel();
     let (events_out, events) = channel();
-    let manager = Manager::new(config, accounts, events_out);
+    let manager = Manager::new(config, accounts, hosting, events_out);
     std::thread::Builder::new()
         .name("peering".into())
         .spawn(move || manager.run(intents_in))
@@ -332,6 +334,9 @@ struct Mirror {
 struct Manager {
     config: PeerConfig,
     accounts: Option<Arc<dyn Accounts>>,
+    /// Stand-in stations of ours exist: stay connected to the peers even
+    /// with no real player here, to top their public lobbies up.
+    hosting: bool,
     events: Sender<Event>,
     shadows: BTreeMap<u32, Shadow>,
     /// Per peer, the session that polls: signed in, never registered.
@@ -363,12 +368,18 @@ struct Manager {
 }
 
 impl Manager {
-    fn new(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>, events: Sender<Event>) -> Self {
+    fn new(
+        config: PeerConfig,
+        accounts: Option<Arc<dyn Accounts>>,
+        hosting: bool,
+        events: Sender<Event>,
+    ) -> Self {
         let peers = config.peers.len();
         let (connected_tx, connected_rx) = channel();
         Manager {
             config,
             accounts,
+            hosting,
             events,
             shadows: BTreeMap::new(),
             observers: (0..peers).map(|_| Session::default()).collect(),
@@ -393,16 +404,22 @@ impl Manager {
         self.config.peers.len()
     }
 
+    /// Whether the peers are kept connected: while a real player is here, or
+    /// always when this server hosts stand-in stations of its own.
+    fn active(&self) -> bool {
+        self.hosting || !self.shadows.is_empty()
+    }
+
     fn label(&self, peer: usize) -> &str {
         &self.config.peers[peer].label
     }
 
     fn run(mut self, intents: Receiver<Intent>) {
         loop {
-            let wait = if self.shadows.is_empty() {
-                Duration::from_millis(500)
-            } else {
+            let wait = if self.active() {
                 Duration::from_millis(20)
+            } else {
+                Duration::from_millis(500)
             };
             match intents.recv_timeout(wait) {
                 Ok(intent) => self.intent(intent),
@@ -433,11 +450,14 @@ impl Manager {
         match intent {
             Intent::Present(player) => self.shadow(player, false),
             Intent::Gone { pid } => {
+                // Tell the peers the player quit before the session closes:
+                // a dropped connection alone leaves them listed until the
+                // peer notices the timeout, not as a leave.
+                self.forget_joins(pid);
                 if let Some(mut shadow) = self.shadows.remove(&pid) {
                     shadow.hang_up();
                 }
-                self.forget_joins(pid);
-                if self.shadows.is_empty() {
+                if !self.active() {
                     self.go_idle();
                 }
             }
@@ -461,6 +481,9 @@ impl Manager {
         }
         let sessions = (0..self.peers()).map(|_| Session::default()).collect();
         let pid = player.pid;
+        // Leave its joined lobby on each peer before replacing the old
+        // session (changing the name or stations signs in afresh).
+        self.forget_joins(pid);
         if let Some(mut old) = self.shadows.insert(
             pid,
             Shadow {
@@ -471,10 +494,21 @@ impl Manager {
         ) {
             old.hang_up();
         }
-        self.forget_joins(pid);
     }
 
+    /// Sends a Leave to every peer lobby `pid`'s shadow joined, while its
+    /// session is still up (the peer's client shows a quit from that;
+    /// dropping the connection does not).
     fn forget_joins(&mut self, pid: u32) {
+        let joins: Vec<(usize, u32)> = self
+            .joined
+            .iter()
+            .filter(|&&(_, p, _)| p == pid)
+            .map(|&(peer, _, gid)| (peer, gid))
+            .collect();
+        for (peer, gid) in joins {
+            self.leave(peer, pid, gid);
+        }
         self.joined.retain(|&(_, p, _)| p != pid);
     }
 
@@ -517,10 +551,12 @@ impl Manager {
             self.next_reconcile = now + RECONCILE_EVERY;
             self.reconcile();
         }
-        for peer in 0..self.peers() {
-            if now >= self.next_poll[peer] && !self.shadows.is_empty() {
-                self.next_poll[peer] = now + PRESENCE_EVERY;
-                self.poll(peer, now);
+        if self.active() {
+            for peer in 0..self.peers() {
+                if now >= self.next_poll[peer] {
+                    self.next_poll[peer] = now + PRESENCE_EVERY;
+                    self.poll(peer, now);
+                }
             }
         }
     }
@@ -624,7 +660,7 @@ impl Manager {
                 }
             }
         }
-        if !self.shadows.is_empty() {
+        if self.active() {
             for (peer, session) in self.observers.iter().enumerate() {
                 if session.client.is_none()
                     && !session.connecting
@@ -898,7 +934,7 @@ impl Manager {
     /// Brings the peers in line with `want`: our public lobbies shown there,
     /// their players in them, and our players inside theirs.
     fn reconcile(&mut self) {
-        if self.shadows.is_empty() {
+        if !self.active() {
             return;
         }
         let want = self.want.clone();
@@ -913,6 +949,15 @@ impl Manager {
                 }
             }
         }
+        // A player of ours inside a peer's lobby (a stand-in the peer's
+        // lobby was topped up with, or a local player who joined one) needs
+        // a shadow on that peer before the join can be sent.
+        for (player, _gid) in &want.joins {
+            needed.insert(player.pid);
+            if !self.shadows.contains_key(&player.pid) {
+                self.shadow(player.clone(), true);
+            }
+        }
         let gone: Vec<u32> = self
             .shadows
             .iter()
@@ -920,10 +965,10 @@ impl Manager {
             .map(|(&pid, _)| pid)
             .collect();
         for pid in gone {
+            self.forget_joins(pid);
             if let Some(mut shadow) = self.shadows.remove(&pid) {
                 shadow.hang_up();
             }
-            self.forget_joins(pid);
         }
         for peer in 0..self.peers() {
             self.reconcile_peer(peer, &want);
@@ -1169,7 +1214,20 @@ pub fn read_friends(data: &[u8]) -> Option<Vec<(u32, String)>> {
 pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
     use crate::hex;
     let register = std::env::var("SPLITSECPC_SPIKE_NOREGISTER").is_err();
-    let mut client = PeerClient::sign_in(address, name, password, register.then_some(&[][..]))?;
+    // `SPLITSECPC_SPIKE_URLS`: station URLs to register with, comma-separated,
+    // so a scripted session looks like a game that has addresses (peering
+    // mirrors players whose stations are known).
+    let urls: Vec<String> = std::env::var("SPLITSECPC_SPIKE_URLS")
+        .map(|list| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let registered: Option<&[String]> = register.then_some(&urls[..]);
+    let mut client = PeerClient::sign_in(address, name, password, registered)?;
     println!(
         "signed in as PID {}, our station there: {}",
         client.pid, client.public_url
@@ -1192,6 +1250,15 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
             ),
             Err(error) => println!("friends type {relationship}: {error}"),
         }
+    }
+    // Waits first, pumping, when the other side needs time to show lobbies.
+    let wait = std::env::var("SPLITSECPC_SPIKE_WAIT")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(0);
+    let until = Instant::now() + Duration::from_secs(wait);
+    while Instant::now() < until {
+        client.pump(Duration::from_millis(100))?;
     }
     for kind in ["ATVGameSession", "ATVPrivateSession", "ATVSession"] {
         let parameters = Writer::default().string(kind).u32(0).u32(20).0;
@@ -1216,6 +1283,14 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
                         lobby.description,
                         hex(&lobby.tail)
                     );
+                    if std::env::var("SPLITSECPC_SPIKE_JOIN").is_ok() {
+                        let joined = client.call(
+                            PROTOCOL_MATCHMAKING,
+                            11,
+                            &Writer::default().u32(lobby.id).string("").0,
+                        );
+                        println!("    joined lobby {}: {joined:?}", lobby.id);
+                    }
                     let urls =
                         client.call(PROTOCOL_MATCHMAKING, 16, &Writer::default().u32(lobby.id).0);
                     match urls {
@@ -1339,7 +1414,7 @@ mod tests {
         let mut remote =
             PeerClient::sign_in(&peer.auth, "Remote Bob", "password", Some(&[])).unwrap();
         let config = parse(&peer.auth).unwrap();
-        let handle = start(config, None);
+        let handle = start(config, None, false);
 
         // What the peer's own players see of us.
         let sees_ann = |remote: &mut PeerClient| {
@@ -1409,7 +1484,7 @@ mod tests {
             first.auth,
             second.auth
         );
-        let handle = start(parse(&list).unwrap(), None);
+        let handle = start(parse(&list).unwrap(), None, false);
         handle
             .intents
             .send(Intent::Present(LocalPlayer {
@@ -1478,7 +1553,7 @@ mod tests {
         use crate::server::PROTOCOL_MATCHMAKING as MM;
         let peer = loopback(Arc::new(Anyone::default()));
         let ours = loopback(Arc::new(Anyone::default()));
-        let handle = start(parse(&peer.auth).unwrap(), None);
+        let handle = start(parse(&peer.auth).unwrap(), None, false);
         ours.config.matchmaking.lock().unwrap().set_peering(handle);
 
         // A host on the peer with a public lobby.

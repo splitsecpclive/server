@@ -1712,6 +1712,10 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
         .ok()
         .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
+    // A server with stand-in stations keeps its peering observer online even
+    // with no real player of its own, so the stand-ins can join the peers'
+    // public lobbies.
+    let hosting = standin_peer || standin_name.is_some();
     // SPLITSECPC_MAX_STANDIN_COUNT caps how many stand-in stations may
     // exist on the server in total; unset is unlimited.
     let standin_limit = || {
@@ -1804,7 +1808,11 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             log_info!("Peering with {} server(s)", peers.peers.len());
             notifications = true;
             peering = true;
-            let handle = peer::start(peers, Some(Arc::clone(&accounts) as Arc<dyn Accounts>));
+            let handle = peer::start(
+                peers,
+                Some(Arc::clone(&accounts) as Arc<dyn Accounts>),
+                hosting,
+            );
             matchmaking.set_peering(handle);
         }
     }
