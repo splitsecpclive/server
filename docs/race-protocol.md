@@ -792,6 +792,13 @@ listing), it must, per real station:
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
 
+The AI pool's surnames are reserved account names (`accounts::valid_name`:
+all 92 in `data/ai-drivers.tsv`, plus `AI` and `Stand-in`/`Stand-in N`;
+the game's own registration, the website's game accounts and the
+`account` command refuse them for new accounts). That keeps the name a
+signal: a real player can never look like an AI car or a stand-in, so in
+a replay or in a full lobby every pool-named car is a stand-in.
+
 Now **confirmed** from a lobby with real third and fourth stations (TP
 hosting, two VM guests, 2026-12-14; capture window 125623-157750):
 

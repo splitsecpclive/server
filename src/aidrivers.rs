@@ -71,6 +71,20 @@ pub fn pool_driver_name(index: usize) -> Option<&'static str> {
     tables().drivers.get(index).map(|driver| driver.name)
 }
 
+/// Every surname in the AI pool, in pool order. A stand-in in AI mode
+/// publishes one of these, so account names matching one are reserved
+/// (`accounts::valid_name`).
+pub fn pool_names() -> impl Iterator<Item = &'static str> {
+    tables().drivers.iter().map(|driver| driver.name)
+}
+
+/// True when `name` is one of the pool's surnames, whatever the case.
+/// Reserved so a real account can never look like an AI car or a
+/// stand-in in a lobby or a replay, which is what tells them apart.
+pub fn is_pool_name(name: &str) -> bool {
+    pool_names().any(|pool_name| pool_name.eq_ignore_ascii_case(name))
+}
+
 /// A car model's rating, if the game has one for it.
 pub fn rating(car: &str) -> Option<f32> {
     tables().ratings.get(&car.to_ascii_lowercase()).copied()

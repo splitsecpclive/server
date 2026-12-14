@@ -121,8 +121,22 @@ fn account(name: &str, from_stdin: bool) -> io::Result<()> {
     if password.is_empty() || password.len() > accounts::MAX_PASSWORD {
         return Err(io::Error::other("the password must be 1 to 16 characters"));
     }
-    let account = accounts::Database::connect(&database_url())
-        .and_then(|database| database.set_password(name, &password))
+    let database = accounts::Database::connect(&database_url()).map_err(io::Error::other)?;
+    // New accounts must not take a name an AI car or a stand-in
+    // publishes (the game and the website refuse those too); an
+    // existing account keeps its name, so password resets still work
+    // for accounts made before the reservation.
+    if accounts::Accounts::by_name(&database, name)
+        .map_err(io::Error::other)?
+        .is_none()
+        && !accounts::valid_name(name)
+    {
+        return Err(io::Error::other(format!(
+            "{name:?} is not a name the game would accept (AI-pool surnames, AI and Stand-in are reserved)"
+        )));
+    }
+    let account = database
+        .set_password(name, &password)
         .map_err(io::Error::other)?;
     println!("Account {name:?} (PID {}) saved.", account.pid);
     if !from_stdin {

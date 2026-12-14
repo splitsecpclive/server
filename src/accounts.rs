@@ -303,9 +303,13 @@ pub trait Accounts: Send + Sync {
     }
 }
 
-/// The names the game may create accounts under: 1 to 16 of a safe subset.
+/// The names the game may create accounts under: 1 to 16 of a safe subset,
+/// and neither one that looks official nor one an AI car or a stand-in
+/// publishes. The AI pool surnames are reserved because a stand-in in AI
+/// mode takes its name from that pool: a real account must never look like
+/// a stand-in in a lobby or a replay, where the name is the signal.
 pub fn valid_name(name: &str) -> bool {
-    const RESERVED: [&str; 8] = [
+    const RESERVED: [&str; 10] = [
         "guest",
         "admin",
         "administrator",
@@ -314,7 +318,10 @@ pub fn valid_name(name: &str) -> bool {
         "server",
         "quazal",
         "moderator",
+        "ai",
+        "stand-in",
     ];
+    let lower = name.to_lowercase();
     (1..=16).contains(&name.len())
         && name
             .bytes()
@@ -322,7 +329,17 @@ pub fn valid_name(name: &str) -> bool {
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && !name.ends_with(' ')
         && !name.contains("  ")
-        && !RESERVED.contains(&name.to_lowercase().as_str())
+        && !RESERVED.contains(&lower.as_str())
+        && !crate::aidrivers::is_pool_name(name)
+        && !standin_suffix(&lower)
+}
+
+/// "Stand-in 2" and the like: the per-stand-in names built from the
+/// default base name, which a real account must not take either.
+fn standin_suffix(lower: &str) -> bool {
+    lower
+        .strip_prefix("stand-in ")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The `-XYZ` suffix of a name made by Back on Air's automatic sign-in, which
@@ -1753,7 +1770,14 @@ mod tests {
 
     #[test]
     fn names_the_game_may_register() {
-        for name in ["Fox", "Went The Fox", "racer-A1B", "a-b_c", "x"] {
+        for name in [
+            "Fox",
+            "Went The Fox",
+            "racer-A1B",
+            "a-b_c",
+            "x",
+            "Stand-in Fan",
+        ] {
             assert!(valid_name(name), "{name}");
         }
         for name in [
@@ -1768,11 +1792,32 @@ mod tests {
             "a@b",
             "a*b",
             "f\u{f6}x",
+            // Stand-ins and AI cars publish these.
+            "AI",
+            "Stand-in",
+            "stand-in 2",
+            "ARMSTRONG",
+            "armstrong",
+            "Smith",
         ] {
             assert!(!valid_name(name), "{name}");
         }
         assert_eq!(automatic_tag("racer-A1B"), Some("-A1B"));
         assert_eq!(automatic_tag("racer-a1b"), None);
+    }
+
+    #[test]
+    fn every_ai_pool_surname_is_reserved() {
+        let mut seen = 0;
+        for name in crate::aidrivers::pool_names() {
+            seen += 1;
+            assert!(crate::aidrivers::is_pool_name(name), "{name}");
+            assert!(!valid_name(name), "{name}");
+            assert!(!valid_name(&name.to_lowercase()), "{name}");
+        }
+        // The whole pool, not just the picks: any of them can be published
+        // by a stand-in, in order, as the pool fills up.
+        assert!(seen >= 8, "only {seen} pool names");
     }
 
     #[test]

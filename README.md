@@ -74,7 +74,7 @@ On the website (`/register`), players can make a website account, create game ac
 splitsecpclive account YourName
 ```
 
-This creates the account, or resets its password, and prints a new game password once. Names are case-sensitive, and the game's password field takes up to 16 characters.
+This creates the account, or resets its password, and prints a new game password once. Names are case-sensitive, and the game's password field takes up to 16 characters. The names an AI car or a stand-in publishes are reserved and cannot be made into accounts (the 92 surnames in `data/ai-drivers.tsv`, `AI`, and `Stand-in`/`Stand-in N`): a real player must never look like one in a lobby or a replay, where the name is the only signal.
 
 > [!WARNING]
 > The game's protocol is weak. The database holds a key derived from each password, which is enough to log in as that user, so never reuse a password from elsewhere and keep the database private.
