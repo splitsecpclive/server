@@ -158,7 +158,11 @@ Events (drained in secure `tick()`, ≤500 ms latency, then `send_notices()`):
 `GatheringInDiscovered/Updated/Removed{…}`,
 `ParticipantsChanged{local_gid, present_remote_pids}`,
 `Invitations{local_pid, [(remote_gid, msg)]}`,
-`Probe{local_pid, url}` (only if Phase 0 shows it is needed),
+`Probe{local_pid, url}` (required: the peer server's NAT traversal asks a
+player to probe others exactly as ours does, and `Tunnel probe: ask every
+named target, not just the first` (`2f516f9`) confirms probes are core — the
+shadow receives `0x03/2` and relays it to the local game with the uplink
+URL, one call per target, mirroring `server::probe`),
 `PeerUp/Down{peer}`.
 
 Refcount/idle rule: shadows are created on `Present` and torn down on `Gone`;
@@ -192,6 +196,32 @@ peering at each other cannot echo presence or lobbies.
   for recording → forward via the pair socket to the local game. Source-check
   exemptions mirror the fake-station exemption (`src/racetunnel.rs:1141`);
   per-port rate buckets apply unchanged.
+- **Address retargeting across the peer boundary (required, not optional):**
+  `06d47a0` and `518f802` show station addresses travel inside packet
+  payloads (whole unfragmented bundles and single `0x15` relay packets), and
+  the tunnel already rewrites the local player's direct address to the
+  pair-port URL for real peers. Peering must extend the same rewriting both
+  ways:
+  - **local → remote:** station data sent up the uplink (and in any direct
+    path) names the local player by the address the receiving remote game
+    reaches them on — by default the uplink URL, or that receiver's pair-port
+    URL where forwarding gives us the receiver (below).
+  - **remote → local:** station data relayed from a remote game to a local
+    game names each synthetic player by the pair-port URL, never its direct
+    address, so the local game opens its station session (and the session is
+    recorded) instead of a direct peer session it ignores.
+  - Both forms need handling: rebuild bundle members and single NetZ packets
+    with the body replaced and both checksums redone, exactly as the two
+    commits do for the local player; streams to or from the player itself
+    stay untouched.
+  - Because retargeting happens while forwarding, pair ports may have to be
+    opened outside `stations_for` (the `ensure_pair_port` pattern from
+    `06d47a0`: allocate, bind, spawn the forward thread from the forward
+    path). This also allows using **pair ports as the primary reachability
+    mechanism** — each receiver's station data points at its pair port — with
+    the uplink as the single registered address for peers that ignore
+    embedded station data and the fallback demux path above. That reduces
+    reliance on the source-address assumption (§9).
 - **Port accounting (capacity figure):** one uplink is held per shadowed
   local player from sign-in, shared across all peers and remote players (no
   per-peer multiplier; synthetic players hold no uplinks). The website's
@@ -219,7 +249,10 @@ peering at each other cannot echo presence or lobbies.
     through the lobby's saved state (`RemoteTunnels::save/restore`,
     `src/tunnelcontrol.rs:312-319`); no database change is needed. Synthetic
     participants already fit `START_MATCH`'s PID list, so recording via
-    `watch` is unchanged in both forms.
+    `watch` is unchanged in both forms. The frames join the versioned
+    protocol after the live-viewing change (`6105e8d`: greeting `SSTC\x02`,
+    `LIVE_POLL`/`LIST_LIVE`), so lobby and tunnels must be upgraded together
+    as usual; older tunnels processes reject the newer greeting.
   - Trust boundary: endpoint frames are only accepted on the authenticated
     lobby↔tunnels control connection (already token-gated), and the manager
     only sets endpoints parsed from authenticated peer gathering responses
@@ -251,6 +284,13 @@ peering at each other cannot echo presence or lobbies.
   synthetic gatherings/participants/stations (no format change, no
   `STATE_VERSION` bump) and resync rebuilds them; restored real sign-ins
   re-trigger `Present`.
+- Operator snapshot (if the in-progress `GET /api/v1/state` /
+  `splitsecpclive status` work lands, currently uncommitted): extend
+  `PlayerState`/`LobbyState` so mirror-in lobbies appear as lobbies and
+  peer-backed players are flagged (`peer`, `synthetic` or similar)
+  instead of looking like ordinary local players; shadow station URLs are
+  then the uplink URLs, which is what an operator needs to debug peering.
+  Logs stay as they are: no addresses above `debug`.
 - Friends/block fixes in `src/server.rs`: `GetPID (0x0a/4)`,
   `AddFriendByName (0x14/2)` and Add/Remove (`0x14/1,7`) currently require a
   local account row (`by_name/by_pid`, `src/server.rs:1324,1346`). Accept
@@ -287,7 +327,8 @@ relogins is a Phase-0 test (login → disconnect → login, compare PIDs).
 - **Local-hosted lobby:** owner's shadow mirrors the gathering on each peer;
   remote joins appear as synthetic participants (polling
   `GetParticipantsURLs` on the mirror + presence names), race traffic flows
-  local game ↔ pair port ↔ uplink ↔ remote game, recorded as a local match.
+  local game ↔ pair port ↔ uplink ↔ remote game, recorded as a local match,
+  with station data retargeted at each hop (§5.3).
 - **Peer-hosted lobby:** observer mirrors it in as a synthetic gathering;
   local `Participate` optimistically joins locally and via the player's
   shadow upstream; endpoints are learned from participant URLs; traffic and
@@ -301,11 +342,18 @@ relogins is a Phase-0 test (login → disconnect → login, compare PIDs).
 
 ## 7. Persistence, stats, metrics, docs
 
-- Migration `0007_peer_players.sql`: synthetic PID → display name, peer
-  label, and (if registry allocation is used) `(peer, name_lower)` unique
-  key. New `Accounts::peer_name/set_peer_name` (trait defaults for mocks);
-  `matches()`/`match_replay()` `LEFT JOIN` it:
-  `COALESCE(a.username, pp.name, pid::text)`.
+- Migration **`0008_peer_players.sql`** (`0007` is now `0007_match_uuid.sql`,
+  `6105e8d`): synthetic PID → display name, peer label, and (if registry
+  allocation is used) `(peer, name_lower)` unique key. New
+  `Accounts::peer_name/set_peer_name` (trait defaults for mocks).
+  Match IDs are `Uuid` throughout since `6105e8d`
+  (`match_started`, `match_track/car/ai/ended/discarded/player/replay/live`,
+  the `tunnelcontrol` frames and `LobbyState.match_id`), so the synthetic
+  wiring uses the same type. Join the new table wherever player names are
+  resolved: `matches()`, `match_replay()` **and `match_live()`**
+  (`src/accounts.rs:1391`, the live viewer's separate query), all as
+  `COALESCE(a.username, pp.name, pid::text)`. Otherwise remote players show
+  as raw synthetic PIDs in both match history and the live viewer.
 - Stats exclude synthetic participants (local-only counts, documented). The
   displayed capacity accounts for uplink reservations as in §5.3: divisor 8
   with peering enabled, 7 otherwise; synthetic players hold no uplinks and
@@ -327,7 +375,10 @@ port from the `Login` reply; `Register` with empty vs tunnel URLs;
 friends-list layout; `FindByType` paging; `GetParticipantsURLs` PID tagging;
 `RequestURLs`; whether Revised sends `0x0e` notices; PID stability across
 relogin; duplicate-name login behaviour (second login with a name already
-online); idle timeout and poll-rate tolerance. If Revised's formats diverge
+online); idle timeout and poll-rate tolerance; and whether Revised's lobbies
+relay station data with embedded addresses, and in which packet forms
+(bundle members, single `0x15` relays), so the retargeting from `06d47a0` /
+`518f802` covers what Revised actually sends. If Revised's formats diverge
 materially from ours, re-plan the parsers before writing the manager.
 
 **Phase 1 — Upstream client transport** (`src/peerclient.rs`, §5.1) with
@@ -341,7 +392,10 @@ sign-ins re-presented. Verify both games see each other in friends lists and
 that an idle server opens no upstream connections.
 
 **Phase 3 — Tunnel peer endpoints** (§5.3) with loopback tests: two synthetic
-peers, uplink demux by source, recording via `watch`. Includes the
+peers, uplink demux by source, recording via `watch`, and the cross-peer
+address retargeting (bundle and single-packet forms, pair ports opened on the
+forward path), checked against captured station data from `06d47a0`/`518f802`
+fixtures. Includes the
 `tunnelcontrol` extension (uplink allocation, peer endpoints, snapshot
 peers/uplinks) so the separate tunnels process works in v1, tested over a
 loopback control connection including reconnect resync and uplink-port
@@ -354,7 +408,12 @@ optimistic joins with rollback, invites both ways, `SetState` relay.
 **Phase 5 — Persistence/stats/docs** (§7).
 
 **Phase 6 — Real-game verification** (local game → our server; second
-machine, vanilla + hosts file → Revised; our server peering to Revised):
+machine, vanilla + hosts file → Revised; our server peering to Revised).
+Drive the games by keyboard (Windows: SendInput; ThinkPad: SSH + xdotool
+XTEST over XWayland — RDP key injection does not reach its game),
+screenshot-verify between keys, and remember lobby joins are serial — enter
+the host first, then guests 10–15 s apart, each guest joining within ~12 s of
+lobby creation; the host's countdown is 30 s once full. Then verify:
 presence both ways and the idle rule (no upstream sockets while empty);
 local-hosted public race with a remote joiner, replay recorded with both
 cars; remote-hosted race joined locally, recorded; private invites both
@@ -374,9 +433,13 @@ is unchanged when peering is off/disabled.
 ## 9. Risks and open questions
 
 - **Demux assumption (§5.3):** a remote game's source address on our uplink
-  must match its registered candidate/`seen` address. If games send from a
-  different socket, fall back to preallocating per-pair tunnel ports and
-  registering several URLs on the shadow (bounded by the game's URL limits).
+  must match its registered candidate/`seen` address. The retargeting work
+  reduces this exposure: per-receiver pair-port URLs in station data make the
+  receiving remote game come to a port we keyed to its PID, so attribution
+  no longer depends on the source address alone. The uplink path keeps the
+  learned `seen` fallback for peers that ignore embedded station data; if
+  those send from a different socket too, preallocate per-pair ports and
+  register several URLs on the shadow (bounded by the game's URL limits).
 - **Synthetic PID range:** games may truncate PIDs to 16 bits in some packets
   (`src/fakestation.rs:732` does for stand-ins). Phase 0 must test a real
   game with synthetic PIDs >65535 in friends/gathering/station contexts;
