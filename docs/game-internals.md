@@ -1580,3 +1580,41 @@ the save.
 The live log was captured with `research/frida_save.py` in the save-converter
 repository; it installs the hooks on the first save and records the whole file
 on the second.
+
+### Career rules: credits, cars and event unlocks
+
+The rules live in `data\resident.ark` (extract with `Split_Second_ARK_Tool -e`);
+the XML career config is `4683.dat` in the extracted set. It defines:
+
+- **Initial cars** (`<InitialCars>`): `Musclecar_01`, `Supercar_04`, `Truck_03`.
+- **Basic cars** (`<UnlockableBasicCars>`): credits thresholds 100, 200, 300, 400,
+  500, 650, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800,
+  3000, 3300, 3600 (`Musclecar_09` is last).
+- **Elite cars** (`<UnlockableEliteCars>`): `Unique_02`, `Unique_01`, `Unique_03`,
+  `Unique_04` need 36, 64, 80, 96 championship points (`Unique_01` also
+  `NumEpisodesThatMustBeFinished="6"`).
+- **DLC cars** (`<UnlockableDLCCars>`): 16 cars (`Musclecar_11..16`,
+  `Truck_05..08`, `Supercar_10..16`), unlocked by `DLC` → `Unlock00..15`.
+- **Credits per event:** 50 for 1st, then 40, 30, 25, 20, 15, 10, 5 for 2nd–8th.
+  No credit total is stored in the save; the game computes it from the event
+  results that count.
+- **Episodes:** 12, each with four Qualifier events, one Championship event
+  (ChampRace, awards championship points 8..1, not credits) and one Extra event
+  gated by that episode's `RivalsWrecked` (`UnlockCriteria Type="RivalsWrecked"
+  Data="20"`, `25` or `30`).
+
+Unlocking every car therefore requires: all 72 events won (3600 credits), every
+episode's `PlayOrder` set in order (`0..11`) and `PlayedComingUpMovie` true so
+the episode's events count, every episode's `RivalsWrecked` at least 30 so the
+Extra events are unlocked and counted, the player row's `championshipPoints` at
+least 96, and the 16 DLC flags true. Verified in the retail game: after writing
+exactly those values the Season screen shows 3600 total credits, all events at
+1ST and the banner "ALL VEHICLES UNLOCKED!". The garage stores no per-car
+unlock flag — all 84 car nodes exist even on a fresh profile, so availability is
+derived entirely from these values.
+
+The quick-play block (`progFlags`, `newQuickPlayTracks`,
+`newQuickPlayGameModes`, `playedGameModesStr`) is still unmapped: setting all
+of them at once crashed the retail game while loading the profile (`Fault
+offset 0x0012f6b2`, right after the profile read), so it is not written by the
+save editor.
