@@ -789,12 +789,43 @@ listing), it must, per real station:
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
 
-Not yet known (needs a three-station capture or the library code): handle
-allocation bases for a third station's own objects, its clock-packet
-constants, who initiates sessions between the two existing stations and
-the third, and how AI updaters split three ways (the rotation function
-`0x879190`). The countdown condition itself is decompiled: see
-`game-internals.md` ("Countdown and slot management").
+Now **confirmed** from a lobby with real third and fourth stations (TP
+hosting, two VM guests, 2026-12-14; capture window 125623-157750):
+
+- Station numbers are the host's join-order slots, `0x00C0000N`, and the
+  ver-01 mapping names the joiner's own (A) plus the sender's (B). After
+  A and B the mapping lists the room's other stations: `u16 count`, then
+  per station `u32 handle`, `u32 URL count` and each URL as `u16 length`
+  (including the NUL) plus text. The four-station join (125649) carries
+  two entries (stations 2 and 3, three and two URLs). A stand-in must
+  read the list, not a single "third station": with two real guests the
+  second guest is only in the list.
+- The clock packet's Flags are the RMC call role, not a station bit:
+  `0x043C` SyncRequest, `0x083C` SyncResponse, from every station
+  (stations 2, 3 and 4 all asked with `0x043C`; the host answered with
+  `0x083C`). The method ID (11/12/13) is fixed by the class.
+- Object-ID blocks are granted, not derived from the station number:
+  the host's 21 IDGenerator (class 5) objects answer each joiner's
+  kind-0 events with `m_oMasterRange` (dataset 1: `start u32`, `size
+  0x3FFFFE`), and `start >> 8` is the 0x100 slice the station owns for
+  all its classes. In that capture station 3 held block 1 while station
+  4 held block 3; `(station - 1)` would have said 2 and 3. The per-class
+  answers differ in their low bytes, so the majority (or minimum)
+  carries the station block. A stand-in should use the granted block for
+  its own objects, keeping the clock target's mid byte at
+  `(station - 1)`, which is what a real guest accepted live.
+- Sessions: the joiner SYNs the host, the host CONNECTs back and opens
+  its own session, sends the mapping and T05 introductions plus the
+  existing stations' URLs, and each existing guest then opens its
+  session to the newcomer. The stand-in's 4 s wait toward non-host
+  peers covers that order.
+
+Still not known (needs the library code): how AI updaters split across
+three or more stations (rotation `0x879190`). A stand-in only has to
+accept the migrations the host sends it (`0x08` answers, counter = the
+created object's handle index) whatever their number. The countdown
+condition itself is decompiled: see `game-internals.md` ("Countdown and
+slot management").
 
 ## Watching in the race tunnel
 

@@ -9,16 +9,27 @@
 //! sequence numbers run per sender across both handshakes; ACKs echo the
 //! acknowledged sequence on the acker's own session ID.
 //!
-//! Assumed, not yet seen from a real third station (a three-station
-//! capture may correct these): station handle `0x00C00003`, handle bases
-//! `(station-1) << 8` for its own objects, and the clock packet's Flags
-//! station bit (station 1 sends `0x083c`, station 2 `0x043c`; station 3
-//! is extrapolated). The clock packet's method ID is not station
-//! dependent: the SessionClock class registers AdjustTime 11,
-//! SyncRequest 12 and SyncResponse 13 (read from the retail executable),
-//! and a pulse is answered with a SyncResponse echoing its clock.
-//! Everything else is copied from two-station captures (matches 155 to
-//! 171 through the race tunnel).
+//! Seen from real third and fourth stations (four-station capture
+//! 125649 and the three-station lobby around it, 2026-12-14): station
+//! handles are `0x00C0000N`, N being the host's station number for the
+//! joiner (the ver-01 mapping names it); the host numbers stations
+//! globally and lists every other station with its URLs, so a lobby
+//! with two real guests has station 4 joining 1, 2 and 3. The clock
+//! packet's Flags are not a station bit: `0x043C` is a SyncRequest and
+//! `0x083C` a SyncResponse in every capture, from every station (the
+//! host answers with `0x083C`, stations 2, 3 and 4 ask with `0x043C`).
+//! The method ID is likewise fixed by the class (AdjustTime 11,
+//! SyncRequest 12, SyncResponse 13, from the retail executable).
+//! Object-ID blocks are granted, not derived from the station number:
+//! the host's 21 IDGenerator (class 5) objects answer each joiner with
+//! `m_oMasterRange` (dataset 1: start, size 0x3FFFFE) and the start's
+//! high byte is the 0x100 slice the station owns - station 3 held block
+//! 1 and station 4 block 3 in that capture, while (station - 1) would
+//! have said 2 and 3. Our own objects use the granted block; the clock
+//! target keeps the captured per-session numbering
+//! `(station - 1) << 8`, which is what a real guest accepted live.
+//! Everything else is copied from captures (matches 155 to 171, 268,
+//! 279 and the four-station lobby through the race tunnel).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -712,10 +723,24 @@ pub struct FakeStation {
     /// burst toward a joining guest (`send_established`).
     cls0_sub3_template: Option<Vec<u8>>,
     cls0_sub1_template: Option<Vec<u8>>,
-    /// The third station in the room host's ver-01 mapping
-    /// (`0x01` at offset 12, when present): the other peer's
-    /// station number as the host numbers it.
-    third_station: Option<u32>,
+    /// The other stations in the room host's ver-01 mapping: a u16
+    /// count after the two station handles, then per station a u32
+    /// station handle, a u32 URL count and the station's URLs. A
+    /// two-station mapping lists none; a lobby with two real guests
+    /// lists both of them (capture 125649: stations 2 and 3 toward the
+    /// joining station 4). The fake's direct peers arrive from the
+    /// tunnel; this list is what tells us how many stations the room
+    /// really has and which handles are not ours.
+    station_list: Vec<(u32, Vec<String>)>,
+    /// Votes for our own object-ID block, one per host answer to a
+    /// kind-0 ID range request: the start's high byte is the 0x100
+    /// slice granted to our station (`our_block`). Votes rather than a
+    /// single value because the per-class generators answer with their
+    /// own bookkeeping low bytes; the majority carries the block. Once
+    /// one block has eight votes the count stops: handles already sent
+    /// (or about to be) must not move to another block.
+    id_block_votes: HashMap<u32, u32>,
+    id_block_frozen: bool,
     /// The peer that owns the room state (it sent the class-27
     /// create): the lobby host. Toward it we are the joiner;
     /// toward anyone else we may have to act established.
@@ -760,7 +785,9 @@ impl FakeStation {
             order: Vec::new(),
             cls0_sub3_template: None,
             cls0_sub1_template: None,
-            third_station: None,
+            station_list: Vec::new(),
+            id_block_votes: HashMap::new(),
+            id_block_frozen: false,
             room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
@@ -948,7 +975,9 @@ impl FakeStation {
         self.host_pid = None;
         self.cls0_sub3_template = None;
         self.cls0_sub1_template = None;
-        self.third_station = None;
+        self.station_list.clear();
+        self.id_block_votes.clear();
+        self.id_block_frozen = false;
         self.room_host_pid = None;
         // A new gathering has a new host process (and a new clock
         // epoch): forget the adopted clock with the peers.
@@ -1369,14 +1398,14 @@ impl FakeStation {
         // station first, as in every captured CONNECT (the host
         // sends 0x00C00001 first, to guest and stand-in alike):
         // toward a non-host guest we know them from the room
-        // host's mapping (third_station / the host's own learned
-        // number) even though this session never learns them
-        // directly. Sending zeroes there is what got our sessions
-        // dropped in lobby 97 and leaves the guest's per-station
-        // handler state uncreated; sending them sorted (min, max)
-        // instead got no CONNECT-ACK at all from a guest
-        // (lobbies 30/31, 2026-12-13). Toward the room host (or
-        // before any mapping) keep the previous behaviour.
+        // host's station list / the host's own learned number even
+        // though this session never learns them directly. Sending
+        // zeroes there is what got our sessions dropped in lobby 97
+        // and leaves the guest's per-station handler state uncreated;
+        // sending them sorted (min, max) instead got no CONNECT-ACK
+        // at all from a guest (lobbies 30/31, 2026-12-13). Toward the
+        // room host (or before any mapping) keep the previous
+        // behaviour.
         let (a, b) = if self.room_host_pid.is_some_and(|host| host != pid) {
             let my = self.resolve_my_station(pid);
             let their = self.resolve_peer_station(pid, my);
@@ -1636,24 +1665,54 @@ impl FakeStation {
             }
         }
         match message.first().copied().unwrap_or(0) {
-            // A ver-01 station mapping (12 bytes with two stations,
-            // longer with a third station's handle and URL dataset
-            // appended - captures 2026-12-12): A at 2 is our station
-            // as the sender numbers it, B at 6 the sender's, and
-            // the third station, when present, at 12.
+            // A ver-01 station mapping: A at 2 is our station as the
+            // sender numbers it, B at 6 the sender's. From offset 10
+            // follows the room's other stations: a u16 count, then per
+            // station a u32 station handle, a u32 URL count and each
+            // URL as a u16 length (including the NUL) plus the text.
+            // A two-station mapping carries count 0; the four-station
+            // capture (125649) carries two entries, station 2 with
+            // three URLs and station 3 with two.
             0x01 if message.len() >= 12 && message.get(1) == Some(&1) => {
                 let (a, b) = (
                     u32_at(message, 2).unwrap_or(0),
                     u32_at(message, 6).unwrap_or(0),
                 );
-                let third = if message.len() >= 20 {
-                    u32_at(message, 12).unwrap_or(0)
-                } else {
-                    0
-                };
+                let mut listed: Vec<(u32, Vec<String>)> = Vec::new();
+                let count = u16_at(message, 10).unwrap_or(0) as usize;
+                let mut at = 12usize;
+                for _ in 0..count {
+                    if at + 8 > message.len() {
+                        break;
+                    }
+                    let station = u32_at(message, at).unwrap_or(0);
+                    let urls = u32_at(message, at + 4).unwrap_or(0) as usize;
+                    at += 8;
+                    let mut list = Vec::new();
+                    for _ in 0..urls {
+                        if at + 2 > message.len() {
+                            break;
+                        }
+                        let len = u16_at(message, at).unwrap_or(0) as usize;
+                        at += 2;
+                        if len == 0 || at + len > message.len() {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&message[at..at + len]);
+                        list.push(text.trim_end_matches('\0').to_string());
+                        at += len;
+                    }
+                    if station != 0 {
+                        listed.push((station, list));
+                    }
+                }
                 log_info!(
-                    "Stand-in: ver-01 mapping from PID {pid}: len={} ours={a:#x} theirs={b:#x} third={third:#x}",
-                    message.len()
+                    "Stand-in: ver-01 mapping from PID {pid}: len={} ours={a:#x} theirs={b:#x} stations={:?}",
+                    message.len(),
+                    listed
+                        .iter()
+                        .map(|(handle, urls)| (*handle, urls.len()))
+                        .collect::<Vec<_>>()
                 );
                 let mut respond = Vec::new();
                 {
@@ -1681,11 +1740,8 @@ impl FakeStation {
                     // the index must come from the handles
                     // themselves (lobbies 30-32, 2026-12-13).
                 }
-                if third != 0 && third != a {
-                    self.third_station = Some(third);
-                    log_info!(
-                        "Stand-in: station mapping from PID {pid}: ours={a:#x} theirs={b:#x} third={third:#x}"
-                    );
+                if !listed.is_empty() {
+                    self.station_list = listed;
                 }
                 // Station 1 in the host's numbering is the lobby
                 // host: record it now, not only when its class-27
@@ -2068,14 +2124,61 @@ impl FakeStation {
         // objects, which in captures follows our slot update.
     }
 
+    /// Our own object-ID block: the 0x100 slice the room host granted
+    /// us in its IDGenerator answers (`our_block` votes), not
+    /// `(station - 1)`. A station's block is the join allocation: in
+    /// the four-station capture station 3 held block 1 and station 4
+    /// block 3. Until an answer arrives, fall back to the pre-grant
+    /// assumption, which the 2-real-player-plus-stand-in lobby matches
+    /// (the stand-in joins last, so its block is its station - 1).
+    fn own_block(&self, station: u32) -> u32 {
+        let mut best = 0u32;
+        let mut best_count = 0u32;
+        for (&block, &count) in &self.id_block_votes {
+            if count > best_count || (count == best_count && block < best) {
+                best = block;
+                best_count = count;
+            }
+        }
+        if best_count == 0 {
+            (station & 0xFF).saturating_sub(1)
+        } else {
+            best
+        }
+    }
+
+    /// One vote per host answer: dataset 1 of a class-5 update carries
+    /// `m_oMasterRange` as `[start u32][size u32]`; the start's high
+    /// byte names the block. The per-class generators answer with their
+    /// own low bytes, so the majority carries the station's block.
+    fn note_id_block(&mut self, start: u32, size: u32) {
+        if size != 0x003F_FFFE || self.id_block_frozen {
+            return;
+        }
+        let block = start >> 8;
+        let count = self.id_block_votes.entry(block).or_insert(0);
+        *count += 1;
+        if *count >= 8 {
+            self.id_block_frozen = true;
+        }
+    }
+
     fn handle(&self, station: u32, class: u32) -> u32 {
-        (class << 22) | (((station & 0xFF) - 1) << 8) | 1
+        (class << 22) | (self.own_block(station) << 8) | 1
     }
 
     /// A handle with an explicit object index (the established
     /// station's IDGenerator (class 5) and singleton objects).
     fn handle_idx(&self, station: u32, class: u32, index: u32) -> u32 {
-        (class << 22) | (((station & 0xFF) - 1) << 8) | index
+        (class << 22) | (self.own_block(station) << 8) | index
+    }
+
+    /// The clock object's handle as real captures address it: the
+    /// mid byte is the session's station - 1, not the granted object
+    /// block (live-verified: a hardcoded mid-0 handle made a real
+    /// guest drop every clock packet).
+    fn clock_target(&self, station: u32) -> u32 {
+        (CLASS_SESSION_CLOCK << 22) | (((station & 0xFF) - 1) << 8) | 3
     }
 
     /// Our station number as `pid` numbers it: the room host's
@@ -2094,19 +2197,26 @@ impl FakeStation {
             .map_or(MY_STATION, |peer| peer.my_station)
     }
 
-    /// The peer's station number as the host numbers it (the
-    /// global numbering): the third station in the host's ver-01
-    /// mapping when known, else the station learned on this
-    /// session, else the other of {2, 3} (join order).
+    /// The peer's station number as the host numbers it: the station
+    /// learned on this session, else the single other station the
+    /// host's mapping lists, else the two-station join-order guess.
     fn resolve_peer_station(&self, pid: u32, my_station: u32) -> u32 {
-        if let Some(third) = self.third_station {
-            if third != my_station {
-                return third;
-            }
-        }
         let learned = self.peers.get(&pid).map_or(0, |peer| peer.peer_station);
         if learned != 0 && learned != my_station {
             return learned;
+        }
+        // The mapping's station list names every other station. With
+        // exactly one entry (the usual two-real-player lobby) it is
+        // this peer; with more, the learned value must decide.
+        let mut others = self
+            .station_list
+            .iter()
+            .map(|(handle, _)| *handle)
+            .filter(|&handle| handle != my_station);
+        if let Some(first) = others.next() {
+            if others.next().is_none() {
+                return first;
+            }
         }
         // Full station handle, not the bare number: a bare 2/3 in
         // the CONNECT payload (lobby 33, where the host's mapping
@@ -2666,6 +2776,7 @@ impl FakeStation {
     /// belongs to are already created. Called after every capture.
     fn maybe_send_vehicle_update(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
         let vehicle = self.vehicle_data_stream(pid);
+        let block = self.own_block(self.station_of(pid));
         let message = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if !peer.creates_sent {
@@ -2676,7 +2787,7 @@ impl FakeStation {
             }
             log_info!("Stand-in: following PID {pid}'s car change (vehicle data updated)");
             peer.vehicle_sent = Some(vehicle.clone());
-            let setup = (25 << 22) | (((peer.my_station & 0xFF) - 1) << 8) | 1;
+            let setup = (CLASS_PLAYER_SETUP << 22) | (block << 8) | 1;
             self.update_message(setup, 2, &vehicle)
         };
         self.send_bundle(pid, &[message], now, out);
@@ -2882,8 +2993,18 @@ impl FakeStation {
             );
         }
         if class == CLASS_ID_GENERATOR {
-            // One of the host's answers to our kind-0 events. When they are
-            // all in, send our own objects (the captured order).
+            // One of the host's answers to our kind-0 events: dataset 1
+            // is `m_oMasterRange`, `[start u32][size u32]`. The start's
+            // high byte is the block granted to our objects (vote on it;
+            // see `note_id_block`). Our own objects go out only once
+            // every answer is in, so the block is known by then.
+            if dataset == 1 && stream.len() >= 8 {
+                let start = u32::from_le_bytes([stream[0], stream[1], stream[2], stream[3]]);
+                let size = u32::from_le_bytes([stream[4], stream[5], stream[6], stream[7]]);
+                self.note_id_block(start, size);
+            }
+            // When they are all in, send our own objects (the captured
+            // order).
             let ready = {
                 let peer = self.peers.get_mut(&pid).expect("peer");
                 if peer.kind0_sent && !peer.creates_sent {
@@ -3409,7 +3530,7 @@ impl FakeStation {
         // packet (it retries SyncRequest every 20 ms for 30 s, then
         // times out: the +30 s ack, missing row and load abort in
         // combined lobbies, 2026-12-13).
-        let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
+        let target = self.clock_target(self.station_of(pid));
         let clock = self.clock_for(pid, now);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
@@ -3427,7 +3548,7 @@ impl FakeStation {
     /// The reply to the peer's clock pulse (SyncResponse, method 13):
     /// the peer's clock echoed, our own clock, and zero.
     fn sync_response_packet(&mut self, pid: u32, echoed: u64, now: Instant) -> Vec<u8> {
-        let target = self.handle_idx(self.station_of(pid), CLASS_SESSION_CLOCK, 3);
+        let target = self.clock_target(self.station_of(pid));
         let clock = self.clock_for(pid, now);
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
@@ -4303,5 +4424,163 @@ mod tests {
         let out = fake.tick(now + Duration::from_secs(10));
         assert!(!out.is_empty(), "wanted peer initiates");
         assert!(fake.peers[&1000].my_syn_sent);
+    }
+
+    /// The captured four-station mapping (125649): A is us (station 4),
+    /// B the host (station 1), then a u16 count and per-station handle,
+    /// URL count and URLs. The old parser read offset 12 as a single
+    /// "third station"; with two real guests it saw station 2 and lost
+    /// station 3 entirely.
+    #[test]
+    fn mapping_lists_every_other_station() {
+        let a = 0x00C0_0004u32;
+        let b = 0x00C0_0001u32;
+        let mut message = vec![0x01, 0x01];
+        message.extend_from_slice(&a.to_le_bytes());
+        message.extend_from_slice(&b.to_le_bytes());
+        message.extend_from_slice(&2u16.to_le_bytes());
+        let entries: [(u32, [&str; 2], usize); 2] = [
+            (
+                0x00C0_0002,
+                [
+                    "prudp:/address=192.168.3.30;port=9103\0",
+                    "prudp:/address=192.168.3.30;port=31200;sid=1\0",
+                ],
+                2,
+            ),
+            (
+                0x00C0_0003,
+                [
+                    "prudp:/address=192.168.3.3;port=9103\0",
+                    "prudp:/address=192.168.3.30;port=31202;sid=1\0",
+                ],
+                2,
+            ),
+        ];
+        for (station, urls, count) in entries {
+            message.extend_from_slice(&station.to_le_bytes());
+            message.extend_from_slice(&(count as u32).to_le_bytes());
+            for url in &urls[..count] {
+                message.extend_from_slice(&(url.len() as u16).to_le_bytes());
+                message.extend_from_slice(url.as_bytes());
+            }
+        }
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_sig = [5, 6, 7, 8];
+            peer.my_connected = true;
+        }
+        let mut out = Vec::new();
+        fake.on_message(1000, &message, Instant::now(), &mut out);
+        {
+            let peer = &fake.peers[&1000];
+            assert_eq!(peer.my_station, a, "A names our station");
+            assert_eq!(peer.peer_station, b, "B names the sender's station");
+        }
+        assert_eq!(fake.station_list.len(), 2);
+        assert_eq!(fake.station_list[0].0, 0x00C0_0002);
+        assert_eq!(fake.station_list[0].1.len(), 2);
+        assert_eq!(fake.station_list[1].0, 0x00C0_0003);
+        assert_eq!(
+            fake.station_list[1].1[1],
+            "prudp:/address=192.168.3.30;port=31202;sid=1"
+        );
+        // The 0x0d ack echoes B then A, as the captured mapping answer.
+        let mut ack = vec![0x0D, 1, 0];
+        ack.extend_from_slice(&b.to_le_bytes());
+        ack.extend_from_slice(&a.to_le_bytes());
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].1.windows(ack.len()).any(|window| window == ack),
+            "the mapping is acked: {:02x?}",
+            out[0].1
+        );
+    }
+
+    /// In a two-real-player lobby the host's list has exactly one other
+    /// station, which identifies the peer when its session never carried
+    /// the mapping itself.
+    #[test]
+    fn a_single_listed_station_resolves_the_peer() {
+        let mut message = vec![0x01, 0x01];
+        message.extend_from_slice(&0x00C0_0003u32.to_le_bytes());
+        message.extend_from_slice(&0x00C0_0001u32.to_le_bytes());
+        message.extend_from_slice(&1u16.to_le_bytes());
+        message.extend_from_slice(&0x00C0_0002u32.to_le_bytes());
+        message.extend_from_slice(&0u32.to_le_bytes());
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        let mut out = Vec::new();
+        fake.on_message(1000, &message, Instant::now(), &mut out);
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.peer_station = 0; // no direct session knowledge
+        }
+        assert_eq!(fake.resolve_peer_station(1000, 0x00C0_0003), 0x00C0_0002);
+    }
+
+    /// The host's IDGenerator answer grants a 0x100 object-ID block; it
+    /// is not `(station - 1)`. The four-station capture: station 3 held
+    /// block 1, station 4 block 3, with per-class answers 0x0301, 0x0402
+    /// and 0x0322 - the majority carries the block.
+    #[test]
+    fn granted_block_names_our_object_handles() {
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for start in [0x0301u32, 0x0402, 0x0322] {
+            let mut answer = vec![0x02];
+            answer.extend_from_slice(&0x0140_0002u32.to_le_bytes());
+            answer.push(1);
+            answer.extend_from_slice(&start.to_le_bytes());
+            answer.extend_from_slice(&0x003F_FFFEu32.to_le_bytes());
+            fake.on_update(1000, &answer, now, &mut out);
+        }
+        assert_eq!(fake.own_block(3), 3, "the majority block is the station's");
+        // Eight answers for a block decide it; a later session granting
+        // another must not move handles already sent.
+        for _ in 0..8 {
+            let mut answer = vec![0x02];
+            answer.extend_from_slice(&0x0140_0002u32.to_le_bytes());
+            answer.push(1);
+            answer.extend_from_slice(&0x0301u32.to_le_bytes());
+            answer.extend_from_slice(&0x003F_FFFEu32.to_le_bytes());
+            fake.on_update(1000, &answer, now, &mut out);
+        }
+        assert!(fake.id_block_frozen);
+        let mut late = vec![0x02];
+        late.extend_from_slice(&0x0140_0002u32.to_le_bytes());
+        late.push(1);
+        late.extend_from_slice(&0x0901u32.to_le_bytes());
+        late.extend_from_slice(&0x003F_FFFEu32.to_le_bytes());
+        fake.on_update(1000, &late, now, &mut out);
+        assert_eq!(fake.own_block(3), 3, "the frozen block stays");
+        assert_eq!(
+            fake.handle_idx(3, CLASS_PLAYER_UPDATER, 1),
+            (CLASS_PLAYER_UPDATER << 22) | (3 << 8) | 1
+        );
+        assert_eq!(
+            fake.handle(3, CLASS_PLAYER_SETUP),
+            (CLASS_PLAYER_SETUP << 22) | (3 << 8) | 1
+        );
+        // The clock target keeps the captured per-session numbering
+        // (station - 1), which a real guest accepted live.
+        assert_eq!(
+            fake.clock_target(3),
+            (CLASS_SESSION_CLOCK << 22) | (2 << 8) | 3
+        );
+        // A size other than the ID space's bound is not a grant.
+        let mut junk = vec![0x02];
+        junk.extend_from_slice(&0x0140_0002u32.to_le_bytes());
+        junk.push(1);
+        junk.extend_from_slice(&0x0A01u32.to_le_bytes());
+        junk.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        fake.on_update(1000, &junk, now, &mut out);
+        assert_eq!(fake.own_block(3), 3);
     }
 }
