@@ -28,10 +28,8 @@ use crate::racetunnel::{MatchInfo, RaceTunnel, RaceTunnels};
 use crate::rmc::{Reader, Writer};
 use uuid::Uuid;
 
-// Version 3 adds the peer-server uplink frames (15/16) and the snapshot's
-// peer players: a mixed pair would drop the control connection on the first
-// peer lobby, so it refuses at the greeting instead.
-const GREETING: &[u8] = b"SSTC\x03";
+// Version 4 adds the seat-warmer host frames (17-19) and its snapshot config.
+const GREETING: &[u8] = b"SSTC\x04";
 const MAX_FRAME: usize = 1 << 20;
 /// The lobby holds its lock while it asks, so it never waits long.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -66,6 +64,12 @@ const SET_STANDIN_PEERS: u8 = 14;
 const ADD_PEER_PLAYER: u8 = 15;
 /// The station URL on which that player's game reaches a stand-in station.
 const PEER_STATION: u8 = 16;
+/// A seat-warmer host station: PID, name, mode, track, difficulty, grace ms.
+const ENABLE_SEAT_WARMER: u8 = 17;
+/// Ask whether a seat-warmer station has finished its stay.
+const SEAT_WARMER_READY: u8 = 18;
+/// Retire a seat-warmer station (sends DISCONNECT and frees its ports).
+const RETIRE_SEAT_WARMER: u8 = 19;
 
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -137,6 +141,8 @@ struct Snapshot {
     /// Peer servers' players whose games reach a stand-in station, by
     /// synthetic PID, with the station URLs their game is at.
     peer_players: BTreeMap<u32, Vec<String>>,
+    /// Seat-warmer host stations, by account PID.
+    seat_warmers: BTreeMap<u32, crate::fakestation::SeatWarmerConfig>,
 }
 
 impl Snapshot {
@@ -162,6 +168,15 @@ impl Snapshot {
             w = urls
                 .iter()
                 .fold(w.u32(pid).u32(urls.len() as u32), |w, url| w.string(url));
+        }
+        w = w.u32(self.seat_warmers.len() as u32);
+        for (&pid, config) in &self.seat_warmers {
+            w = w
+                .u32(pid)
+                .u8(config.mode)
+                .u8(config.track)
+                .u8(config.difficulty)
+                .u32(config.grace.as_millis().min(u128::from(u32::MAX)) as u32);
         }
         w
     }
@@ -189,6 +204,22 @@ impl Snapshot {
             let count = r.u32()?.min(16);
             let urls = (0..count).map(|_| r.string()).collect::<Option<Vec<_>>>()?;
             snapshot.peer_players.insert(pid, urls);
+        }
+        for _ in 0..r.u32()? {
+            let pid = r.u32()?;
+            let mode = r.u8()?;
+            let track = r.u8()?;
+            let difficulty = r.u8()?;
+            let grace = Duration::from_millis(u64::from(r.u32()?));
+            snapshot.seat_warmers.insert(
+                pid,
+                crate::fakestation::SeatWarmerConfig {
+                    mode,
+                    track,
+                    difficulty,
+                    grace,
+                },
+            );
         }
         Some(snapshot)
     }
@@ -366,7 +397,47 @@ impl RaceTunnels for RemoteTunnels {
 
     fn enable_fake_station(&mut self, pid: u32, name: &str) {
         self.snapshot.fakes.insert(pid, name.to_string());
+        self.snapshot.seat_warmers.remove(&pid);
         let request = Writer::default().u8(ENABLE_FAKE).u32(pid).string(name);
+        self.call(&request.0);
+    }
+
+    fn enable_seat_warmer(
+        &mut self,
+        pid: u32,
+        name: &str,
+        config: crate::fakestation::SeatWarmerConfig,
+    ) {
+        self.snapshot.fakes.insert(pid, name.to_string());
+        self.snapshot.seat_warmers.insert(pid, config);
+        let request = Writer::default()
+            .u8(ENABLE_SEAT_WARMER)
+            .u32(pid)
+            .string(name)
+            .u8(config.mode)
+            .u8(config.track)
+            .u8(config.difficulty)
+            .u32(config.grace.as_millis().min(u128::from(u32::MAX)) as u32);
+        self.call(&request.0);
+    }
+
+    fn seat_warmer_ready(&mut self) -> Option<u32> {
+        let request = Writer::default().u8(SEAT_WARMER_READY).0;
+        let answer = self.call(&request)?;
+        let mut r = Reader(&answer);
+        (r.u8()? == 1).then(|| r.u32())?
+    }
+
+    fn retire_seat_warmer(&mut self, pid: u32) {
+        self.snapshot.fakes.remove(&pid);
+        self.snapshot.seat_warmers.remove(&pid);
+        for group in &mut self.snapshot.standin_peers {
+            group.retain(|&member| member != pid);
+        }
+        self.snapshot
+            .standin_peers
+            .retain(|group| !group.is_empty());
+        let request = Writer::default().u8(RETIRE_SEAT_WARMER).u32(pid);
         self.call(&request.0);
     }
 
@@ -658,6 +729,34 @@ fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
             tunnel.enable_fake_station(pid, &name);
             Some(done)
         }
+        ENABLE_SEAT_WARMER => {
+            let pid = r.u32()?;
+            let name = r.string()?;
+            let mode = r.u8()?;
+            let track = r.u8()?;
+            let difficulty = r.u8()?;
+            let grace = Duration::from_millis(u64::from(r.u32()?));
+            tunnel.enable_seat_warmer(
+                pid,
+                &name,
+                crate::fakestation::SeatWarmerConfig {
+                    mode,
+                    track,
+                    difficulty,
+                    grace,
+                },
+            );
+            Some(done)
+        }
+        SEAT_WARMER_READY => Some(match tunnel.seat_warmer_ready() {
+            Some(pid) => Writer::default().u8(1).u32(pid).0,
+            None => vec![0],
+        }),
+        RETIRE_SEAT_WARMER => {
+            tunnel.retire_seat_warmer(r.u32()?);
+            ports_gauge(tunnel);
+            Some(done)
+        }
         FORGET_STANDIN => {
             tunnel.forget_standin(r.u32()?);
             Some(done)
@@ -729,11 +828,20 @@ fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
     let standing = tunnel.fakes();
     for &pid in &standing {
         if !snapshot.fakes.contains_key(&pid) {
-            tunnel.forget_standin(pid);
+            if tunnel.is_seat_warmer(pid) {
+                tunnel.retire_seat_warmer(pid);
+            } else {
+                tunnel.forget_standin(pid);
+            }
         }
     }
     for (&pid, name) in &snapshot.fakes {
-        if !standing.contains(&pid) {
+        let wanted_seat = snapshot.seat_warmers.get(&pid).copied();
+        if let Some(config) = wanted_seat {
+            if !standing.contains(&pid) || !tunnel.is_seat_warmer(pid) {
+                tunnel.enable_seat_warmer(pid, name, config);
+            }
+        } else if !standing.contains(&pid) || tunnel.is_seat_warmer(pid) {
             tunnel.enable_fake_station(pid, name);
         }
     }
@@ -836,6 +944,36 @@ mod tests {
         // it) and only loses its sessions; the call must reach the tunnel.
         again.forget_standin(1025);
         assert_eq!(fresh.lock().unwrap().fakes(), [1024, 1025]);
+    }
+
+    #[test]
+    fn a_tunnels_process_is_told_about_a_seat_warmer_and_retires_it() {
+        let (tunnel, address) = tunnels();
+        let mut remote = RemoteTunnels::new(address, "secret".into(), Ipv4Addr::LOCALHOST);
+        remote.connect_now();
+        let config = crate::fakestation::SeatWarmerConfig {
+            mode: 0,
+            track: 7,
+            difficulty: 1,
+            grace: Duration::from_secs(5),
+        };
+        remote.enable_seat_warmer(1030, "Seat", config);
+        assert!(tunnel.lock().unwrap().is_seat_warmer(1030));
+        // Its config travels in the snapshot, so a fresh tunnels process
+        // creates it as a seat-warmer host too.
+        let saved = remote.save();
+        let (fresh, fresh_address) = tunnels();
+        let mut again = RemoteTunnels::new(fresh_address, "secret".into(), Ipv4Addr::LOCALHOST);
+        again.restore(&saved).unwrap();
+        again.connect_now();
+        assert!(fresh.lock().unwrap().is_seat_warmer(1030));
+        // Retiring drops the fake station from the tunnels process.
+        again.retire_seat_warmer(1030);
+        assert!(fresh.lock().unwrap().fakes().is_empty());
+        assert!(!again
+            .save()
+            .windows(4)
+            .any(|w| w == 1030u32.to_le_bytes().as_slice()));
     }
 
     #[test]

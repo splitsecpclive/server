@@ -155,6 +155,24 @@ fn cls5_answer_messages(counter: u16, target: u32, b0: u8, b1: u8) -> [Vec<u8>; 
 /// One datagram to send through the tunnel port to `pid`.
 pub type Out = (u32, Vec<u8>);
 
+/// A server-hosted seat-warmer lobby: the fake station is the lobby host and
+/// publishes this map until a real guest has synced and stayed `grace` long,
+/// then it leaves so the game transfers host ownership to that guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatWarmerConfig {
+    pub mode: u8,
+    pub track: u8,
+    pub difficulty: u8,
+    pub grace: Duration,
+}
+
+impl SeatWarmerConfig {
+    /// The byte the host's 9-byte setup message carries before mode and track.
+    pub fn setup_byte(self) -> u8 {
+        (self.difficulty << 4) | 1
+    }
+}
+
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     data.get(at..at + 2)
         .map(|s| u16::from_le_bytes(s.try_into().expect("2 bytes")))
@@ -591,6 +609,18 @@ struct Peer {
     last_cars: Instant,
     /// When this peer was first seen.
     created: Instant,
+    /// Last datagram from this peer, for the seat warmer's stay check.
+    last_seen: Instant,
+    /// The guest's station URLs from its `0x14` announce (host mode).
+    guest_urls: Vec<String>,
+    /// When the guest completed the lobby join and the stay timer began.
+    host_synced_at: Option<Instant>,
+    /// Whether the host has sent its own PlayerDOHandles/PlayerSetup/etc.
+    host_objects_sent: bool,
+    /// Whether the guest's `0x14` was answered with `0x15` (host mode).
+    host_announced_seen: bool,
+    /// Whether the guest sent its `0x00` JOIN_REQUEST (host mode).
+    host_join_seen: bool,
 }
 
 impl Peer {
@@ -670,6 +700,12 @@ impl Peer {
             last_clock: now,
             last_cars: now,
             created: now,
+            last_seen: now,
+            guest_urls: Vec::new(),
+            host_synced_at: None,
+            host_objects_sent: false,
+            host_announced_seen: false,
+            host_join_seen: false,
         }
     }
 
@@ -775,6 +811,14 @@ pub struct FakeStation {
     /// pooled clock back 13 s and aborted its load, lobby 44.
     /// Reset by `clear_peers`.)
     clock_base: Option<(u32, Instant)>,
+    /// Some for a seat-warmer host station: the map it publishes and the
+    /// grace period a real guest must stay after syncing before it leaves.
+    seat_warmer: Option<SeatWarmerConfig>,
+    /// A synced guest has stayed the whole grace period; the lobby should
+    /// retire this seat warmer and let the guest take host ownership.
+    seat_warmer_ready: bool,
+    /// The station has left; ignore any further datagrams.
+    seat_warmer_left: bool,
 }
 
 impl FakeStation {
@@ -798,7 +842,61 @@ impl FakeStation {
                 .map_or(Duration::ZERO, Duration::from_secs),
             created: Instant::now(),
             clock_base: None,
+            seat_warmer: None,
+            seat_warmer_ready: false,
+            seat_warmer_left: false,
         }
+    }
+
+    /// A fake station that is the public lobby's host until a real guest
+    /// takes over. It answers as station 1 and publishes `config`'s map.
+    pub fn new_seat_warmer(pid: u32, name: &str, config: SeatWarmerConfig) -> Self {
+        let mut fake = Self::new(pid, name);
+        fake.seat_warmer = Some(config);
+        fake
+    }
+
+    pub fn is_seat_warmer(&self) -> bool {
+        self.seat_warmer.is_some()
+    }
+
+    pub fn seat_warmer_ready(&self) -> bool {
+        self.seat_warmer_ready
+    }
+
+    /// Leaves the public lobby: send a PRUDP DISCONNECT on every station
+    /// session, as the host game does when it quits, and stop answering.
+    pub fn leave_seat_warmer(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.seat_warmer.is_none() {
+            return out;
+        }
+        for pid in self.order.clone() {
+            let Some(peer) = self.peers.get_mut(&pid) else {
+                continue;
+            };
+            if peer.my_id == 0 {
+                continue;
+            }
+            let seq = peer.next_reliable();
+            let datagram = encode_packet(
+                DISCONNECT,
+                FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                peer.my_id,
+                peer.peer_sig,
+                seq,
+                [0; 4],
+                0,
+                &[],
+            );
+            out.push((pid, datagram));
+        }
+        let _ = now;
+        self.seat_warmer_ready = false;
+        self.seat_warmer_left = true;
+        self.peers.clear();
+        self.order.clear();
+        out
     }
 
     /// The single station clock (see `clock_base`): the host's
@@ -821,7 +919,10 @@ impl FakeStation {
     /// and continuous adoption keeps it from drifting through its
     /// load pauses (lobby 43's frozen elimination timer).
     fn clock_for(&self, pid: u32, now: Instant) -> u32 {
-        if self.room_host_pid == Some(pid) || self.host_pid == Some(pid) {
+        if self.seat_warmer.is_some()
+            || self.room_host_pid == Some(pid)
+            || self.host_pid == Some(pid)
+        {
             self.station_clock(now)
         } else {
             let peer = &self.peers[&pid];
@@ -930,6 +1031,12 @@ impl FakeStation {
         self.add_peer(pid, addr, url, true);
     }
 
+    /// A real guest in a seat-warmer lobby: we are the host, so this peer is
+    /// never the session's host.
+    pub fn want_guest(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
+        self.add_peer(pid, addr, url, false);
+    }
+
     /// A stand-in in the same room is a station to this one, not the
     /// session's host. Pairing runs before the host's mapping, so it
     /// must not claim `host_pid` (the stand-in would then wait for the
@@ -942,7 +1049,9 @@ impl FakeStation {
 
     fn add_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String, may_host: bool) {
         let now = Instant::now();
-        if self.host_pid.is_none() && may_host {
+        if self.seat_warmer.is_some() {
+            // In seat-warmer host mode every real player is a guest.
+        } else if self.host_pid.is_none() && may_host {
             self.host_pid = Some(pid);
         } else if self.host_pid != Some(pid) && !self.peers.contains_key(&pid) {
             log_info!("Stand-in: waiting for PID {pid} to open a session (not the lobby host)");
@@ -998,12 +1107,19 @@ impl FakeStation {
         // epoch): forget the adopted clock with the peers.
         self.clock_base = None;
         self.created = Instant::now();
+        self.seat_warmer_ready = false;
     }
 
     fn peer_mut(&mut self, pid: u32, now: Instant) -> &mut Peer {
         if !self.peers.contains_key(&pid) {
             self.order.push(pid);
-            self.peers.insert(pid, Peer::new(now));
+            let mut peer = Peer::new(now);
+            if self.seat_warmer.is_some() {
+                // Seat warmer host: we are station 1, the first real guest 2.
+                peer.my_station = (CLASS_STATION << 22) | 1;
+                peer.peer_station = (CLASS_STATION << 22) | 2;
+            }
+            self.peers.insert(pid, peer);
         }
         self.peers.get_mut(&pid).expect("just inserted")
     }
@@ -1017,6 +1133,9 @@ impl FakeStation {
         now: Instant,
     ) -> Vec<Out> {
         let mut out = Vec::new();
+        if self.seat_warmer_left {
+            return out;
+        }
         let mut packets = Vec::new();
         let mut rest = data;
         while !rest.is_empty() {
@@ -1041,9 +1160,10 @@ impl FakeStation {
             }
         }
         for packet in packets {
-            let serving = self.host_pid.is_some();
+            let serving = self.host_pid.is_some() || self.seat_warmer.is_some();
             let peer = self.peer_mut(from_pid, now);
             peer.addr = Some(from);
+            peer.last_seen = now;
             // A datagram on our port proves the peer's session exists
             // on its side. After `clear_peers` (a re-seed) the tunnel
             // may never re-ask for this peer (`want_peer` fires from
@@ -1148,14 +1268,20 @@ impl FakeStation {
                         first
                     };
                     if first {
-                        // Our CONNECT is acknowledged: announce ourselves
-                        // now, as a captured joiner does. A host does not
-                        // reciprocate the session (its own SYN and CONNECT)
-                        // until it has the announce, so waiting for the
-                        // peer's CONNECT first deadlocks (match 197: the
-                        // host SYN-ACKed, CONNECT-ACKed and pinged the
-                        // stand-in, and sent nothing more for 15 s).
-                        self.announce_if_needed(pid, now, out);
+                        if self.seat_warmer.is_some() {
+                            // Our own session is up: send the host's
+                            // station mapping and lobby objects.
+                            self.send_host_lobby(pid, now, out);
+                        } else {
+                            // Our CONNECT is acknowledged: announce ourselves
+                            // now, as a captured joiner does. A host does not
+                            // reciprocate the session (its own SYN and CONNECT)
+                            // until it has the announce, so waiting for the
+                            // peer's CONNECT first deadlocks (match 197: the
+                            // host SYN-ACKed, CONNECT-ACKed and pinged the
+                            // stand-in, and sent nothing more for 15 s).
+                            self.announce_if_needed(pid, now, out);
+                        }
                     }
                 } else {
                     let my_id = self.peers[&pid].my_id;
@@ -1236,6 +1362,10 @@ impl FakeStation {
                 let addr = self.peers[&pid].addr;
                 let mut fresh = Peer::new(now);
                 fresh.addr = addr;
+                if self.seat_warmer.is_some() {
+                    fresh.my_station = (CLASS_STATION << 22) | 1;
+                    fresh.peer_station = (CLASS_STATION << 22) | 2;
+                }
                 self.peers.insert(pid, fresh);
             }
             _ => {}
@@ -1334,11 +1464,403 @@ impl FakeStation {
     /// gone out yet, then start our own session back (captured order for a
     /// joining station).
     fn after_connect(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        if self.seat_warmer.is_some() {
+            // The host answers the joiner's announce, not the other way round.
+            return;
+        }
         if self.announce_if_needed(pid, now, out) {
             if let Some(peer) = self.peers.get_mut(&pid) {
                 peer.syn_at = Some(now + Duration::from_millis(150));
             }
         }
+    }
+
+    /// A real guest's `0x14` station announce: count, then each u16 length
+    /// (including the NUL) and text.
+    fn parse_announce_urls(message: &[u8]) -> Vec<String> {
+        if message.len() < 5 || message[0] != 0x14 {
+            return Vec::new();
+        }
+        let count = u32_at(message, 1).unwrap_or(0) as usize;
+        let mut at = 5usize;
+        let mut urls = Vec::new();
+        for _ in 0..count.min(16) {
+            let Some(len) = u16_at(message, at).map(usize::from) else {
+                break;
+            };
+            at += 2;
+            if len == 0 || at + len > message.len() {
+                break;
+            }
+            let text = String::from_utf8_lossy(&message[at..at + len]);
+            let url = text.trim_end_matches('\0').to_string();
+            if !url.is_empty() {
+                urls.push(url);
+            }
+            at += len;
+        }
+        urls
+    }
+
+    /// A station URL list stream in the form the game's class-3 station
+    /// dataset uses, with the given URLs (up to three).
+    fn url_list_stream(urls: &[String]) -> Vec<u8> {
+        let mut stream = vec![1u8];
+        for url in urls.iter().take(3) {
+            stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+            stream.extend_from_slice(url.as_bytes());
+            stream.push(0);
+        }
+        stream.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0]);
+        stream.resize(stream.len() + 15, 0);
+        stream
+    }
+
+    /// A class-0 subtype-1/3 station-registration create, in the generated
+    /// layout (the two extra bytes and the recipient byte mirror the captured
+    /// class-0 messages).
+    fn cls0_create_message(
+        counter: u32,
+        subtype: u32,
+        handle: u32,
+        master: u32,
+        recipient: u8,
+        stream: &[u8],
+    ) -> Vec<u8> {
+        let mut m = vec![0x10];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&subtype.to_le_bytes());
+        m.extend_from_slice(&handle.to_le_bytes());
+        // The extra class-0 pair after the handle: marker 0x00c0 in the
+        // captured layout, then the master station and recipient byte.
+        m.extend_from_slice(&[0xC0, 0x00]);
+        m.extend_from_slice(&master.to_le_bytes());
+        m.push(recipient);
+        let blob_len = stream.len() + 1;
+        m.extend_from_slice(&((blob_len + 4) as u32).to_le_bytes());
+        m.extend_from_slice(&(blob_len as u32).to_le_bytes());
+        m.push(1);
+        m.extend_from_slice(stream);
+        m
+    }
+
+    /// Host-side handling of one NetZ message from a real guest.
+    fn on_host_message(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        match message.first().copied().unwrap_or(0) {
+            0x14 => {
+                let urls = Self::parse_announce_urls(message);
+                let send = {
+                    let Some(peer) = self.peers.get_mut(&pid) else {
+                        return;
+                    };
+                    if !urls.is_empty() {
+                        peer.guest_urls = urls;
+                    }
+                    let first = !peer.host_announced_seen;
+                    peer.host_announced_seen = true;
+                    first
+                };
+                if send {
+                    log_info!(
+                        "Stand-in: seat warmer {} answering PID {pid}'s announce",
+                        self.pid
+                    );
+                    let packet = netz_packet(0x15, &[1, 0, 0, 0, 0]);
+                    self.send_reliable(pid, &packet, now, out);
+                }
+            }
+            0x00 => {
+                let initiate = {
+                    let Some(peer) = self.peers.get_mut(&pid) else {
+                        return;
+                    };
+                    if peer.host_join_seen {
+                        false
+                    } else {
+                        peer.host_join_seen = true;
+                        !peer.my_syn_sent
+                    }
+                };
+                if initiate {
+                    log_info!(
+                        "Stand-in: seat warmer {} opens its session to PID {pid}",
+                        self.pid
+                    );
+                    self.initiate(pid, now, out);
+                }
+            }
+            0x0D => {
+                log_info!(
+                    "Stand-in: seat warmer {} mapping acknowledged by PID {pid}",
+                    self.pid
+                );
+            }
+            0x08 => {
+                log_debug!("Stand-in: seat warmer {} outcome from PID {pid}", self.pid);
+            }
+            0x10 => self.on_host_create(pid, message, now, out),
+            0x02 => self.on_host_update(pid, message),
+            0x0A if message.len() >= 21 => self.on_kind0_event(pid, message),
+            _ => {}
+        }
+    }
+
+    fn on_host_create(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        if message.len() < 26 {
+            return;
+        }
+        let subtype = u32_at(message, 5).unwrap_or(2);
+        let handle = u32_at(message, 9).unwrap_or(0);
+        let class = handle >> 22;
+        let master_at = if subtype == 2 { 13 } else { 15 };
+        let master = u32_at(message, master_at).unwrap_or(0);
+        {
+            let Some(peer) = self.peers.get_mut(&pid) else {
+                return;
+            };
+            peer.objects.insert(handle, (class, master));
+            if class == CLASS_PLAYER_DO_HANDLES {
+                peer.guest_slot_seen = true;
+            }
+        }
+        self.after_host_inbound(pid, now, out);
+    }
+
+    fn on_host_update(&mut self, pid: u32, message: &[u8]) {
+        if message.len() < 6 {
+            return;
+        }
+        let handle = u32_at(message, 1).unwrap_or(0);
+        let class = handle >> 22;
+        if let Some(peer) = self.peers.get_mut(&pid) {
+            if class == CLASS_PLAYER_DO_HANDLES {
+                peer.guest_slot_seen = true;
+            }
+            if class == CLASS_PLAYER_SETUP && message[5] == 1 {
+                log_debug!("Stand-in: seat warmer {} got guest player data", self.pid);
+            }
+        }
+    }
+
+    /// Once the guest has sent its slot and we answered all IDGenerator
+    /// requests, the guest has completed the lobby sync; the stay timer starts.
+    fn after_host_inbound(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let send_objects = {
+            let Some(peer) = self.peers.get(&pid) else {
+                return;
+            };
+            !peer.host_objects_sent && peer.established_sent
+        };
+        if send_objects {
+            self.send_host_player_objects(pid, now, out);
+        }
+        let synced = {
+            let Some(peer) = self.peers.get(&pid) else {
+                return;
+            };
+            peer.established_sent
+                && peer.host_objects_sent
+                && peer.guest_slot_seen
+                && !peer.established_cls5.is_empty()
+                && peer.kind0_answers_sent >= peer.established_cls5.len()
+                && peer.host_synced_at.is_none()
+        };
+        if synced {
+            if let Some(peer) = self.peers.get_mut(&pid) {
+                peer.host_synced_at = Some(now);
+            }
+            log_info!(
+                "Stand-in: seat warmer {} synced with PID {pid}; staying {} ms before leaving",
+                self.pid,
+                self.seat_warmer
+                    .map(|config| config.grace.as_millis())
+                    .unwrap_or(0)
+            );
+        }
+    }
+
+    /// The host's station mapping, class-0 registrations, station/session
+    /// objects, IDGenerators, game setup (the chosen map), room state and its
+    /// own player objects, sent when the host's own PRUDP session connects.
+    fn send_host_lobby(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let Some(config) = self.seat_warmer else {
+            return;
+        };
+        let (host_station, guest_station, guest_urls) = {
+            let Some(peer) = self.peers.get_mut(&pid) else {
+                return;
+            };
+            if peer.established_sent {
+                return;
+            }
+            peer.established_sent = true;
+            peer.my_station = (CLASS_STATION << 22) | 1;
+            peer.peer_station = (CLASS_STATION << 22) | 2;
+            (peer.my_station, peer.peer_station, peer.guest_urls.clone())
+        };
+        log_info!(
+            "Stand-in: seat warmer {} hosting room toward PID {pid} (our {host_station:#x}, guest {guest_station:#x}, mode {} track {})",
+            self.pid,
+            config.mode,
+            config.track
+        );
+        let mut mapping = vec![0x01, 0x01];
+        mapping.extend_from_slice(&guest_station.to_le_bytes());
+        mapping.extend_from_slice(&host_station.to_le_bytes());
+        mapping.extend_from_slice(&[0, 0]);
+        let mut first = vec![mapping];
+        // class-0 subtype-3: the joiner's station object with its URLs.
+        let sub3_stream = {
+            let urls: Vec<String> = if guest_urls.is_empty() {
+                let peer = self.peers.get(&pid).expect("peer");
+                vec![format!("{};sid=1", self.announce_url(peer))]
+            } else {
+                guest_urls
+            };
+            Self::url_list_stream(&urls)
+        };
+        let counter = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let c = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            c
+        };
+        let sub3 = Self::cls0_create_message(
+            counter,
+            3,
+            ((guest_station & 0x3F) << 16) | 1,
+            host_station,
+            (guest_station & 0xFF) as u8,
+            &sub3_stream,
+        );
+        first.push(sub3);
+        // class-0 subtype-1: the host's station object, its blob a station handle.
+        let counter = {
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let c = peer.create_counter;
+            peer.create_counter = peer.create_counter.wrapping_add(1);
+            c
+        };
+        let sub1 = Self::cls0_create_message(
+            counter,
+            1,
+            ((host_station & 0x3F) << 16) | 1,
+            guest_station,
+            (guest_station & 0xFF) as u8,
+            &host_station.to_le_bytes(),
+        );
+        first.push(sub1);
+        self.send_bundle(pid, &first, now, out);
+
+        // Our Station object (class 3) and its URL list, before the class-5
+        // creates that name us as master.
+        let station_stream = {
+            let peer = self.peers.get(&pid).expect("peer");
+            self.station_stream(peer)
+        };
+        let station_msgs = vec![
+            self.create_message(pid, host_station, &station_stream),
+            self.update_message(host_station, 4, &[3, 0]),
+        ];
+        self.send_bundle(pid, &station_msgs, now, out);
+
+        // Session attributes object (class 4): an empty create is enough for
+        // the join; its handle is the fixed one captures show.
+        let session_handle = (CLASS_SESSION << 22) | 2;
+        let session_msg = self.create_message(pid, session_handle, &[]);
+        self.send_bundle(pid, &[session_msg], now, out);
+
+        let mut messages = Vec::new();
+        let mut handles = Vec::new();
+        for (index, b0, b1) in CLS5_OBJECTS {
+            let handle = (CLASS_ID_GENERATOR << 22) | index;
+            handles.push(handle);
+            messages.push(self.create_message(
+                pid,
+                handle,
+                &[b0, b1, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
+            ));
+        }
+        self.peers.get_mut(&pid).expect("peer").established_cls5 = handles;
+        self.send_bundle(pid, &messages, now, out);
+
+        let setup_stream = [config.setup_byte(), config.mode, config.track];
+        let mut singles = vec![
+            self.create_message(pid, (CLASS_PROMOTION_REFEREE << 22) | 1, &[]),
+            self.create_message(pid, (CLASS_SESSION_CLOCK << 22) | 3, &[]),
+            self.create_message(pid, (CLASS_LIVE_DO_ROOM << 22) | 6, &[0, 8]),
+            self.create_message(pid, (CLASS_DO_MESSAGES << 22) | 4, &[]),
+            self.create_message(pid, (CLASS_GAME_SETUP << 22) | 5, &setup_stream),
+        ];
+        let mut room_stream = vec![0u8; 97];
+        room_stream[..4].copy_from_slice(&self.station_clock(now).to_le_bytes());
+        singles.push(self.create_message(pid, (CLASS_ROOM_STATE << 22) | 7, &room_stream));
+        self.send_bundle(pid, &singles, now, out);
+
+        self.send_host_player_objects(pid, now, out);
+    }
+
+    /// The host's own player objects (classes 19, 22, 25, 26, 28) in block 0.
+    fn send_host_player_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let (created, already) = {
+            let Some(peer) = self.peers.get_mut(&pid) else {
+                return;
+            };
+            if peer.host_objects_sent {
+                return;
+            }
+            peer.host_objects_sent = true;
+            (peer.created, false)
+        };
+        let _ = already;
+        let peer_game_state = (CLASS_PEER_GAME_STATE << 22) | 1;
+        let setup = (CLASS_PLAYER_SETUP << 22) | 1;
+        let slot = (CLASS_PLAYER_DO_HANDLES << 22) | 1;
+        let live_station = (CLASS_LIVE_DO_STATION << 22) | 1;
+        let chat_participant = (CLASS_NET_CHAT_PARTICIPANT << 22) | 1;
+        let planned_gamemode = (CLASS_GAME_MODE_UPDATER << 22) | 1;
+        let planned_car = (CLASS_PLAYER_UPDATER << 22) | 1;
+        let player_stream = self.host_player_data_stream();
+        let vehicle_stream = self.vehicle_data_stream(pid);
+        let segment = self.vehicle_segment_stream(pid);
+        let elapsed_us = now.duration_since(created).as_micros() as u32;
+        let stamp2 = elapsed_us.wrapping_add(52_027_408);
+        let mut live_station_blob = vec![38u8, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        live_station_blob.extend_from_slice(&elapsed_us.to_le_bytes());
+        live_station_blob.extend_from_slice(&stamp2.to_le_bytes());
+        live_station_blob.resize(46, 0);
+        let mut chat_stream = vec![18u8, 0, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        chat_stream.extend_from_slice(&elapsed_us.to_le_bytes());
+        chat_stream.extend_from_slice(&stamp2.to_le_bytes());
+        let mut blob25 = player_stream.clone();
+        blob25.push(1);
+        blob25.extend_from_slice(&segment);
+        let slot_stream = self.slot_stream(
+            planned_gamemode,
+            1,
+            peer_game_state,
+            setup,
+            planned_car,
+            true,
+            &self.name,
+        );
+        let first = vec![
+            self.create_message(pid, peer_game_state, &[6, 0, 0, 0, 2, 0, 0, 0, 1, 0]),
+            self.create_message(pid, chat_participant, &chat_stream),
+            self.create_message(pid, live_station, &live_station_blob),
+            self.create_message(pid, setup, &blob25),
+            self.update_message(setup, 1, &player_stream),
+            self.update_message(setup, 2, &vehicle_stream),
+            self.create_message(pid, slot, &slot_stream),
+        ];
+        let second = vec![
+            self.update_message(slot, 1, &slot_stream),
+            self.update_message(peer_game_state, 1, &[2]),
+            self.update_message(live_station, 1, &live_station_blob),
+        ];
+        self.send_bundle(pid, &first, now, out);
+        self.send_bundle(pid, &second, now, out);
+        let _ = setup;
     }
 
     fn announce_payload(&self, peer: &Peer) -> Vec<u8> {
@@ -1591,6 +2113,21 @@ impl FakeStation {
                     }
                 }
             }
+            return;
+        }
+        if self.seat_warmer.is_some() {
+            for message in &messages {
+                self.on_host_message(pid, message, now, out);
+            }
+            let pending = self
+                .peers
+                .get_mut(&pid)
+                .map(|peer| std::mem::take(&mut peer.pending_answers))
+                .unwrap_or_default();
+            if !pending.is_empty() {
+                self.send_bundle(pid, &pending, now, out);
+            }
+            self.after_host_inbound(pid, now, out);
             return;
         }
         for message in &messages {
@@ -2705,11 +3242,23 @@ impl FakeStation {
     }
 
     fn player_data_stream(&self) -> Vec<u8> {
+        self.player_data_stream_for(false)
+    }
+
+    fn host_player_data_stream(&self) -> Vec<u8> {
+        self.player_data_stream_for(true)
+    }
+
+    fn player_data_stream_for(&self, host: bool) -> Vec<u8> {
         // A guest's ds1 prefix (`00 1c 00 00 00 42 00 00`, from captures):
-        // the host-style `ff ff ff ff ff ff 00 00` we sent before is what
-        // a host writes for its own player data, and applying it as a
-        // guest's at race setup crashed the host (matches 213/214).
-        let mut stream = vec![0x00, 0x1C, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00];
+        // the host-style `ff ff ff ff ff ff 00 00` is what a host writes
+        // for its own player data, and applying it as a guest's at race
+        // setup crashed the host (matches 213/214).
+        let mut stream = if host {
+            vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+        } else {
+            vec![0x00, 0x1C, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00]
+        };
         stream.extend_from_slice(&[0x57, 0x4D, 0xBA, 0x68]);
         // The name field is 16 bytes including its NUL (see
         // docs/race-protocol.md, "Player data").
@@ -3793,7 +4342,8 @@ impl FakeStation {
             // first.
             let due = {
                 let peer = &self.peers[&pid];
-                !peer.my_syn_sent
+                self.seat_warmer.is_none()
+                    && !peer.my_syn_sent
                     && peer.addr.is_some()
                     && (peer.syn_at.is_some_and(|at| now >= at)
                         // Initiate immediately only toward the lobby
@@ -3905,6 +4455,32 @@ impl FakeStation {
                 }
                 let packet = self.clock_packet(pid, now);
                 self.send_unreliable(pid, &packet, &mut out);
+            }
+            if let Some(config) = self.seat_warmer {
+                let ready = {
+                    let peer = self.peers.get_mut(&pid).expect("peer");
+                    if let Some(synced) = peer.host_synced_at {
+                        // The game pings every second; a long silence means
+                        // the guest is gone, so start the stay window again.
+                        if now.duration_since(peer.last_seen) > Duration::from_secs(5) {
+                            peer.host_synced_at = Some(now);
+                            false
+                        } else {
+                            now.duration_since(synced) >= config.grace
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if ready && !self.seat_warmer_ready && !self.seat_warmer_left {
+                    self.seat_warmer_ready = true;
+                    log_info!(
+                        "Stand-in: seat warmer {} ready to leave; guest PID {pid} stayed {} ms",
+                        self.pid,
+                        config.grace.as_millis()
+                    );
+                }
+                continue;
             }
             // Kind-0x69 stage-2 mirror toward a guest, due 250 ms
             // after the host's phase boundary (see the state-9
@@ -4246,6 +4822,15 @@ fn write_peer(out: &mut Vec<u8>, now: Instant, peer: &Peer) {
     put_age(out, now, peer.last_clock);
     put_age(out, now, peer.last_cars);
     put_age(out, now, peer.created);
+    put_age(out, now, peer.last_seen);
+    put_u32(out, peer.guest_urls.len() as u32);
+    for url in &peer.guest_urls {
+        put_string(out, url);
+    }
+    put_opt_age(out, now, peer.host_synced_at);
+    put_bool(out, peer.host_objects_sent);
+    put_bool(out, peer.host_announced_seen);
+    put_bool(out, peer.host_join_seen);
 }
 
 fn read_peer(r: &mut Reader, now: Instant) -> Option<Peer> {
@@ -4362,6 +4947,14 @@ fn read_peer(r: &mut Reader, now: Instant) -> Option<Peer> {
     peer.last_clock = get_age(r, now)?;
     peer.last_cars = get_age(r, now)?;
     peer.created = get_age(r, now)?;
+    peer.last_seen = get_age(r, now)?;
+    for _ in 0..r.u32()? {
+        peer.guest_urls.push(r.string()?);
+    }
+    peer.host_synced_at = get_opt_age(r, now)?;
+    peer.host_objects_sent = r.u8()? != 0;
+    peer.host_announced_seen = r.u8()? != 0;
+    peer.host_join_seen = r.u8()? != 0;
     Some(peer)
 }
 
@@ -4413,6 +5006,20 @@ impl FakeStation {
             put_u32(&mut out, pid);
             write_peer(&mut out, now, peer);
         }
+        if let Some(config) = self.seat_warmer {
+            out.push(1);
+            out.push(config.mode);
+            out.push(config.track);
+            out.push(config.difficulty);
+            put_u32(
+                &mut out,
+                config.grace.as_millis().min(u128::from(u32::MAX)) as u32,
+            );
+            put_bool(&mut out, self.seat_warmer_ready);
+            put_bool(&mut out, self.seat_warmer_left);
+        } else {
+            out.push(0);
+        }
         out
     }
 
@@ -4451,6 +5058,20 @@ impl FakeStation {
             let peer_pid = r.u32()?;
             let peer = read_peer(&mut r, now)?;
             fake.peers.insert(peer_pid, peer);
+        }
+        if r.u8()? != 0 {
+            let mode = r.u8()?;
+            let track = r.u8()?;
+            let difficulty = r.u8()?;
+            let grace = Duration::from_millis(u64::from(r.u32()?));
+            fake.seat_warmer = Some(SeatWarmerConfig {
+                mode,
+                track,
+                difficulty,
+                grace,
+            });
+            fake.seat_warmer_ready = r.u8()? != 0;
+            fake.seat_warmer_left = r.u8()? != 0;
         }
         Some(fake)
     }
@@ -5478,5 +6099,100 @@ mod tests {
             answered,
             "the physics updater create is answered by handle index"
         );
+    }
+
+    #[test]
+    fn seat_warmer_host_syncs_a_guest_and_becomes_ready() {
+        let host_addr: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        let guest_addr: SocketAddr = "127.0.0.1:9104".parse().unwrap();
+        let config = SeatWarmerConfig {
+            mode: 0,
+            track: 4,
+            difficulty: 1,
+            grace: Duration::from_millis(600),
+        };
+        let mut host = FakeStation::new_seat_warmer(2000, "Seat", config);
+        let mut guest = FakeStation::new(1000, "Guest");
+        host.want_guest(
+            1000,
+            Some(guest_addr),
+            "prudp:/address=127.0.0.1;port=4000".into(),
+        );
+        guest.want_peer(
+            2000,
+            Some(host_addr),
+            "prudp:/address=127.0.0.1;port=4001".into(),
+        );
+
+        let mut now = Instant::now();
+        let mut host_out: Vec<Out> = host.tick(now);
+        let mut guest_out: Vec<Out> = guest.tick(now);
+        let mut host_packets: Vec<Vec<u8>> = Vec::new();
+        let mut host_sent_setup = false;
+        for _ in 0..400 {
+            now += Duration::from_millis(200);
+            let mut next_host = Vec::new();
+            let mut next_guest = Vec::new();
+            for (dest, datagram) in host_out.drain(..) {
+                assert_eq!(dest, 1000);
+                host_packets.push(datagram.clone());
+                next_guest.extend(guest.on_datagram(2000, host_addr, &datagram, now));
+            }
+            for (dest, datagram) in guest_out.drain(..) {
+                assert_eq!(dest, 2000);
+                next_host.extend(host.on_datagram(1000, guest_addr, &datagram, now));
+            }
+            next_host.extend(host.tick(now));
+            next_guest.extend(guest.tick(now));
+            host_out = next_host;
+            guest_out = next_guest;
+            if host_packets
+                .iter()
+                .any(|d| crate::raceprotocol::match_info(d).setup == Some((0, 4)))
+            {
+                host_sent_setup = true;
+            }
+            if host
+                .peers
+                .get(&1000)
+                .and_then(|p| p.host_synced_at)
+                .is_some()
+            {
+                break;
+            }
+        }
+        assert!(host_sent_setup, "the host published its chosen map");
+        let peer = host.peers.get(&1000).expect("guest peer");
+        assert!(peer.peer_connected, "guest connected to the host");
+        assert!(peer.my_connected, "host connected to the guest");
+        assert!(peer.guest_slot_seen, "guest sent its slot");
+        assert!(peer.host_synced_at.is_some(), "guest completed lobby sync");
+        assert!(!host.peers[&1000].guest_urls.is_empty());
+        assert!(!host.seat_warmer_ready());
+        // Staying in the lobby for the grace period makes it ready to leave.
+        for _ in 0..8 {
+            now += Duration::from_millis(200);
+            let mut next_host = Vec::new();
+            let mut next_guest = Vec::new();
+            for (dest, datagram) in host_out.drain(..) {
+                assert_eq!(dest, 1000);
+                next_guest.extend(guest.on_datagram(2000, host_addr, &datagram, now));
+            }
+            for (dest, datagram) in guest_out.drain(..) {
+                assert_eq!(dest, 2000);
+                next_host.extend(host.on_datagram(1000, guest_addr, &datagram, now));
+            }
+            next_host.extend(host.tick(now));
+            next_guest.extend(guest.tick(now));
+            host_out = next_host;
+            guest_out = next_guest;
+        }
+        assert!(host.seat_warmer_ready(), "guest stayed long enough");
+        let mut leaves = host.leave_seat_warmer(now);
+        assert!(!leaves.is_empty());
+        let (dest, datagram) = leaves.remove(0);
+        assert_eq!(dest, 1000);
+        let (parsed, _) = parse_packet(&datagram).expect("disconnect packet");
+        assert_eq!(parsed.kind, DISCONNECT);
     }
 }

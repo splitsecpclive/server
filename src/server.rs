@@ -717,6 +717,8 @@ impl Server {
         // Delayed stand-in top-ups whose time has come (they
         // generate JOIN notices, flushed just below).
         self.lobbies().refresh_due_standins(Instant::now());
+        // Hand a pre-hosted seat-warmer lobby to its real guest once it stayed.
+        self.lobbies().tick_seat_warmer();
         let notices = self.lobbies().take_notices();
         // A peer's request that one of our players' games probe a station.
         let probes = self.lobbies().take_probes();
@@ -1677,6 +1679,59 @@ pub fn tunnels_token() -> io::Result<String> {
         })
 }
 
+/// The optional pre-hosted public "seat warmer" lobby
+/// (`SPLITSECPC_SEAT_WARMER=1`), with mode/track/difficulty/grace settings.
+fn seat_warmer_config() -> Option<crate::fakestation::SeatWarmerConfig> {
+    if !switched_on("SPLITSECPC_SEAT_WARMER") {
+        return None;
+    }
+    let mode = match std::env::var("SPLITSECPC_SEAT_WARMER_MODE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("race") | Some("0") => 0u8,
+        Some("elimination") | Some("3") => 3,
+        Some("survival") | Some("7") => 7,
+        Some(other) => {
+            log_warn!("SPLITSECPC_SEAT_WARMER_MODE={other:?} is not race/elimination/survival; using race");
+            0
+        }
+    };
+    let default_track = if mode == 7 { 11 } else { 4 };
+    let track = std::env::var("SPLITSECPC_SEAT_WARMER_TRACK")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|track| {
+            if mode == 7 {
+                (11..=14).contains(track)
+            } else {
+                *track <= 10
+            }
+        })
+        .unwrap_or(default_track);
+    let difficulty = std::env::var("SPLITSECPC_SEAT_WARMER_DIFFICULTY")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|difficulty| *difficulty <= 2)
+        .unwrap_or(1);
+    let grace = std::env::var("SPLITSECPC_SEAT_WARMER_GRACE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(4));
+    log_info!(
+        "Seat warmer: pre-hosted public lobby enabled (mode {mode}, track {track}, difficulty {difficulty}, grace {} s)",
+        grace.as_secs()
+    );
+    Some(crate::fakestation::SeatWarmerConfig {
+        mode,
+        track,
+        difficulty,
+        grace,
+    })
+}
+
 /// Runs the authentication server on `listen` and the secure server one port up.
 pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()> {
     let accounts = Arc::new(Database::connect(database).map_err(io::Error::other)?);
@@ -1877,6 +1932,13 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         }
     }
 
+    if let Some(seat_warmer) = seat_warmer_config() {
+        config
+            .matchmaking
+            .lock()
+            .expect("lobby lock")
+            .ensure_seat_warmer(seat_warmer);
+    }
     if let Some(tunnel) = config
         .matchmaking
         .lock()
@@ -1946,7 +2008,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     Ok(())
 }
 
-const STATE_VERSION: u8 = 6; // 6: the stand-in pool and the stand-ins' sessions
+const STATE_VERSION: u8 = 7; // 7: the seat-warmer public lobby state
 
 /// What is kept in the database between two runs.
 struct SavedState {

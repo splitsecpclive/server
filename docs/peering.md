@@ -87,7 +87,7 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   tunnel knows peer players' station addresses and carries the stand-in's traffic to the
   peer's game. An observer stays online while stand-ins are hosted even with no local game
   signed in. Control protocol frames 15 (`ADD_PEER_PLAYER`) and 16 (`PEER_STATION`) and the
-  snapshot's peer players require greeting `SSTC\x03`, so the lobby server and tunnels
+  snapshot's peer players require greeting `SSTC\x04`, so the lobby server and tunnels
   processes must be deployed on the same image.
 - Capacity: with peering on, the statistics divisor is 8 (7 pair ports + 1 uplink), 7 otherwise.
 

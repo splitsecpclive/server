@@ -106,7 +106,20 @@ Environment:
                        each)
   SPLITSECPC_STANDIN_AI
                        clear the stand-in slot's human byte so the host
-                       remaps it onto an AI driver (experiment)";
+                       remaps it onto an AI driver (experiment)
+  SPLITSECPC_SEAT_WARMER
+                       pre-host one public lobby with a server-chosen map
+                       using a fake host station; it leaves after a real
+                       guest has synced and stayed (needs the race tunnel)
+  SPLITSECPC_SEAT_WARMER_MODE
+                       race (default), elimination or survival
+  SPLITSECPC_SEAT_WARMER_TRACK
+                       track id 0-14 (default 4, or 11 for survival)
+  SPLITSECPC_SEAT_WARMER_DIFFICULTY
+                       AI difficulty 0-2 (default 1)
+  SPLITSECPC_SEAT_WARMER_GRACE_SECS
+                       how long the guest must stay after syncing before the
+                       seat warmer leaves (default 4)";
 
 fn spike(address: &str, name: &str, password: &str) -> io::Result<()> {
     peer::spike(address, name, password).map_err(|error| io::Error::other(error.to_string()))

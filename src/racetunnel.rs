@@ -1094,6 +1094,65 @@ impl RaceTunnel {
         log_info!("Race tunnel: stand-in station PID {pid} ({name}) answering its ports");
     }
 
+    /// Answers ports with a seat-warmer host station: it pre-hosts a public
+    /// lobby and leaves after a real guest has synced and stayed.
+    pub fn enable_seat_warmer(
+        &mut self,
+        pid: u32,
+        name: &str,
+        config: crate::fakestation::SeatWarmerConfig,
+    ) {
+        let mut table = self.table.lock().expect("tunnel lock");
+        table.fakes.insert(
+            pid,
+            crate::fakestation::FakeStation::new_seat_warmer(pid, name, config),
+        );
+        log_info!(
+            "Race tunnel: seat-warmer station PID {pid} ({name}) hosting mode {} track {}",
+            config.mode,
+            config.track
+        );
+    }
+
+    pub fn is_seat_warmer(&self, pid: u32) -> bool {
+        let table = self.table.lock().expect("tunnel lock");
+        table
+            .fakes
+            .get(&pid)
+            .is_some_and(|fake| fake.is_seat_warmer())
+    }
+
+    /// The seat-warmer station that has finished its stay and is ready to
+    /// leave its lobby, if any.
+    pub fn seat_warmer_ready(&self) -> Option<u32> {
+        let table = self.table.lock().expect("tunnel lock");
+        table
+            .fakes
+            .values()
+            .find(|fake| fake.is_seat_warmer() && fake.seat_warmer_ready())
+            .map(|fake| fake.pid())
+    }
+
+    /// Retires a seat-warmer station: sends PRUDP DISCONNECT to its guest(s),
+    /// drops its fake station and frees its tunnel ports.
+    pub fn retire_seat_warmer(&mut self, pid: u32) {
+        let mut table = self.table.lock().expect("tunnel lock");
+        let outs = table
+            .fakes
+            .get_mut(&pid)
+            .map(|fake| fake.leave_seat_warmer(Instant::now()))
+            .unwrap_or_default();
+        if !outs.is_empty() {
+            send_fake_outs(&mut table, pid, outs);
+        }
+        table.fakes.remove(&pid);
+        table.players.remove(&pid);
+        table.remote_players.remove(&pid);
+        table.active.remove(&pid);
+        table.ports.retain(|key, _| key.0 != pid && key.1 != pid);
+        log_info!("Race tunnel: retired seat-warmer station PID {pid}");
+    }
+
     /// Starts recording a race whose DB row was just created.
     pub fn start_match(&mut self, id: Uuid, participants: &[u32], info: MatchInfo) {
         let accounts = self.table.lock().expect("tunnel lock").accounts.clone();
@@ -1430,8 +1489,14 @@ impl RaceTunnel {
                 .map(|port| format!("prudp:/address={};port={}", self.ip, port.number))
                 .unwrap_or_default();
             let is_standin = table.fakes.contains_key(&real);
+            let host = table
+                .fakes
+                .get(&fake_pid)
+                .is_some_and(|fake| fake.is_seat_warmer());
             if let Some(fake) = table.fakes.get_mut(&fake_pid) {
-                if is_standin {
+                if host {
+                    fake.want_guest(real, addr, url);
+                } else if is_standin {
                     fake.want_station_peer(real, addr, url);
                 } else {
                     fake.want_peer(real, addr, url);
@@ -1565,6 +1630,21 @@ pub trait RaceTunnels: Send {
     /// forwarding them (in this process, or in the tunnels process over its
     /// control connection).
     fn enable_fake_station(&mut self, _pid: u32, _name: &str) {}
+    /// A seat-warmer host station: it owns a pre-hosted public lobby.
+    fn enable_seat_warmer(
+        &mut self,
+        _pid: u32,
+        _name: &str,
+        _config: crate::fakestation::SeatWarmerConfig,
+    ) {
+    }
+    /// The seat-warmer station ready to leave its lobby, if any.
+    fn seat_warmer_ready(&mut self) -> Option<u32> {
+        None
+    }
+    /// Sends DISCONNECT from a seat-warmer station and removes its fake
+    /// station and ports.
+    fn retire_seat_warmer(&mut self, _pid: u32) {}
     /// Drops a stand-in station's peer sessions, for when it leaves
     /// its last lobby.
     fn forget_standin(&mut self, _pid: u32) {}
@@ -1617,6 +1697,20 @@ impl RaceTunnels for RaceTunnel {
     }
     fn enable_fake_station(&mut self, pid: u32, name: &str) {
         RaceTunnel::enable_fake_station(self, pid, name);
+    }
+    fn enable_seat_warmer(
+        &mut self,
+        pid: u32,
+        name: &str,
+        config: crate::fakestation::SeatWarmerConfig,
+    ) {
+        RaceTunnel::enable_seat_warmer(self, pid, name, config);
+    }
+    fn seat_warmer_ready(&mut self) -> Option<u32> {
+        RaceTunnel::seat_warmer_ready(self)
+    }
+    fn retire_seat_warmer(&mut self, pid: u32) {
+        RaceTunnel::retire_seat_warmer(self, pid);
     }
     fn forget_standin(&mut self, pid: u32) {
         RaceTunnel::forget_standin(self, pid);

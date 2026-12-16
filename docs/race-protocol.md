@@ -792,6 +792,28 @@ listing), it must, per real station:
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).
 
+### Seat-warmer host station
+
+The server can also run a fake **host** station (`FakeStation::new_seat_warmer`)
+to pre-host a public lobby with a map it chooses. It answers as station 1
+(`0x00C00001`) and the real guest as station 2 (`0x00C00002`): on the guest's
+`0x14` announce it answers `0x15`; on its `0x00` join request it opens its own
+PRUDP session back; after its CONNECT is acknowledged it sends the ver-01
+mapping, synthesized class-0 subtype-3/1 registrations, its Station and
+Session objects, the 21 IDGenerators, the singletons including the GameSetup
+(class 24; the `02 05 00 00 06 01 <b6> <mode> <track>` create carrying the
+server's map) and RoomState (class 27; the 124-byte create with the lobby
+stamp and zeroed slots), then its own player objects (classes 19, 22, 25, 26,
+28) in block 0. It answers the guest's kind-0 IDGenerator requests using the
+captured table (granting the guest block 1 as the normal second station), and
+accepts the guest's created objects. After the guest has sent its slot and
+stayed `grace`, the server sends it a PRUDP DISCONNECT from the fake host and
+removes the lobby with a `NOTIFY_GONE` notification, so the guest game can
+create its own lobby/host as it does when a real host leaves. The host role is
+implemented in `src/fakestation.rs` and enabled by `SPLITSECPC_SEAT_WARMER=1`
+(`README.md`); it is unit-tested with a synthetic guest, not yet tried
+against the retail game.
+
 The AI pool's surnames are reserved account names (`accounts::valid_name`:
 all 92 in `data/ai-drivers.tsv`, plus `AI` and `Stand-in`/`Stand-in N`;
 the game's own registration, the website's game accounts and the

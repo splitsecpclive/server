@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
+use crate::fakestation::SeatWarmerConfig;
 use crate::metrics;
 use crate::peer::{self, is_peer_gid, is_peer_pid};
 use crate::racetunnel::RaceTunnels;
@@ -252,6 +253,12 @@ pub struct Matchmaking {
     peer_players: HashMap<u32, PeerPlayer>,
     /// The key of the last mirror snapshot sent to the manager.
     peer_sent: Vec<u8>,
+    /// The active seat-warmer host station and the pre-hosted public lobby it
+    /// owns until a real guest has synced and stayed long enough.
+    seat_warmer: Option<SeatWarmer>,
+    /// Next account/display index for a new stand-in station, kept across
+    /// retirements so names and accounts are never reused for another pid.
+    next_standin: usize,
     /// Probes peers asked of our players' games, for the server to make.
     probes: Vec<(u32, String)>,
 }
@@ -267,6 +274,13 @@ pub struct PeerPlayer {
 struct Standin {
     pid: u32,
     name: String,
+}
+
+#[derive(Clone, Copy)]
+struct SeatWarmer {
+    pid: u32,
+    config: SeatWarmerConfig,
+    gathering: u32,
 }
 
 /// One player's place in a [`StateSnapshot`] (see [`Matchmaking::snapshot`]).
@@ -383,6 +397,7 @@ impl Matchmaking {
             pid: STANDIN_PID,
             name: standin_display_name(0),
         }];
+        self.next_standin = self.next_standin.max(self.standins.len());
     }
 
     /// The stand-ins as real stations (`SPLITSECPC_STANDIN_PEER`): dedicated
@@ -397,6 +412,7 @@ impl Matchmaking {
                 name: name.clone(),
             })
             .collect();
+        self.next_standin = self.next_standin.max(self.standins.len());
         self.standin_peer = true;
         // A seeded pool does not grow.
         self.standin_limit = Some(self.standins.len());
@@ -418,6 +434,127 @@ impl Matchmaking {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(12),
         );
+    }
+
+    /// Whether `pid` is the active seat-warmer host station.
+    pub fn is_seat_warmer(&self, pid: u32) -> bool {
+        self.seat_warmer.is_some_and(|seat| seat.pid == pid)
+    }
+
+    /// Starts the pre-hosted public lobby if none is active. Returns false if
+    /// the accounts or race tunnel are not available.
+    pub fn ensure_seat_warmer(&mut self, config: SeatWarmerConfig) -> bool {
+        if self.seat_warmer.is_some() {
+            return true;
+        }
+        let Some(accounts) = self.accounts.clone() else {
+            log_warn!("Seat warmer: no accounts store; not starting");
+            return false;
+        };
+        let Some(ip) = self.race_tunnel.as_ref().map(|tunnel| tunnel.ip()) else {
+            log_warn!("Seat warmer: no race tunnel; not starting");
+            return false;
+        };
+        let index = self.next_standin;
+        self.next_standin += 1;
+        let account_name = suffixed("Stand-in", index);
+        let display_name = standin_display_name(index);
+        let existing = accounts.by_name(&account_name).ok().flatten();
+        let pid = match existing {
+            Some(account) => Some(account.pid),
+            None => match accounts.create(&account_name, [0; 16]) {
+                Ok(true) => accounts
+                    .by_name(&account_name)
+                    .ok()
+                    .flatten()
+                    .map(|account| account.pid),
+                _ => None,
+            },
+        };
+        let Some(pid) = pid.filter(|pid| *pid < 65536) else {
+            log_warn!("Seat warmer: could not allocate account {account_name:?}");
+            return false;
+        };
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.enable_seat_warmer(pid, &display_name, config);
+        }
+        self.standin_peer = true;
+        self.standins.push(Standin {
+            pid,
+            name: display_name.clone(),
+        });
+        self.names.insert(pid, display_name.clone());
+        self.stations.insert(
+            pid,
+            vec![format!("prudp:/address={ip};port=9;sid=15;type=3")],
+        );
+        self.last_id += 1;
+        let id = self.last_id;
+        let mut tail = Vec::new();
+        for value in [1u32, u32::from(config.mode), 0, 0, 0, 0, 1, 0, 0, 0] {
+            tail.extend_from_slice(&value.to_le_bytes());
+        }
+        let gathering = Gathering {
+            kind: "ATVGameSession".into(),
+            id,
+            owner: pid,
+            host: pid,
+            min: 2,
+            max: 8,
+            settings: [1, 0, 0, 0],
+            description: display_name.clone(),
+            tail,
+            participants: vec![pid],
+        };
+        self.gatherings.insert(id, gathering);
+        self.seat_warmer = Some(SeatWarmer {
+            pid,
+            config,
+            gathering: id,
+        });
+        log_info!(
+            "Public lobby: seat warmer {} (PID {pid}) pre-hosting lobby {id}: mode {}, track {}, difficulty {}, grace {} ms",
+            display_name,
+            config.mode,
+            config.track,
+            config.difficulty,
+            config.grace.as_millis()
+        );
+        true
+    }
+
+    /// Called from the secure server's tick: retires the seat-warmer lobby
+    /// once its fake host reports the guest has synced and stayed.
+    pub fn tick_seat_warmer(&mut self) {
+        let Some(seat) = self.seat_warmer else {
+            return;
+        };
+        let ready = self
+            .race_tunnel
+            .as_mut()
+            .and_then(|tunnel| tunnel.seat_warmer_ready());
+        if ready != Some(seat.pid) {
+            return;
+        }
+        log_info!(
+            "Public lobby: seat warmer PID {} leaving lobby {}; transferring ownership to its guest",
+            seat.pid,
+            seat.gathering
+        );
+        self.remove(seat.gathering);
+    }
+
+    /// Removes the seat-warmer station's identity and retires its fake host.
+    fn cleanup_seat_warmer(&mut self, pid: u32) {
+        if self.seat_warmer.is_some_and(|seat| seat.pid == pid) {
+            self.seat_warmer = None;
+        }
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.retire_seat_warmer(pid);
+        }
+        self.standins.retain(|standin| standin.pid != pid);
+        self.stations.remove(&pid);
+        self.names.remove(&pid);
     }
 
     /// Runs any delayed stand-in top-ups whose time has come.
@@ -446,7 +583,8 @@ impl Matchmaking {
             return None;
         }
         let accounts = self.accounts.as_ref()?;
-        let index = self.standins.len();
+        let index = self.next_standin;
+        self.next_standin += 1;
         let account_name = suffixed("Stand-in", index);
         // Every stand-in's display name is a static surname from the fixed
         // AI driver table from allocation (see `standin_display_name`): the
@@ -592,6 +730,20 @@ impl Matchmaking {
         for standin in &self.standins {
             w = w.u32(standin.pid).string(&standin.name);
         }
+        w = w.u32(self.next_standin as u32);
+        match self.seat_warmer {
+            Some(seat) => {
+                w = w
+                    .u8(1)
+                    .u32(seat.pid)
+                    .u8(seat.config.mode)
+                    .u8(seat.config.track)
+                    .u8(seat.config.difficulty)
+                    .u32(seat.config.grace.as_millis().min(u128::from(u32::MAX)) as u32)
+                    .u32(seat.gathering);
+            }
+            None => w = w.u8(0),
+        }
         let tunnel = self.race_tunnel.as_ref().map(|tunnel| tunnel.save());
         w.buffer(&tunnel.unwrap_or_default()).0
     }
@@ -634,6 +786,25 @@ impl Matchmaking {
             let pid = r.u32()?;
             let name = r.string()?;
             self.standins.push(Standin { pid, name });
+        }
+        self.next_standin = r.u32()? as usize;
+        if r.u8()? != 0 {
+            let pid = r.u32()?;
+            let mode = r.u8()?;
+            let track = r.u8()?;
+            let difficulty = r.u8()?;
+            let grace = Duration::from_millis(u64::from(r.u32()?));
+            let gathering = r.u32()?;
+            self.seat_warmer = Some(SeatWarmer {
+                pid,
+                config: SeatWarmerConfig {
+                    mode,
+                    track,
+                    difficulty,
+                    grace,
+                },
+                gathering,
+            });
         }
         // Signed-in players are shadowed on the peers again.
         let mut present: Vec<u32> = self.stations.keys().copied().collect();
@@ -1234,7 +1405,11 @@ impl Matchmaking {
                 self.notify(pid, gathering.owner, NOTIFY_GONE, [id, 0], "");
             }
         }
-        self.remove_standin(id, false);
+        if self.is_seat_warmer(gathering.owner) {
+            self.cleanup_seat_warmer(gathering.owner);
+        } else {
+            self.remove_standin(id, false);
+        }
     }
 
     /// Closes a lobby by force and returns the PIDs that were in it, so
@@ -1328,6 +1503,18 @@ impl Matchmaking {
         if !self.same_pool(pid, owner) {
             return Err(ERROR_ACCESS_DENIED);
         }
+        if self.is_seat_warmer(owner)
+            && self.gatherings.get(&id).is_some_and(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .any(|&participant| participant != owner)
+            })
+        {
+            // A seat-warmer pre-hosted lobby holds one real guest; it will
+            // transfer host ownership to that guest and disappear.
+            return Err(ERROR_SESSION_FULL);
+        }
         // A real player must be able to take a slot a stand-in holds: free
         // slots (last stand-in first) until the lobby has room.
         while self.gatherings.get(&id).is_some_and(|gathering| {
@@ -1378,6 +1565,7 @@ impl Matchmaking {
             && players >= 2
             && !self.is_standin(pid)
             && !is_peer_gid(id)
+            && !self.is_seat_warmer(owner)
         {
             log_info!("Match history: lobby {id} was never launched; starting its match on a join");
             self.start_lobby_match(id);
@@ -1404,6 +1592,13 @@ impl Matchmaking {
             self.notify(owner, pid, NOTIFY_LEAVE, [id, pid], "");
         }
         if left {
+            if self.is_seat_warmer(owner) {
+                // The guest left the pre-hosted lobby before the handoff: drop
+                // the host's peer session state so the next guest starts fresh.
+                if let Some(tunnel) = &mut self.race_tunnel {
+                    tunnel.forget_standin(owner);
+                }
+            }
             self.refresh_standin(id);
         }
         left
@@ -1424,10 +1619,26 @@ impl Matchmaking {
     /// its limit) gets none. They leave again when a third real player
     /// joins or the lobby stops being public.
     fn refresh_standin(&mut self, id: u32) {
-        if self.standins.is_empty() && !self.standin_peer {
+        let seat_pid = self.seat_warmer.map(|seat| seat.pid);
+        if self
+            .gatherings
+            .get(&id)
+            .is_some_and(|gathering| Some(gathering.owner) == seat_pid)
+        {
+            // The pre-hosted seat-warmer lobby waits for a real guest; it is
+            // not topped up with guest stand-ins (that could start a race
+            // before the real guest takes host ownership).
             return;
         }
-        let standins = self.standins.clone();
+        let standins: Vec<Standin> = self
+            .standins
+            .iter()
+            .filter(|standin| Some(standin.pid) != seat_pid)
+            .cloned()
+            .collect();
+        if standins.is_empty() && !self.standin_peer {
+            return;
+        }
         let is_standin = |p: u32| standins.iter().any(|s| s.pid == p);
         let (host, at, desired, present, real, free) = {
             let Some(gathering) = self.gatherings.get(&id) else {
@@ -2264,6 +2475,186 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct RecordedTunnel {
+        ready: Option<u32>,
+        configs: Vec<(u32, SeatWarmerConfig)>,
+        retired: Vec<u32>,
+        forgotten: Vec<u32>,
+        peers: HashSet<u32>,
+    }
+
+    struct RecordingTunnel {
+        state: Arc<std::sync::Mutex<RecordedTunnel>>,
+    }
+
+    impl RecordingTunnel {
+        fn new() -> (Self, Arc<std::sync::Mutex<RecordedTunnel>>) {
+            let state = Arc::new(std::sync::Mutex::new(RecordedTunnel::default()));
+            (
+                RecordingTunnel {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl RaceTunnels for RecordingTunnel {
+        fn ip(&self) -> std::net::Ipv4Addr {
+            std::net::Ipv4Addr::new(192, 0, 2, 30)
+        }
+        fn set_player(&mut self, _pid: u32, _address: SocketAddr) {}
+        fn forget(&mut self, pid: u32) {
+            self.state.lock().unwrap().peers.remove(&pid);
+        }
+        fn port(&mut self, viewer: u32, target: u32) -> std::io::Result<u16> {
+            let mut state = self.state.lock().unwrap();
+            state.peers.insert(viewer);
+            state.peers.insert(target);
+            Ok(31200)
+        }
+        fn target(&mut self, _viewer: u32, _number: u16) -> Option<u32> {
+            None
+        }
+        fn start_match(
+            &mut self,
+            _id: Uuid,
+            _participants: &[u32],
+            _info: crate::racetunnel::MatchInfo,
+        ) {
+        }
+        fn add_player(&mut self, _session: Uuid, _pid: u32) {}
+        fn end_match(&mut self, _session: Uuid) {}
+        fn enable_fake_station(&mut self, pid: u32, _name: &str) {
+            self.state.lock().unwrap().peers.insert(pid);
+        }
+        fn enable_seat_warmer(&mut self, pid: u32, _name: &str, config: SeatWarmerConfig) {
+            let mut state = self.state.lock().unwrap();
+            state.configs.push((pid, config));
+            state.peers.insert(pid);
+        }
+        fn seat_warmer_ready(&mut self) -> Option<u32> {
+            self.state.lock().unwrap().ready
+        }
+        fn retire_seat_warmer(&mut self, pid: u32) {
+            let mut state = self.state.lock().unwrap();
+            state.retired.push(pid);
+            state.peers.remove(&pid);
+        }
+        fn forget_standin(&mut self, pid: u32) {
+            self.state.lock().unwrap().forgotten.push(pid);
+        }
+        fn set_standin_peers(&mut self, _present: &[u32]) {}
+        fn ports(&self) -> Option<usize> {
+            Some(self.state.lock().unwrap().peers.len())
+        }
+        fn save(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn restore(&mut self, _data: &[u8]) -> Option<()> {
+            Some(())
+        }
+        fn lobby_stopping(&mut self) {}
+    }
+
+    #[test]
+    fn seat_warmer_prehosts_a_public_lobby_and_hands_it_over() {
+        let (tunnel, tunnel_state) = RecordingTunnel::new();
+        let mut lobby = Matchmaking {
+            accounts: Some(
+                Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>
+            ),
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Default::default()
+        };
+        let config = SeatWarmerConfig {
+            mode: 0,
+            track: 7,
+            difficulty: 1,
+            grace: Duration::from_secs(5),
+        };
+        assert!(lobby.ensure_seat_warmer(config));
+        assert_eq!(lobby.gatherings.len(), 1);
+        let (id, seat) = {
+            let (&id, gathering) = lobby.gatherings.iter().next().unwrap();
+            (
+                id,
+                (
+                    gathering.owner,
+                    gathering.host,
+                    gathering.participants.clone(),
+                ),
+            )
+        };
+        assert_eq!(seat, (seat.0, seat.1, vec![seat.0]));
+        assert_eq!(lobby.gatherings[&id].kind, "ATVGameSession");
+        assert_eq!(lobby.gatherings[&id].is_public(), Some(true));
+        assert_eq!(lobby.gatherings[&id].mode(), Some(0));
+        assert_eq!(lobby.gatherings[&id].description, "ARMSTRONG");
+        assert!(lobby.is_seat_warmer(seat.0));
+        assert!(lobby.is_standin(seat.0));
+        assert_eq!(lobby.public_lobbies().len(), 1);
+        assert!(lobby.public_lobbies()[0].players[0].standin);
+
+        // A real guest joins; no guest stand-ins are topped up into the
+        // pre-hosted lobby, and a second real guest is refused.
+        assert_eq!(lobby.join(1001, id, "").unwrap(), ());
+        assert_eq!(lobby.gatherings[&id].participants, [seat.0, 1001]);
+        let urls = lobby.stations_for(1001, seat.0).expect("seat warmer URL");
+        assert!(urls[0].contains("192.0.2.30") && urls[0].contains("port=31200"));
+        assert_eq!(lobby.join(1002, id, ""), Err(ERROR_SESSION_FULL));
+
+        // The guest leaves before the handoff: the fake host's session is
+        // forgotten, the lobby stays pre-hosted for the next guest.
+        assert!(lobby.leave(1001, id));
+        assert_eq!(lobby.gatherings[&id].participants, [seat.0]);
+
+        // A new guest joins and stays; once the tunnel reports the seat
+        // warmer ready, the lobby is removed, its guest is told it is gone,
+        // and the seat-warmer fake is retired.
+        assert_eq!(lobby.join(1003, id, "").unwrap(), ());
+        tunnel_state.lock().unwrap().ready = Some(seat.0);
+        lobby.tick_seat_warmer();
+        assert!(lobby.gatherings.is_empty());
+        assert!(lobby.seat_warmer.is_none());
+        assert!(!lobby.is_standin(seat.0));
+        assert!(lobby.take_notices().iter().any(|notice| {
+            notice.to == 1003 && notice.kind == NOTIFY_GONE && notice.source == seat.0
+        }));
+        let retired = tunnel_state.lock().unwrap().retired.clone();
+        assert!(retired.contains(&seat.0));
+    }
+
+    #[test]
+    fn a_seat_warmer_state_survives_save_and_restore() {
+        let mut lobby = Matchmaking {
+            accounts: Some(
+                Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>
+            ),
+            race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
+            ..Default::default()
+        };
+        let config = SeatWarmerConfig {
+            mode: 3,
+            track: 2,
+            difficulty: 2,
+            grace: Duration::from_secs(4),
+        };
+        assert!(lobby.ensure_seat_warmer(config));
+        let saved = lobby.save();
+        let mut restored = Matchmaking {
+            race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
+            ..Default::default()
+        };
+        restored.restore(&saved).unwrap();
+        let seat = restored.seat_warmer.expect("seat warmer restored");
+        assert_eq!(seat.config, config);
+        assert!(restored.gatherings.contains_key(&seat.gathering));
+        assert!(restored.is_seat_warmer(seat.pid));
+        assert_eq!(restored.standins.len(), 1);
     }
 
     #[test]
