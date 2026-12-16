@@ -1163,6 +1163,44 @@ is up and is null on the main menu and episode select (differential
 sampling between screens in the live process, 2026-12-12); the overlay's
 login-screen key hints gate on it.
 
+#### The 3D front-end menus and their highlighted item (checked live 2026-12-16)
+
+The main menu, online menu, mode/episode/event select, options and other 3D
+front-end screens are C++ layer objects, not Scaleform screens. The front-end
+**layer** manager singleton is at `0xD64E04`: `+0x04` is a table of `0x98`-byte
+entries whose `+0x94` points at the layer object (the layer id is the table
+index), `+0x24` is the active layer stack count, and `+0x28` is the stack of
+layer ids. The top of the stack is the active layer: `[7, 9]` on the main menu
+(id 9 = `cMainMenu`, vptr `0xBB0F1C`), `[7, 9, 27]` on the online menu (id 27
+= `cOnlinePlay`, vptr `0xBAFAD4`), and 46 = `cLobby` (vptr `0xBAF814`, which
+has no `cDynamicMenu`).
+
+Each 3D menu layer owns a `System::UI::cDynamicMenu` (vptr `0xBABBB4`;
+`cMainMenu` stores it at `+0x140` and its config at `+0x148`, `cOnlinePlay`
+at `+0x13C` and `+0x140`). Its config object at `+0x88` points back to the
+owning screen at config `+0x04`, so the active menu can be found without
+hard-coding those per-class offsets. `Configure` is `0x45E230`. The menu's
+public state is:
+
+| Offset | Meaning |
+|---|---|
+| `+0x58` | current (base) menu item index, 0-based |
+| `+0x60` / `+0x64` | pending selection queue count / 3-dword array |
+| `+0x7C` | item count passed to `Configure` (main menu 10, online play 3) |
+| `+0x88` | config object (`+0x04` = owning screen) |
+
+`cDynamicMenu::GetMenuPosition` (`0x44EA00`) returns the newest queued index
+when the queue is non-empty, otherwise `+0x58`. Input handlers call the step
+helpers `0x45DBF0` / `0x45DC70` (right/left, via `0x45DB70`), and the
+per-frame update compares every item with that index and passes a selected
+bool to the config object's vfunc at `[config vtable+4]` (for `cMainMenu`
+`0x47E2C0`). That vfunc calls `SetActive` on the tile's
+`FE_MediaModule03_Movie` and directly invokes `PlaySelectedLoop` /
+`PlayDeselectedLoop`, so the Scaleform setter/invoke capture alone does not
+show the selection (the bool in `SetActive(label, true)` is not it). The main
+menu's item label and help tables at `0xD6FBE0` and `0xD6FBEC` (ten entries
+each) are game data and are not copied here.
+
 #### The prompt bar (the ESC/Enter row at the bottom of every menu)
 
 One shared bar draws the bottom-row prompts (`ESC BACK`, `Enter SELECT`, …)
