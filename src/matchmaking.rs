@@ -311,6 +311,26 @@ pub struct LobbyState {
     pub match_id: Option<Uuid>,
 }
 
+/// One public lobby as the website shows it: no addresses, no station
+/// URLs, nothing about a player but the name the lobby shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicLobby {
+    pub id: u32,
+    pub mode: Option<&'static str>,
+    pub min: u16,
+    pub max: u16,
+    pub players: Vec<PublicLobbyPlayer>,
+    /// The match row of the lobby's last launch, while known; the website
+    /// links it only while that match is live.
+    pub match_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicLobbyPlayer {
+    pub name: String,
+    pub standin: bool,
+}
+
 /// One pending invitation in a [`StateSnapshot`].
 #[derive(Debug, Clone, Serialize)]
 pub struct InvitationState {
@@ -1698,6 +1718,49 @@ impl Matchmaking {
         }
     }
 
+    /// The open public lobbies, for the website's live page: who is in
+    /// each and, while known, its last match. Private lobbies are never
+    /// listed.
+    pub fn public_lobbies(&self) -> Vec<PublicLobby> {
+        let mut lobbies: Vec<PublicLobby> = self
+            .gatherings
+            .values()
+            .filter(|gathering| gathering.is_public() == Some(true))
+            .map(|gathering| PublicLobby {
+                id: gathering.id,
+                mode: gathering.mode().map(|mode| match mode {
+                    0 => "race",
+                    1 => "elimination",
+                    _ => "survival",
+                }),
+                min: gathering.min,
+                max: gathering.max,
+                players: gathering
+                    .participants
+                    .iter()
+                    .filter_map(|pid| {
+                        let standin = self.is_standin(*pid);
+                        let name = self
+                            .names
+                            .get(pid)
+                            .cloned()
+                            .or_else(|| self.peer_players.get(pid).map(|p| p.name.clone()))
+                            .or_else(|| {
+                                self.standins
+                                    .iter()
+                                    .find(|standin| standin.pid == *pid)
+                                    .map(|standin| standin.name.clone())
+                            })?;
+                        Some(PublicLobbyPlayer { name, standin })
+                    })
+                    .collect(),
+                match_id: self.matches.get(&gathering.id).copied(),
+            })
+            .collect();
+        lobbies.sort_by_key(|lobby| lobby.id);
+        lobbies
+    }
+
     /// Every lobby and registered player at once, for the operator
     /// snapshot (`GET /api/v1/state`, the `status` command). Station
     /// URLs hold addresses, so this stays behind the API token.
@@ -2092,6 +2155,30 @@ mod tests {
         assert_eq!(standin_display_name(0, false, "Stand-in"), "Stand-in");
         assert_eq!(standin_display_name(1, false, "Stand-in"), "Stand-in 2");
         assert_eq!(standin_display_name(0, false, ""), "");
+    }
+
+    #[test]
+    fn public_lobbies_list_only_public_ones_with_names() {
+        let mut matchmaking = Matchmaking::default();
+        matchmaking.names.insert(1000, "HOST".into());
+        matchmaking.names.insert(1001, "GUEST".into());
+        matchmaking
+            .stations
+            .insert(1001, vec!["prudp:/address=192.0.2.1;port=9103".into()]);
+        matchmaking
+            .gatherings
+            .insert(7, gathering(7, 3, 2, &[1000]));
+        matchmaking
+            .gatherings
+            .insert(8, gathering(8, 3, 1, &[1001]));
+        let lobbies = matchmaking.public_lobbies();
+        assert_eq!(lobbies.len(), 1);
+        assert_eq!(lobbies[0].id, 8);
+        assert_eq!(lobbies[0].mode, Some("elimination"));
+        assert_eq!(lobbies[0].players[0].name, "GUEST");
+        assert!(!serde_json::to_string(&lobbies)
+            .unwrap()
+            .contains("192.0.2.1"));
     }
 
     #[test]

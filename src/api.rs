@@ -875,6 +875,29 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                 Err(message) => account_error(AccountError::Database(message)),
             }
         }
+        // Open public lobbies, so the website can show a lobby before its
+        // race starts. A lobby's last match is named only while that match
+        // is in the live list, so the link always leads to a live view.
+        ("GET", ["api", "v1", "lobbies", "public"]) => {
+            let live: std::collections::HashSet<Uuid> =
+                if crate::server::switched_on("SPLITSECPC_NO_LIVE") {
+                    Default::default()
+                } else {
+                    state.live.live_list().into_iter().map(|e| e.id).collect()
+                };
+            let mut lobbies = state
+                .config
+                .matchmaking
+                .lock()
+                .expect("matchmaking lock")
+                .public_lobbies();
+            for lobby in &mut lobbies {
+                if lobby.match_id.is_some_and(|id| !live.contains(&id)) {
+                    lobby.match_id = None;
+                }
+            }
+            json(200, &serde_json::json!({ "lobbies": lobbies }))
+        }
         ("GET", ["api", "v1", "matches", "live"]) => {
             if crate::server::switched_on("SPLITSECPC_NO_LIVE") {
                 return error(404, "not_live", "Live viewing is off.");

@@ -509,7 +509,7 @@ impl LiveSource for LiveHub {
         let mut out: Vec<LiveListEntry> = state
             .matches
             .iter()
-            .filter(|(_, entry)| entry.phase != PHASE_ENDED && entry.has_frames)
+            .filter(|(_, entry)| entry.phase != PHASE_ENDED)
             .map(|(&id, entry)| LiveListEntry {
                 id,
                 track: entry.track,
@@ -924,7 +924,9 @@ mod tests {
         let hub = LiveHub::default();
         let id = Uuid::from_u128(2);
         hub.begin(id, None, None, None);
-        assert!(hub.live_list().is_empty());
+        // Listed from its start, even before a frame: a race against
+        // stand-ins has none to show for a while, or at all.
+        assert_eq!(hub.live_list().len(), 1);
         hub.append(id, vec![frame(0, 7)], Vec::new(), None, None);
         assert_eq!(hub.live_list().len(), 1);
         hub.finish(id);
