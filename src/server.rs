@@ -1681,7 +1681,7 @@ pub fn tunnels_token() -> io::Result<String> {
 
 /// The optional pre-hosted public "seat warmer" lobby
 /// (`SPLITSECPC_SEAT_WARMER=1`), with mode/track/difficulty/grace settings.
-fn seat_warmer_config() -> Option<crate::fakestation::SeatWarmerConfig> {
+fn seat_warmer_config() -> Option<crate::matchmaking::SeatWarmerSettings> {
     if !switched_on("SPLITSECPC_SEAT_WARMER") {
         return None;
     }
@@ -1699,17 +1699,28 @@ fn seat_warmer_config() -> Option<crate::fakestation::SeatWarmerConfig> {
         }
     };
     let default_track = if mode == 7 { 11 } else { 4 };
-    let track = std::env::var("SPLITSECPC_SEAT_WARMER_TRACK")
+    let track = match std::env::var("SPLITSECPC_SEAT_WARMER_TRACK")
         .ok()
-        .and_then(|value| value.trim().parse::<u8>().ok())
-        .filter(|track| {
-            if mode == 7 {
-                (11..=14).contains(track)
-            } else {
-                *track <= 10
-            }
-        })
-        .unwrap_or(default_track);
+        .map(|value| value.trim().to_string())
+    {
+        Some(value) if !value.is_empty() => value
+            .parse::<u8>()
+            .ok()
+            .filter(|track| {
+                if mode == 7 {
+                    (11..=14).contains(track)
+                } else {
+                    *track <= 10
+                }
+            })
+            .or_else(|| {
+                log_warn!("SPLITSECPC_SEAT_WARMER_TRACK={value:?} is not a valid track for this mode; choosing automatically");
+                None
+            }),
+        // Unset: prefer tracks without road-map data, falling back to the
+        // mode's default once every track has data.
+        _ => None,
+    };
     let difficulty = std::env::var("SPLITSECPC_SEAT_WARMER_DIFFICULTY")
         .ok()
         .and_then(|value| value.trim().parse::<u8>().ok())
@@ -1721,10 +1732,11 @@ fn seat_warmer_config() -> Option<crate::fakestation::SeatWarmerConfig> {
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(4));
     log_info!(
-        "Seat warmer: pre-hosted public lobby enabled (mode {mode}, track {track}, difficulty {difficulty}, grace {} s)",
+        "Seat warmer: pre-hosted public lobby enabled (mode {mode}, track {}, difficulty {difficulty}, grace {} s)",
+        track.map_or_else(|| format!("auto (preferring maps without track data; fallback {default_track})"), |track| track.to_string()),
         grace.as_secs()
     );
-    Some(crate::fakestation::SeatWarmerConfig {
+    Some(crate::matchmaking::SeatWarmerSettings {
         mode,
         track,
         difficulty,

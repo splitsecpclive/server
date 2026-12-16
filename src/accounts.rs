@@ -298,6 +298,11 @@ pub trait Accounts: Send + Sync {
         Ok(None)
     }
 
+    /// Whether a track has a built road map yet (track data).
+    fn road_map_exists(&self, _track: i16) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Ended matches with a replay and a known track, not yet folded into the
     /// road totals, oldest first: (match, track).
     fn road_unfolded(&self) -> Result<Vec<(Uuid, i16)>, String> {
@@ -1125,6 +1130,18 @@ impl Accounts for Database {
         client
             .query_opt("SELECT map FROM road_maps WHERE track = $1", &[&track])
             .map(|row| row.map(|row| row.get(0)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn road_map_exists(&self, track: i16) -> Result<bool, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM road_maps WHERE track = $1)",
+                &[&track],
+            )
+            .map(|row| row.get(0))
             .map_err(|e| e.to_string())
     }
 

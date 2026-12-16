@@ -203,7 +203,11 @@ functions above.
    state, and after the 4 s grace the fake host disconnects and the lobby is
    removed with `NOTIFY_GONE`. The guest stays alive and creates a fresh
    public lobby (it becomes owner/host) ~8 s after the leave; the normal
-   stand-in top-up then joins that new lobby. A long-running ThinkPad game
+   stand-in top-up then joins that new lobby. The server re-arms another
+   pre-hosted lobby immediately after the old one is removed (and if it is
+   closed some other way), so a public lobby always stays open; with no fixed
+   track configured it chooses the first track of the mode that has no built
+   road map (`road_maps`) yet. A long-running ThinkPad game
    that was stuck in quickmatch earlier stalled for 35 s/20 s instead; a
    fresh game launch completed the whole exchange in under a second. The
    wire layouts and the reliable-retransmission fix are in

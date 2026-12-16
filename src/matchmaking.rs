@@ -256,6 +256,12 @@ pub struct Matchmaking {
     /// The active seat-warmer host station and the pre-hosted public lobby it
     /// owns until a real guest has synced and stayed long enough.
     seat_warmer: Option<SeatWarmer>,
+    /// The configured seat-warmer settings. While set, an absent seat-warmer
+    /// lobby is created again after a handoff or removal, so a public lobby
+    /// stays open. Read from the environment on every start, not saved.
+    seat_warmer_settings: Option<SeatWarmerSettings>,
+    /// When a failed seat-warmer creation may be tried again.
+    seat_warmer_retry_at: Option<Instant>,
     /// Next account/display index for a new stand-in station, kept across
     /// retirements so names and accounts are never reused for another pid.
     next_standin: usize,
@@ -274,6 +280,16 @@ pub struct PeerPlayer {
 struct Standin {
     pid: u32,
     name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatWarmerSettings {
+    pub mode: u8,
+    /// A fixed track, or `None` to prefer maps without track data and fall
+    /// back to the mode's usual default when every map already has data.
+    pub track: Option<u8>,
+    pub difficulty: u8,
+    pub grace: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -441,18 +457,39 @@ impl Matchmaking {
         self.seat_warmer.is_some_and(|seat| seat.pid == pid)
     }
 
-    /// Starts the pre-hosted public lobby if none is active. Returns false if
-    /// the accounts or race tunnel are not available.
-    pub fn ensure_seat_warmer(&mut self, config: SeatWarmerConfig) -> bool {
-        if self.seat_warmer.is_some() {
+    /// Starts the pre-hosted public lobby if none is active, and keeps the
+    /// settings so a later handoff or removal re-arms another one. Returns
+    /// false if the accounts or race tunnel are not available.
+    pub fn ensure_seat_warmer(&mut self, settings: SeatWarmerSettings) -> bool {
+        self.seat_warmer_settings = Some(settings);
+        if self
+            .seat_warmer
+            .is_some_and(|seat| self.gatherings.contains_key(&seat.gathering))
+        {
             return true;
         }
+        if self.seat_warmer.is_some() {
+            // Stale active record without its lobby: clear it before re-arming.
+            if let Some(seat) = self.seat_warmer {
+                self.cleanup_seat_warmer(seat.pid);
+            }
+        }
+        let config = SeatWarmerConfig {
+            mode: settings.mode,
+            track: settings
+                .track
+                .unwrap_or_else(|| self.seat_warmer_track(settings.mode)),
+            difficulty: settings.difficulty,
+            grace: settings.grace,
+        };
         let Some(accounts) = self.accounts.clone() else {
             log_warn!("Seat warmer: no accounts store; not starting");
+            self.seat_warmer_retry_at = Some(Instant::now() + Duration::from_secs(5));
             return false;
         };
         let Some(ip) = self.race_tunnel.as_ref().map(|tunnel| tunnel.ip()) else {
             log_warn!("Seat warmer: no race tunnel; not starting");
+            self.seat_warmer_retry_at = Some(Instant::now() + Duration::from_secs(5));
             return false;
         };
         let index = self.next_standin;
@@ -473,6 +510,7 @@ impl Matchmaking {
         };
         let Some(pid) = pid.filter(|pid| *pid < 65536) else {
             log_warn!("Seat warmer: could not allocate account {account_name:?}");
+            self.seat_warmer_retry_at = Some(Instant::now() + Duration::from_secs(5));
             return false;
         };
         if let Some(tunnel) = &mut self.race_tunnel {
@@ -512,6 +550,7 @@ impl Matchmaking {
             config,
             gathering: id,
         });
+        self.seat_warmer_retry_at = None;
         log_info!(
             "Public lobby: seat warmer {} (PID {pid}) pre-hosting lobby {id}: mode {}, track {}, difficulty {}, grace {} ms",
             display_name,
@@ -523,9 +562,46 @@ impl Matchmaking {
         true
     }
 
+    /// A track for a new seat-warmer lobby: the first track of the mode that
+    /// has no built road map yet, so pre-hosted races collect the missing
+    /// track data; the mode's usual default once every track has a map.
+    fn seat_warmer_track(&self, mode: u8) -> u8 {
+        const RACE: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        const SURVIVAL: [u8; 4] = [11, 12, 13, 14];
+        let default = if mode == 7 { 11 } else { 4 };
+        let Some(accounts) = &self.accounts else {
+            return default;
+        };
+        let candidates: &[u8] = if mode == 7 { &SURVIVAL } else { &RACE };
+        for &track in candidates {
+            match accounts.road_map_exists(i16::from(track)) {
+                Ok(false) => return track,
+                Ok(true) => {}
+                Err(error) => {
+                    log_warn!("Seat warmer: could not check track data for track {track}: {error}");
+                    return default;
+                }
+            }
+        }
+        default
+    }
+
     /// Called from the secure server's tick: retires the seat-warmer lobby
-    /// once its fake host reports the guest has synced and stayed.
+    /// once its fake host reports the guest has synced and stayed, then
+    /// re-arms another pre-hosted lobby if the seat warmer is configured.
     pub fn tick_seat_warmer(&mut self) {
+        if let Some(settings) = self.seat_warmer_settings {
+            let due = self
+                .seat_warmer_retry_at
+                .is_none_or(|at| Instant::now() >= at);
+            if self
+                .seat_warmer
+                .is_none_or(|seat| !self.gatherings.contains_key(&seat.gathering))
+                && due
+            {
+                self.ensure_seat_warmer(settings);
+            }
+        }
         let Some(seat) = self.seat_warmer else {
             return;
         };
@@ -542,6 +618,9 @@ impl Matchmaking {
             seat.gathering
         );
         self.remove(seat.gathering);
+        if let Some(settings) = self.seat_warmer_settings {
+            self.ensure_seat_warmer(settings);
+        }
     }
 
     /// Removes the seat-warmer station's identity and retires its fake host.
@@ -2423,7 +2502,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingAccounts(std::sync::Mutex<Vec<String>>);
+    struct RecordingAccounts(
+        std::sync::Mutex<Vec<String>>,
+        std::sync::Mutex<std::collections::HashSet<i16>>,
+    );
 
     impl crate::accounts::Accounts for RecordingAccounts {
         fn by_name(&self, name: &str) -> Result<Option<crate::accounts::Account>, String> {
@@ -2448,6 +2530,10 @@ mod tests {
 
         fn by_pid(&self, _pid: u32) -> Result<Option<crate::accounts::Account>, String> {
             Ok(None)
+        }
+
+        fn road_map_exists(&self, track: i16) -> Result<bool, String> {
+            Ok(self.1.lock().unwrap().contains(&track))
         }
 
         fn match_started(
@@ -2570,13 +2656,13 @@ mod tests {
             race_tunnel: Some(Box::new(tunnel)),
             ..Default::default()
         };
-        let config = SeatWarmerConfig {
+        let settings = SeatWarmerSettings {
             mode: 0,
-            track: 7,
+            track: Some(7),
             difficulty: 1,
             grace: Duration::from_secs(5),
         };
-        assert!(lobby.ensure_seat_warmer(config));
+        assert!(lobby.ensure_seat_warmer(settings));
         assert_eq!(lobby.gatherings.len(), 1);
         let (id, seat) = {
             let (&id, gathering) = lobby.gatherings.iter().next().unwrap();
@@ -2618,14 +2704,95 @@ mod tests {
         assert_eq!(lobby.join(1003, id, "").unwrap(), ());
         tunnel_state.lock().unwrap().ready = Some(seat.0);
         lobby.tick_seat_warmer();
-        assert!(lobby.gatherings.is_empty());
-        assert!(lobby.seat_warmer.is_none());
+        // The old lobby is gone, its guest is told it is gone, and the
+        // seat-warmer fake is retired; a fresh pre-hosted public lobby is
+        // armed at once so one stays open.
+        assert!(!lobby.gatherings.contains_key(&id));
         assert!(!lobby.is_standin(seat.0));
+        let next = lobby.seat_warmer.expect("seat warmer re-armed");
+        assert_ne!(next.pid, seat.0);
+        assert_ne!(next.gathering, id);
+        assert!(lobby.gatherings.contains_key(&next.gathering));
+        assert!(lobby.is_seat_warmer(next.pid));
+        assert_eq!(lobby.public_lobbies().len(), 1);
+        assert_eq!(lobby.public_lobbies()[0].id, next.gathering);
         assert!(lobby.take_notices().iter().any(|notice| {
             notice.to == 1003 && notice.kind == NOTIFY_GONE && notice.source == seat.0
         }));
         let retired = tunnel_state.lock().unwrap().retired.clone();
         assert!(retired.contains(&seat.0));
+        let configs = tunnel_state.lock().unwrap().configs.clone();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[1].0, next.pid);
+        assert_eq!(configs[1].1.track, 7);
+    }
+
+    #[test]
+    fn seat_warmer_prefers_tracks_without_road_data() {
+        let accounts = Arc::new(RecordingAccounts::default());
+        accounts.1.lock().unwrap().extend([0, 2, 4, 7, 9, 12]);
+        let (tunnel, tunnel_state) = RecordingTunnel::new();
+        let mut lobby = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Default::default()
+        };
+        let settings = SeatWarmerSettings {
+            mode: 0,
+            track: None,
+            difficulty: 1,
+            grace: Duration::from_secs(4),
+        };
+        assert!(lobby.ensure_seat_warmer(settings));
+        let first = lobby.seat_warmer.unwrap();
+        assert_eq!(first.config.track, 1, "first race track without data");
+        // Once track 1 has data, the next pre-hosted lobby prefers the next
+        // track without data.
+        accounts.1.lock().unwrap().insert(1);
+        tunnel_state.lock().unwrap().ready = Some(first.pid);
+        lobby.tick_seat_warmer();
+        let second = lobby.seat_warmer.expect("re-armed");
+        assert_eq!(second.config.track, 3);
+        // Removing the lobby (for example by an operator) also re-arms on tick.
+        let id = second.gathering;
+        lobby.close_lobby(id);
+        assert!(lobby.seat_warmer.is_none());
+        lobby.tick_seat_warmer();
+        let third = lobby.seat_warmer.expect("re-armed after removal");
+        assert_eq!(third.config.track, 3);
+        assert_eq!(lobby.public_lobbies().len(), 1);
+        // Once every race track has data, the default track is the fallback.
+        accounts.1.lock().unwrap().extend(0..=10);
+        let mut fallback = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
+            ..Default::default()
+        };
+        assert!(fallback.ensure_seat_warmer(settings));
+        assert_eq!(fallback.seat_warmer.unwrap().config.track, 4);
+        // Survival keeps to survival tracks and prefers those without data.
+        accounts.1.lock().unwrap().extend([11, 12, 13]);
+        let survival = SeatWarmerSettings {
+            mode: 7,
+            track: None,
+            grace: Duration::from_secs(4),
+            ..settings
+        };
+        let mut lobby = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
+            ..Default::default()
+        };
+        assert!(lobby.ensure_seat_warmer(survival));
+        assert_eq!(lobby.seat_warmer.unwrap().config.track, 14);
+        accounts.1.lock().unwrap().insert(14);
+        lobby.close_lobby(lobby.seat_warmer.unwrap().gathering);
+        lobby.tick_seat_warmer();
+        assert_eq!(
+            lobby.seat_warmer.unwrap().config.track,
+            11,
+            "fallback track"
+        );
     }
 
     #[test]
@@ -2637,13 +2804,19 @@ mod tests {
             race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
             ..Default::default()
         };
+        let settings = SeatWarmerSettings {
+            mode: 3,
+            track: Some(2),
+            difficulty: 2,
+            grace: Duration::from_secs(4),
+        };
         let config = SeatWarmerConfig {
             mode: 3,
             track: 2,
             difficulty: 2,
             grace: Duration::from_secs(4),
         };
-        assert!(lobby.ensure_seat_warmer(config));
+        assert!(lobby.ensure_seat_warmer(settings));
         let saved = lobby.save();
         let mut restored = Matchmaking {
             race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
@@ -2655,6 +2828,12 @@ mod tests {
         assert!(restored.gatherings.contains_key(&seat.gathering));
         assert!(restored.is_seat_warmer(seat.pid));
         assert_eq!(restored.standins.len(), 1);
+        // Starting the restored server again keeps that lobby rather than
+        // creating a second one.
+        restored.accounts = lobby.accounts.clone();
+        assert!(restored.ensure_seat_warmer(settings));
+        assert_eq!(restored.gatherings.len(), 1);
+        assert_eq!(restored.seat_warmer.unwrap().pid, seat.pid);
     }
 
     #[test]

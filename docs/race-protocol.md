@@ -844,7 +844,14 @@ test):
 After the guest has sent its slot and stayed `grace` (default 4 s), the
 server sends it a PRUDP DISCONNECT from the fake host and removes the lobby
 with a `NOTIFY_GONE` notification (`kind 109000`, `[1, 0]` observed live), so
-the guest game creates its own lobby/host as when a real host leaves.
+the guest game creates its own lobby/host as when a real host leaves. When
+`SPLITSECPC_SEAT_WARMER` is on, the server then arms a fresh pre-hosted lobby
+immediately (and whenever the seat-warmer lobby is otherwise missing,
+retrying a failed creation after 5 s), so a public lobby stays open. With no
+fixed `SPLITSECPC_SEAT_WARMER_TRACK`, the next lobby picks the first track of
+the configured mode whose `road_maps` row does not exist yet (no built track
+data; race/elimination 0-10, survival 11-14), falling back to 4 (or 11 for
+survival) once every track has data; a fixed track overrides the choice.
 
 **Verified live against the retail game** (ThinkPad guest, local server,
 2026-12-16/17): the guest joined, requested all 21 IDGenerators, created its
@@ -854,9 +861,9 @@ which then got the normal stand-in top-up and auto-started a match. Watch:
 the retail guest needed a freshly launched game in these tests (a
 long-running ThinkPad instance processed the same bursts in 35 s/20 s jumps
 and left the quickmatch lobby); this is a game-side stall, not a host wire
-change. The seat warmer is one-shot per server process and has only been
-live-tested with one real guest; the second-guest `ERROR_SESSION_FULL` path
-is unit-tested.
+change. Re-arming after handoff and the track preference are unit-tested;
+the profile has only been live-tested with one real guest, and the
+second-guest `ERROR_SESSION_FULL` path is unit-tested.
 
 The AI pool's surnames are reserved account names (`accounts::valid_name`:
 all 92 in `data/ai-drivers.tsv`, plus `AI` and `Stand-in`/`Stand-in N`;

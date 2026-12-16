@@ -110,11 +110,13 @@ Environment:
   SPLITSECPC_SEAT_WARMER
                        pre-host one public lobby with a server-chosen map
                        using a fake host station; it leaves after a real
-                       guest has synced and stayed (needs the race tunnel)
+                       guest has synced and stayed, and a new one is armed
+                       so a public lobby stays open (needs the race tunnel)
   SPLITSECPC_SEAT_WARMER_MODE
                        race (default), elimination or survival
   SPLITSECPC_SEAT_WARMER_TRACK
-                       track id 0-14 (default 4, or 11 for survival)
+                       fixed track id 0-14; unset prefers a track with no
+                       built road map yet (fallback 4, or 11 for survival)
   SPLITSECPC_SEAT_WARMER_DIFFICULTY
                        AI difficulty 0-2 (default 1)
   SPLITSECPC_SEAT_WARMER_GRACE_SECS
