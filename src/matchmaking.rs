@@ -245,6 +245,11 @@ pub struct Matchmaking {
     standin_delay: Duration,
     /// Lobby ID to when its delayed stand-in top-up falls due.
     standin_due: HashMap<u32, Instant>,
+    /// The player whose join is being handled right now: a stand-in the
+    /// join displaces is not announced to them, since they never saw it
+    /// (the game dereferenced a missing player on that leave notice and
+    /// crashed, 2026-12-16).
+    joining: Option<u32>,
     /// Peering (`SPLITSECPC_PEERS`): the manager thread's channels. Absent
     /// when peering is off.
     peering: Option<peer::Handle>,
@@ -1431,7 +1436,9 @@ impl Matchmaking {
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
         }
+        self.joining = Some(pid);
         self.refresh_standin(id);
+        self.joining = None;
         Ok(())
     }
 
@@ -1671,7 +1678,7 @@ impl Matchmaking {
                 .map(|gathering| gathering.participants.clone())
                 .unwrap_or_default();
             for other in others {
-                if !self.is_standin(other) && !is_peer_pid(other) {
+                if !self.is_standin(other) && !is_peer_pid(other) && self.joining != Some(other) {
                     self.notify(other, standin.pid, NOTIFY_LEAVE, [id, standin.pid], "");
                 }
             }
@@ -2792,6 +2799,29 @@ mod tests {
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1001, 1002]);
         assert!(!lobby.stations.contains_key(&1024));
         assert!(!lobby.stations.contains_key(&1025));
+    }
+
+    #[test]
+    fn a_joiner_is_not_told_that_a_stand_in_it_never_saw_has_left() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_peers(&[(1024, String::new()), (1025, String::new())]);
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.refresh_standin(1);
+        lobby.take_notices();
+
+        // The second player's join displaces a stand-in: the host hears
+        // of it, the joiner (whose game crashed on that notice, seen
+        // 2026-12-16) does not.
+        lobby.join(1001, 1, "").unwrap();
+        let notices = lobby.take_notices();
+        assert!(notices
+            .iter()
+            .any(|n| n.to == 1000 && n.kind == NOTIFY_LEAVE));
+        assert!(!notices
+            .iter()
+            .any(|n| n.to == 1001 && n.kind == NOTIFY_LEAVE));
     }
 
     #[test]
