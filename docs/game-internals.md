@@ -189,7 +189,10 @@ functions above.
    created, so a late guest can still join a lobby that is not counting
    down yet. A guest who joins during the countdown cannot sync with the
    host (seen live 2026-12-12: the host does not complete a new station's
-   join while its countdown runs, and the guest times out after ~6.5 s).
+   join while its countdown runs, and the guest times out after ~6.5 s;
+   reconfirmed 2026-12-16 with a ~7.3 s timeout). A prompt join arriving
+   inside the 12 s waiting window does work end to end once the stand-in's
+   block is the frozen majority.
 3. **A stand-in becomes a station (verified, lobbies 138/139).** With
    `SPLITSECPC_STANDIN_PEER` the stand-in is not a listing: it signs in
    as its own account, gets station URLs that are its own race-tunnel
