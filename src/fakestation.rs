@@ -2169,15 +2169,15 @@ impl FakeStation {
     /// The answers are not a single value per connection: a peer sees
     /// the ranges of the other stations too, so a solo host with two
     /// stand-ins showed blocks 1, 2 and 3 on each connection (live
-    /// 2026-12-14) and the vote majority froze both stand-ins on
-    /// block 1, the host's own. The answer that names the station the
-    /// host mapped us to is the one reserved for our objects, so it
-    /// wins over the majority.
+    /// 2026-12-14), and in a 2-real + 1-stand-in lobby (stations 1, 2,
+    /// 3) the host answered a stand-in with 15 block-2 and 6 block-3
+    /// answers (live 2026-12-16). The majority that reaches eight
+    /// votes first is the host's allocation for us; the stand-in at
+    /// station 3 had to use block 2 there (its host-side copies and the
+    /// guest's load validation used block 2), and forcing the
+    /// station-named block 3 aborted the guest's load 8 -> 12. Do not
+    /// override the frozen majority with the station number.
     fn own_block(&self, station: u32) -> u32 {
-        let station = station & 0xFF;
-        if station > 1 && self.id_block_votes.contains_key(&station) {
-            return station;
-        }
         let mut best = 0u32;
         let mut best_count = 0u32;
         for (&block, &count) in &self.id_block_votes {
@@ -2197,23 +2197,18 @@ impl FakeStation {
     /// `m_oMasterRange` as `[start u32][size u32]`; the start's high
     /// byte names the block. The per-class generators answer with their
     /// own low bytes, so the majority carries the station's block.
-    /// Answers never stop naming other stations' blocks, so a frozen
-    /// count still records the block of the station we were mapped to.
+    /// Once one block reaches eight votes the count freezes: handles
+    /// already sent must not move, and later answers naming other
+    /// blocks do not change the allocation (live 2026-12-16: extra
+    /// 0x301 answers arrived at race setup after a block-2 freeze).
     fn note_id_block(&mut self, pid: u32, start: u32, size: u32) {
-        if size != 0x003F_FFFE {
+        if size != 0x003F_FFFE || self.id_block_frozen {
             return;
         }
         let block = start >> 8;
-        let station = self
-            .peers
-            .get(&pid)
-            .map_or(0, |peer| peer.my_station & 0xFF);
-        if self.id_block_frozen && block != station {
-            return;
-        }
         let count = self.id_block_votes.entry(block).or_insert(0);
         *count += 1;
-        if *count >= 8 && !self.id_block_frozen {
+        if *count >= 8 {
             self.id_block_frozen = true;
             log_info!("Stand-in: object block {block} granted after 8 votes (PID {pid})");
         }
@@ -2571,16 +2566,13 @@ impl FakeStation {
             self.station_stream(peer)
         };
         let station = self.station_of(pid);
-        // The host names the block it reserved for our station in its
-        // IDGenerator answers, but only once the mapping settles: with
-        // a solo host and two stand-ins the answers naming station 3
-        // arrived a few milliseconds after the first twenty-one (live
-        // 2026-12-14), so sending at once used the majority - the
-        // host's own block 1 - and the host's gather never accepted
-        // the objects. Wait briefly for our station's answer; the tick
+        // The IDGenerator answers arrive in a burst over several
+        // generators; wait briefly for the first block to reach eight
+        // votes and freeze (the block the host allocated for us, not
+        // necessarily our station number). A split that never freezes
+        // falls back to the majority after the short wait; the tick
         // fallback retries.
-        let station_block = station & 0xFF;
-        if station_block > 1 && !self.id_block_votes.contains_key(&station_block) {
+        if !self.id_block_frozen {
             let waited = self
                 .peers
                 .get(&pid)
@@ -4697,24 +4689,34 @@ mod tests {
     }
 
     #[test]
-    fn the_granted_block_is_the_one_named_for_our_station() {
-        // The answers name every station's block (live 2026-12-14: a
-        // solo host with two stand-ins answered both with blocks 1, 2
-        // and 3), and the majority is the host's own block 1. The
-        // stand-in at station 2 must use block 2, the one at station 3
-        // block 3.
+    fn the_granted_block_is_the_frozen_majority_not_the_station_number() {
+        // 2-real + 1-stand-in lobby (live 2026-12-16): the stand-in
+        // mapped to station 3 was answered with 15 block-2 and 6
+        // block-3 answers. Block 2 was the host's allocation (its copies
+        // and the guest's load validation used it); overriding with the
+        // station number 3 made every guest abort 8 -> 12 at load.
         let mut fake = FakeStation::new(1024, "Stand-in");
         fake.want_peer(1039, None, String::new());
-        fake.peers.get_mut(&1039).expect("peer").my_station = 0x00C0_0002;
-        for _ in 0..12 {
-            fake.note_id_block(1039, 0x101, 0x003F_FFFE);
+        fake.peers.get_mut(&1039).expect("peer").my_station = 0x00C0_0003;
+        for _ in 0..3 {
+            fake.note_id_block(1039, 0x301, 0x003F_FFFE);
         }
-        assert_eq!(fake.own_block(0x00C0_0002), 1);
+        for _ in 0..7 {
+            fake.note_id_block(1039, 0x201, 0x003F_FFFE);
+        }
+        assert_eq!(fake.own_block(0x00C0_0003), 2);
+        // The eighth vote freezes block 2; a later block-3 answer naming
+        // our station number must not move handles already sent.
         fake.note_id_block(1039, 0x201, 0x003F_FFFE);
-        assert_eq!(fake.own_block(0x00C0_0002), 2);
-        // Another station's answer does not move us.
-        fake.note_id_block(1039, 0x301, 0x003F_FFFE);
-        assert_eq!(fake.own_block(0x00C0_0002), 2);
+        assert!(fake.id_block_frozen);
+        for _ in 0..6 {
+            fake.note_id_block(1039, 0x301, 0x003F_FFFE);
+        }
+        assert_eq!(fake.own_block(0x00C0_0003), 2);
+        assert_eq!(
+            fake.handle(0x00C0_0003, CLASS_PLAYER_SETUP),
+            (CLASS_PLAYER_SETUP << 22) | (2 << 8) | 1
+        );
     }
 
     #[test]

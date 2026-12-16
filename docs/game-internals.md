@@ -210,14 +210,23 @@ functions above.
    kind-0 event (`0x0a`, 21 bytes); each generator answers with dataset 1,
    `m_oMasterRange` `[start u32][size 0x3FFFFE]`, and `start >> 8` is the
    0x100 object block this station owns (the per-class low bytes vary).
-   The answers name **every** station's block: in a solo host with two
-   stand-ins the same connection showed blocks 1, 2 and 3, and the
-   majority was the host's own block 1. The answer that names the station
-   the host's mapping gave us is the one reserved for our objects (the
-   host answered the station-2 stand-in `0x201` and the station-3 one
-   `0x301`); it must win over the majority, and the stand-in has to wait
-   for it (it arrives a few milliseconds after the first twenty-one
-   answers). The stand-in then creates classes 19
+   The answers name **every** station's block, and not every answer is
+   the joining station's: the block the room host allocated to us is the
+   one that reaches eight votes first (the vote freezes, because handles
+   already sent must not move). Do not let the station number override
+   it. On 2026-12-16 a 2-real + 1-stand-in lobby (host station 1, guest
+   station 2, stand-in station 3) answered the stand-in with 15 block-2
+   and 6 block-3 answers; the host's copies and the guest's load
+   validation used block 2, and forcing the station-named block 3 made
+   the guest abort 8 -> 12 at load on both a fast host and a fast guest
+   (the same mismatch, not machine timing). With the frozen majority
+   (block 2) the guest loaded, and the race started with the two real
+   games racing while the stand-in left the race at load as designed
+   (ThinkPad host, VM1 guest, public race, 2026-12-16). The same rule
+   gave the two stand-ins of a solo host blocks 1 and 2 and reached the
+   grid too (2026-12-16). An earlier solo capture (2026-12-14) had seen
+   the station-named block arrive as a late answer, which is where the
+   wrong station-number override came from. The stand-in then creates classes 19
    (live station), 22 (chat participant), 25 (player setup, mirroring the
    host's vehicle data), 26 (player DO handles) and 28 (peer game state)
    at that block, plus the class-30 physics updater in the host's form,
@@ -304,12 +313,13 @@ Remaining unknowns, flagged:
   own.
 - Station numbering beyond four: the capture covers stations 1–4 only
   (`0x00C0000N` is extrapolated).
-- How the host allocates object blocks when more stations join: the
-  four-station capture gave station 3 block 1 and station 4 block 3,
-  while a solo host with two stand-ins named block 2 and block 3 after
-  their station numbers. The stand-in takes the answer that names its
-  mapped station, which is what both live runs needed; why the earlier
-  capture's numbers differ is open.
+- How the host allocates object blocks when stations join: the
+  four-station capture gave station 3 block 1 and station 4 block 3; a
+  2-real + 1-stand-in lobby (stations 1, 2, 3) answered the stand-in
+  mostly block 2 (15 answers) with 6 block-3 answers, and block 2 was
+  the one the host and guest used; a solo host with two stand-ins gave
+  blocks 1 and 2. The stand-in uses the frozen majority; the host's
+  allocation rule is still open.
 - The order of room-state writes that satisfies the start gate: the
   function's inputs are known, the exact sequence of stamp and slot
   writes that ends with a passing gate is not.

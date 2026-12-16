@@ -822,16 +822,20 @@ hosting, two VM guests, 2026-12-14; capture window 125623-157750):
   4 held block 3; `(station - 1)` would have said 2 and 3. The per-class
   answers differ in their low bytes, and the answers also name blocks
   that are not the joining station's: in a solo host with two stand-ins
-  (live 2026-12-14) each connection saw blocks 1, 2 and 3, and the
-  majority was the host's own block 1. The answer that names the station
-  the host's mapping gave us is the station's block (that run: station 2
-  -> `0x201`, station 3 -> `0x301`, about 5 ms after the first
-  twenty-one answers), so a stand-in waits up to 2 s for it before
-  creating its objects and otherwise falls back to the majority. Using
-  block 1 there made both stand-ins write into the host's objects, and
-  the host's gather reset 4 -> 2 within ~250 ms with a row stuck at
-  `SYNCING`. Keep the clock target's mid byte at `(station - 1)`, which
-  is what a real guest accepted live.
+  (live 2026-12-14) each connection saw blocks 1, 2 and 3. The block
+  granted to the joining station is the majority that reaches eight
+  votes first; the vote freezes so handles already sent never move.
+  Do not override it with the station number or with answers that
+  arrive after the freeze: live 2026-12-16, a station-3 stand-in in a
+  2-real + 1-stand-in lobby got 15 block-2 and 6 block-3 answers, with
+  extra `0x301` answers at race setup; block 2 was the host's
+  allocation (its copies and the guest's load validation used block 2),
+  and the station-number override made the guest abort 8 -> 12 at load
+  in both host/guest machine arrangements. With the frozen majority the
+  guest loaded and raced (ThinkPad host, VM1 guest, public race). A solo
+  host with two stand-ins under the same rule gave them blocks 1 and 2
+  and reached the grid (live 2026-12-16). Keep the clock target's mid
+  byte at `(station - 1)`, which is what a real guest accepted live.
 - Sessions: the joiner SYNs the host, the host CONNECTs back and opens
   its own session, sends the mapping and T05 introductions plus the
   existing stations' URLs, and each existing guest then opens its
@@ -841,12 +845,15 @@ hosting, two VM guests, 2026-12-14; capture window 125623-157750):
 The whole 2-real + 1-stand-in flow ran end to end with the game on
 2026-12-14 (VM host, VM guest, lobby 138): the server added the stand-in
 once the second real player joined, the stand-in read the host's mapping
-(station 3, block 3 from the IDGenerator answers), was listed in the
+(station 3, block from the IDGenerator answers), was listed in the
 lobby and gathered through the host's peer states 3 -> 4 -> 6 -> 7 -> 8
 -> 9 with its owner bundle accepted, the elimination race (track 8)
 started with the two real games racing while the stand-in left the race
 at load by design, the results returned to the lobby, a second race
 started, and the stand-in was removed again when one real player left.
+It ran again on 2026-12-16 (ThinkPad host, VM1 guest, public race) once
+the stand-in's block was the frozen majority (block 2 for station 3)
+instead of the station number.
 
 Still not known (needs the library code): how AI updaters split across
 three or more stations (rotation `0x879190`). A stand-in only has to
