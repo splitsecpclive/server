@@ -1201,6 +1201,53 @@ show the selection (the bool in `SetActive(label, true)` is not it). The main
 menu's item label and help tables at `0xD6FBE0` and `0xD6FBEC` (ten entries
 each) are game data and are not copied here.
 
+**Layer ids and embedded menus (checked live 2026-12-16).** Each 3D screen
+constructor calls the common base constructor `0x456a40` with its layer id
+and `FE_*` movie name, which gives the manager table ids: 7 title-screen
+background (`cTitleScreenLayer`), 8 Press Start (the title's
+`cPressStartLayer`), 9 `cMainMenu`, 10 `cNewQuickPlay` (`FE_quick_play`),
+13 `cCredits3D`, 15 `cLeaderboards`, 16 `cDecalsViewer`, 27 `cOnlinePlay`,
+28 `cMore`, 29 `cStats`, 30 `cOptions`, 36 `cPCProfileSelection`,
+40 `cPCInviteSelection`, 41 `cPCFriendSelection`, 45 `cVehicleSelect`,
+46 `cLobby`, 47 `cPopUpScreen`, 48 `cCreateMatch`, 49 `cQuickMatch`,
+54 `cEpisodeSelect`, 55 `cEventSelect`, 56 `cConfigureControlsPC`. The stack
+keeps underlying screens when a child is pushed: a public lobby read
+`[7, 9, 27, 10, 49, 46]` (quick match 49 sits below lobby 46).
+`cNewQuickPlay` (`0xBAFD34`) embeds two `cDynamicMenu` components rather
+than owning one directly: `+0x1B0` is the game-mode menu (config vtable
+`0xBB2360`, three items: Race / Survival / Elimination, used while
+`+0x240 == 0`) and `+0x140` is the track menu (config vtable `0xBB224C`,
+used while `+0x240 == 1`). Their config `+0x04` owner points at the member
+address (`screen + 0x1B0` / `screen + 0x140`), not the screen base, so a
+reader matching menus to the active screen must account for that. Right /
+Left move the mode menu's selection (verified live: `menu_selected` 0 -> 1)
+and confirming item 0/1/2 with Return creates the matching public/private
+lobby (`+0x240` set to 1 only for the track-select path).
+
+**Menu flow (from the input handlers, live-verified where noted).** The
+shared front-end input packet passed to each screen's input-handler method
+(such as `cMainMenu` `0x47EDD0` or `cLobby` `0x4786D0`) uses bytes `+0` and
+`+8` for confirm (Enter/A and Start), `+1`/`+9` for cancel/back (Escape/B),
+`+2` X, `+3` Y, `+4`/`+5` right/left and `+6`/`+7` down/up (the prompt bar
+maps A/B/X/Y/START to Enter/Esc/Space/Tab/End). `cMainMenu` switches on
+`GetMenuPosition` for its ten items: 0 pushes layer 54 (`cEpisodeSelect`),
+1 pushes layer 10 (`cNewQuickPlay`, `0xD6EE78` game-state word set to 3 for
+quick play), 2 opens the online flow (layer 27 `cOnlinePlay`), 3 is LAN,
+4 pushes 36 (profile), 5 checks for a second controller, 6 pushes 30
+(options), 7 pushes 56 (controls), 8 pushes 28 (more), 9 asks to quit.
+`cOnlinePlay`'s handler (`0x479240`) confirms items 0 public / 1 private by
+pushing layer 10 with the game-state word at `0xD6EE78` set to 6 (public)
+or 7 (private) and `[0xD6F830+0x5C]` set to 1 or 2; item 2 pushes layer 40
+(invitations), and cancel pops back to layer 9. Confirming a mode in layer
+10 pushes layer 49 (`cQuickMatch`) and then layer 46 (`cLobby`); the lobby
+title names the mode (`PUBLIC LOBBY - RACE`, `PUBLIC LOBBY - SURVIVAL
+BATTLE`, ...). In the lobby, Y opens stats (29), X the vehicle screen (45),
+Escape asks to quit the lobby, and START (the End key) starts the game. A
+just-opened menu can swallow the first Right/Return while its tiles are
+still loading; closed-loop retries after ~2.5 s succeed (verified live on
+the ThinkPad via the overlay's `goto` command, which reads
+`GetMenuPosition` and the layer stack).
+
 #### The prompt bar (the ESC/Enter row at the bottom of every menu)
 
 One shared bar draws the bottom-row prompts (`ESC BACK`, `Enter SELECT`, …)
