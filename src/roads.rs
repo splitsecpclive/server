@@ -9,17 +9,22 @@
 //!   (`CELL` metre cells: hits and a height sum);
 //! * per ordered node pair, its crossings: how many, and the most recent
 //!   `RESERVOIR` of them as the two parts of a measurement of
-//!   `T[b] - T[a] = (p_a - p_b) + k * (v_a + v_b) / 2 * dt`;
-//! * the sums that calibrate the velocity's scale `k`.
+//!   `T[b] - T[a] = (p_a - p_b) + (k_a * v_a + k_b * v_b) / 2 * dt`.
+//!
+//! The game's velocity packets can use different scales on different
+//! machines (`fold` calibrates each sender from updates that stay on one
+//! node), so the motion part of every crossing is scaled to metres while
+//! folding and the totals no longer depend on a single global calibration.
 //!
 //! `build` turns the totals into a map the same way `web/scripts` does
 //! (`solve_tiles.py`, `derive_roads.py`): one least-squares solve places every
-//! node it can, crossings that agree with it are the links, and each node's
-//! edges are the outermost cells cars reached, after splitting off strays
-//! across a barrier. Totals only grow, so an edge moves out when new runs
-//! reach further, and a node or road nobody had driven appears once it is
-//! crossed often enough. Positions from a wreck to the car's reset are left
-//! out: a tumbling car marks no road.
+//! node it can, crossings that agree with it are the links (pruned of
+//! skipped-node shortcuts, weak cross-links between overlapping routes,
+//! reversed edges and dangling spurs), and each node's edges are the outermost
+//! cells cars reached, after splitting off strays across a barrier. Totals
+//! only grow, so an edge moves out when new runs reach further, and a node or
+//! road nobody had driven appears once it is crossed often enough. Positions
+//! from a wreck to the car's reset are left out: a tumbling car marks no road.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,7 +62,13 @@ const DEFAULT_HALF: f32 = 7.0; // metres each side when a node has too few posit
 const SMOOTH_PASSES: usize = 2;
 const PROVISIONAL: f32 = 0.5; // placement factor of a node placed from a single chain of weak pairs
 
-/// One crossing from node a to node b: `T[b] - T[a] = offset + k * motion`.
+type VelocitySamples = HashMap<u32, Vec<([f32; 3], [f32; 3])>>;
+type ThroughLinks = (HashMap<u16, (u16, u32)>, HashMap<u16, (u16, u32)>);
+/// Per node: samples, side x/z, world road centre, half width.
+type Measured = (u32, [f32; 2], [f32; 3], f32);
+
+/// One crossing from node a to node b: `T[b] - T[a] = offset + motion`.
+/// `motion` is already scaled by its sender's calibration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crossing {
     pub offset: [f32; 3],
@@ -88,8 +99,8 @@ impl Crossing {
             .collect()
     }
 
-    fn gap(&self, k: f32) -> [f32; 3] {
-        [0, 1, 2].map(|i| self.offset[i] + k * self.motion[i])
+    fn gap(&self) -> [f32; 3] {
+        [0, 1, 2].map(|i| self.offset[i] + self.motion[i])
     }
 }
 
@@ -100,8 +111,6 @@ pub struct Totals {
     pub cells: HashMap<(u16, i16, i16), (u32, f32)>,
     /// (from, to) to (crossings seen, the most recent of them).
     pub crossings: HashMap<(u16, u16), (u64, Vec<Crossing>)>,
-    /// Sums of step·drive and drive·drive inside one tile: k is their ratio.
-    pub calibration: (f64, f64),
     pub matches: u32,
 }
 
@@ -120,8 +129,6 @@ impl Totals {
             let excess = pair.1.len().saturating_sub(RESERVOIR);
             pair.1.drain(..excess);
         }
-        self.calibration.0 += other.calibration.0;
-        self.calibration.1 += other.calibration.1;
         self.matches += other.matches;
     }
 }
@@ -177,6 +184,70 @@ fn wrecked_spans(replay: &Replay) -> HashMap<u32, Vec<(u32, u32)>> {
     spans
 }
 
+/// Seconds between two updates of one car, if they are close enough in both
+/// the sender's millisecond clock and the replay's wall-clock time.
+fn step_dt(a: &Frame, b: &Frame) -> Option<f32> {
+    let dt = f32::from(b.clock.wrapping_sub(a.clock) & 0x7FFF) / 1000.0;
+    let wall = (b.time_ms.saturating_sub(a.time_ms)) as f32 / 1000.0;
+    (dt > 0.0 && dt < MAX_CLOCK_GAP && (wall - dt).abs() < 1.0).then_some(dt)
+}
+
+/// Both machines can relay the same car update; keep each state once. The
+/// clock alone repeats after its 15-bit wrap, so include the state too.
+fn dedupe_frames(frames: &mut Vec<&Frame>) {
+    let mut seen = HashSet::new();
+    frames.retain(|frame| {
+        seen.insert((
+            frame.clock,
+            frame.place,
+            frame.extra,
+            frame.position.map(f32::to_bits),
+            frame.velocity.map(f32::to_bits),
+        ))
+    });
+}
+
+/// A sender's velocity scale from updates that stayed on one node:
+/// `step = k * (v_a + v_b) / 2 * dt`. A median first keeps a bad step from
+/// tilting the fit, then the least-squares ratio uses the samples that agree
+/// with it. Without enough samples the velocity is taken as already in metres.
+fn velocity_scale(samples: &[([f32; 3], [f32; 3])]) -> f32 {
+    let mut ratios = Vec::with_capacity(samples.len());
+    for &(step, motion) in samples {
+        let bottom = dot(motion, motion);
+        let ratio = dot(step, motion) / bottom;
+        if bottom > 0.0 && ratio.is_finite() && (0.05..20.0).contains(&ratio) {
+            ratios.push(ratio);
+        }
+    }
+    if ratios.is_empty() {
+        return 1.0;
+    }
+    let k = median(&mut ratios);
+    let (mut top, mut bottom) = (0.0f64, 0.0f64);
+    for &(step, motion) in samples {
+        let motion2 = f64::from(dot(motion, motion));
+        if motion2 <= 0.0 || dot(step, motion) <= 0.0 {
+            continue;
+        }
+        let expected = [k * motion[0], k * motion[1], k * motion[2]];
+        if distance(step, expected) <= (0.25 * norm(step)).max(2.0) {
+            top += f64::from(dot(step, motion));
+            bottom += motion2;
+        }
+    }
+    let fitted = if bottom > 1.0 {
+        (top / bottom) as f32
+    } else {
+        k
+    };
+    if fitted.is_finite() && (0.05..20.0).contains(&fitted) {
+        fitted
+    } else {
+        k
+    }
+}
+
 /// One match's totals.
 pub fn fold(replay: &Replay) -> Totals {
     let wrecked = wrecked_spans(replay);
@@ -186,20 +257,50 @@ pub fn fold(replay: &Replay) -> Totals {
             cars.entry(frame.object).or_default().push(frame);
         }
     }
-    let mut totals = Totals {
-        matches: 1,
-        ..Totals::default()
-    };
-    for (object, mut frames) in cars {
+    for frames in cars.values_mut() {
         frames.sort_by_key(|frame| frame.time_ms);
-        // Both machines relay every car: keep each update once, by its clock.
-        let mut seen = HashSet::new();
-        frames.retain(|frame| seen.insert(frame.clock));
+        dedupe_frames(frames);
+    }
+
+    // First pass: calibrate each sender's velocity scale from steps within
+    // one node, where the position is in the same local frame.
+    let mut samples: VelocitySamples = HashMap::new();
+    for (&object, frames) in &cars {
         let spans = wrecked.get(&object);
         let is_wrecked = |frame: &Frame| {
             spans.is_some_and(|spans| spans.iter().any(|&(a, b)| (a..=b).contains(&frame.time_ms)))
         };
-        for frame in &frames {
+        for pair in frames.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if is_wrecked(a) || is_wrecked(b) || a.sender != b.sender || node_of(a) != node_of(b) {
+                continue;
+            }
+            let Some(dt) = step_dt(a, b) else {
+                continue;
+            };
+            let motion = [0, 1, 2].map(|i| (a.velocity[i] + b.velocity[i]) / 2.0 * dt);
+            let step = [0, 1, 2].map(|i| b.position[i] - a.position[i]);
+            if norm(motion) >= 2.0 && norm(step) > 0.0 && norm(step) <= MAX_STEP {
+                samples.entry(a.sender).or_default().push((step, motion));
+            }
+        }
+    }
+    let scales: HashMap<u32, f32> = samples
+        .iter()
+        .map(|(&sender, samples)| (sender, velocity_scale(samples)))
+        .collect();
+
+    // Second pass: positions and crossings, with motions in metres.
+    let mut totals = Totals {
+        matches: 1,
+        ..Totals::default()
+    };
+    for (&object, frames) in &cars {
+        let spans = wrecked.get(&object);
+        let is_wrecked = |frame: &Frame| {
+            spans.is_some_and(|spans| spans.iter().any(|&(a, b)| (a..=b).contains(&frame.time_ms)))
+        };
+        for frame in frames {
             if is_wrecked(frame) {
                 continue;
             }
@@ -217,30 +318,22 @@ pub fn fold(replay: &Replay) -> Totals {
         }
         for pair in frames.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            let dt = f32::from(b.clock.wrapping_sub(a.clock) & 0x7FFF) / 1000.0;
-            let wall = (b.time_ms.saturating_sub(a.time_ms)) as f32 / 1000.0;
-            if !(dt > 0.0 && dt < MAX_CLOCK_GAP && (wall - dt).abs() < 1.0)
-                || is_wrecked(a)
-                || is_wrecked(b)
-            {
+            if is_wrecked(a) || is_wrecked(b) || node_of(a) == node_of(b) {
                 continue;
             }
-            let motion = [0, 1, 2].map(|i| (a.velocity[i] + b.velocity[i]) / 2.0 * dt);
-            if node_of(a) == node_of(b) {
-                let step = [0, 1, 2].map(|i| b.position[i] - a.position[i]);
-                if norm(motion) >= 2.0 && distance(step, motion) <= 2.0 {
-                    totals.calibration.0 += f64::from(dot(step, motion));
-                    totals.calibration.1 += f64::from(dot(motion, motion));
-                }
-            } else {
-                let offset = [0, 1, 2].map(|i| a.position[i] - b.position[i]);
-                let pair = totals
-                    .crossings
-                    .entry((node_of(a), node_of(b)))
-                    .or_default();
-                pair.0 += 1;
-                pair.1.push(Crossing { offset, motion });
-            }
+            let Some(dt) = step_dt(a, b) else {
+                continue;
+            };
+            let ka = scales.get(&a.sender).copied().unwrap_or(1.0);
+            let kb = scales.get(&b.sender).copied().unwrap_or(1.0);
+            let motion = [0, 1, 2].map(|i| (a.velocity[i] * ka + b.velocity[i] * kb) / 2.0 * dt);
+            let offset = [0, 1, 2].map(|i| a.position[i] - b.position[i]);
+            let pair = totals
+                .crossings
+                .entry((node_of(a), node_of(b)))
+                .or_default();
+            pair.0 += 1;
+            pair.1.push(Crossing { offset, motion });
         }
     }
     for (_, recent) in totals.crossings.values_mut() {
@@ -251,11 +344,12 @@ pub fn fold(replay: &Replay) -> Totals {
 }
 
 /// Distinct nodes a car must pass between repeating a node for the
-/// repeat to count as a completed lap. Tracks have hundreds of
-/// nodes (Downtown: 310); 100 keeps partial traversals - notably
-/// fixed-timer elimination races that end before any car laps -
-/// from qualifying, while tolerating nodes skipped between frames.
-const MIN_LAP_NODES: usize = 100;
+/// repeat to count as a completed lap. Tracks range from about 70 nodes
+/// (track 12) to several hundred (Downtown: 310); 60 keeps partial
+/// traversals - notably fixed-timer elimination races that end before
+/// any car laps, and a mid-race respawn that loops over part of the
+/// track - from qualifying, while tolerating nodes skipped between frames.
+const MIN_LAP_NODES: usize = 60;
 /// How far back the lap check walks a car's node sequence.
 const MAX_LAP_LOOKBACK: usize = 512;
 
@@ -274,8 +368,7 @@ pub fn has_full_lap(replay: &Replay) -> bool {
     }
     for (object, mut frames) in cars {
         frames.sort_by_key(|frame| frame.time_ms);
-        let mut seen_clocks = HashSet::new();
-        frames.retain(|frame| seen_clocks.insert(frame.clock));
+        dedupe_frames(&mut frames);
         let spans = wrecked.get(&object);
         let is_wrecked = |frame: &Frame| {
             spans.is_some_and(|spans| spans.iter().any(|&(a, b)| (a..=b).contains(&frame.time_ms)))
@@ -371,7 +464,7 @@ pub struct RoadNode {
 pub struct RoadMap {
     pub track: i16,
     pub matches: u32,
-    /// The velocity scale the crossings were measured with.
+    /// Always 1: fold scales each sender's velocity to metres already.
     pub k: f32,
     pub nodes: Vec<RoadNode>,
     /// [from, to, clean crossings].
@@ -394,7 +487,7 @@ pub struct Report {
 }
 
 /// Each pair's median measurement and count, both directions pooled as a < b.
-fn pairs(totals: &Totals, k: f32) -> Vec<(u16, u16, [f32; 3], u64)> {
+fn pairs(totals: &Totals) -> Vec<(u16, u16, [f32; 3], u64)> {
     type Measurements = (u64, Vec<[f32; 3]>); // crossings seen, their gaps
     let mut pooled: HashMap<(u16, u16), Measurements> = HashMap::new();
     for (&(a, b), (total, recent)) in &totals.crossings {
@@ -403,7 +496,7 @@ fn pairs(totals: &Totals, k: f32) -> Vec<(u16, u16, [f32; 3], u64)> {
         entry.0 += total;
         entry
             .1
-            .extend(recent.iter().map(|c| c.gap(k).map(|v| v * sign)));
+            .extend(recent.iter().map(|c| c.gap().map(|v| v * sign)));
     }
     let mut out = Vec::new();
     for ((a, b), (total, gaps)) in pooled {
@@ -587,14 +680,9 @@ pub fn build_with_anchor(
     totals: &Totals,
     override_anchor: Option<(u16, [f32; 3])>,
 ) -> RoadMap {
-    let (top, bottom) = totals.calibration;
-    let k = if bottom > 1.0 {
-        (top / bottom) as f32
-    } else {
-        1.0
-    };
+    let k = 1.0;
     let mut report = Report::default();
-    let pairs = pairs(totals, k);
+    let pairs = pairs(totals);
     report.pairs_seen = pairs.len();
     let anchor = anchor(track)
         .filter(|(node, _)| pairs.iter().any(|p| p.0 == *node || p.1 == *node))
@@ -640,7 +728,7 @@ pub fn build_with_anchor(
         let expected = [tb[0] - ta[0], tb[1] - ta[1], tb[2] - ta[2]];
         let clean = recent
             .iter()
-            .filter(|c| distance(c.gap(k), expected) <= MAX_MISMATCH)
+            .filter(|c| distance(c.gap(), expected) <= MAX_MISMATCH)
             .count();
         let clean = (*total as f64 * clean as f64 / recent.len() as f64).round() as u32;
         if clean >= MIN_CROSSINGS {
@@ -648,21 +736,6 @@ pub fn build_with_anchor(
         }
     }
     links.sort_unstable();
-
-    // Direction at each node: the mean of its links, flattened.
-    let mut heading: HashMap<u16, [f32; 2]> = HashMap::new();
-    for &(a, b, _) in &links {
-        let (ta, tb) = (origin[&a], origin[&b]);
-        let d = [tb[0] - ta[0], tb[2] - ta[2]];
-        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
-        if l > 0.5 {
-            for node in [a, b] {
-                let h = heading.entry(node).or_default();
-                h[0] += d[0] / l;
-                h[1] += d[1] / l;
-            }
-        }
-    }
 
     let mut by_node: HashMap<u16, Vec<(i16, i16, u32, f32)>> = HashMap::new();
     for (&(node, cx, cz), &(hits, y)) in &totals.cells {
@@ -673,33 +746,100 @@ pub fn build_with_anchor(
         .filter(|node| !origin.contains_key(node))
         .count();
 
-    // Per node: [samples, side x, side z, lo, hi, y]
-    let mut measured: HashMap<u16, (u32, [f32; 2], f32, f32, f32)> = HashMap::new();
+    // A tile origin can be well off the road (its local offsets are then far
+    // from zero), so headings between nodes use the measured road positions
+    // (the weighted mean of each node's cells), not the origins themselves.
+    let mut cell_centre: HashMap<u16, [f32; 2]> = by_node
+        .iter()
+        .filter_map(|(&node, cells)| {
+            let o = origin.get(&node)?;
+            let hits: u32 = cells.iter().map(|c| c.2).sum();
+            if hits == 0 {
+                return Some((node, [o[0], o[2]]));
+            }
+            let (mut x, mut z) = (0.0f32, 0.0f32);
+            for &(cx, cz, count, _) in cells {
+                x += ((f32::from(cx) + 0.5) * CELL) * count as f32;
+                z += ((f32::from(cz) + 0.5) * CELL) * count as f32;
+            }
+            Some((node, [o[0] + x / hits as f32, o[2] + z / hits as f32]))
+        })
+        .collect();
+    for (&node, o) in &origin {
+        cell_centre.entry(node).or_insert([o[0], o[2]]);
+    }
+    prune_links(&mut links, &cell_centre);
+
+    // Direction at each node from the busiest link in and out of it: at a
+    // split or rejoin the branch must not turn the main road's cross-section.
+    let (before, after) = through_links(&links);
+    let mut heading_nodes: HashSet<u16> = before.keys().copied().collect();
+    heading_nodes.extend(after.keys().copied());
+    let at = |node: u16| cell_centre[&node];
+    let mut heading: HashMap<u16, [f32; 2]> = HashMap::new();
+    for node in heading_nodes {
+        let tn = at(node);
+        let mut h = [0.0f32; 2];
+        let mut add = |other: u16, incoming: bool| {
+            let to = at(other);
+            let sign = if incoming { -1.0 } else { 1.0 };
+            let d = [(to[0] - tn[0]) * sign, (to[1] - tn[1]) * sign];
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if l > 0.5 {
+                h[0] += d[0] / l;
+                h[1] += d[1] / l;
+            }
+        };
+        if let Some(&(prev, _)) = before.get(&node) {
+            add(prev, true);
+        }
+        if let Some(&(next, _)) = after.get(&node) {
+            add(next, false);
+        }
+        if h[0] * h[0] + h[1] * h[1] > 1e-6 {
+            heading.insert(node, h);
+        }
+    }
+
+    // Per node: samples, side x/z, world road centre, half width. The centre
+    // comes from the measured cells, not the tile origin: a node origin can
+    // be several metres off the road (and its local offsets are then far
+    // from zero).
+    let mut measured: HashMap<u16, Measured> = HashMap::new();
     let mut has_edges: HashSet<u16> = HashSet::new();
     for (&node, h) in &heading {
         let l = (h[0] * h[0] + h[1] * h[1]).sqrt();
         if l < 1e-3 {
             continue;
         }
-        let side = [-h[1] / l, h[0] / l]; // 90 degrees from the heading, in x/z
+        let heading = [h[0] / l, h[1] / l];
+        let side = [-heading[1], heading[0]]; // 90 degrees from the heading, in x/z
         let o = origin[&node];
         let cells = by_node.get(&node).map(Vec::as_slice).unwrap_or_default();
         let samples: u32 = cells.iter().map(|c| c.2).sum();
-        // Few positions: the measured reach is trusted in proportion, from
+        // Few positions: the measured width is trusted in proportion, from
         // the default width, and never drawn narrower than the cars were.
-        let (lo, hi, y) = match edges(cells, side) {
-            Some((lo, hi, y)) if samples >= EDGE_HITS => {
-                has_edges.insert(node);
-                let w = (samples as f32 / MIN_SAMPLES as f32).min(1.0);
-                (
-                    (w * lo - (1.0 - w) * DEFAULT_HALF).min(lo),
-                    (w * hi + (1.0 - w) * DEFAULT_HALF).max(hi),
-                    y,
-                )
+        let (centre, half) = match edges(cells, heading, side) {
+            Some((lo, hi, along, y)) => {
+                let mid = (lo + hi) / 2.0;
+                let centre = [
+                    o[0] + heading[0] * along + side[0] * mid,
+                    o[1] + y,
+                    o[2] + heading[1] * along + side[1] * mid,
+                ];
+                let measured_half = (hi - lo) / 2.0;
+                if samples >= EDGE_HITS {
+                    has_edges.insert(node);
+                    let w = (samples as f32 / MIN_SAMPLES as f32).min(1.0);
+                    let half = measured_half.max(w * measured_half + (1.0 - w) * DEFAULT_HALF);
+                    (centre, half)
+                } else {
+                    (centre, DEFAULT_HALF)
+                }
             }
-            _ => (-DEFAULT_HALF, DEFAULT_HALF, 0.0),
+            None => ([o[0], o[1], o[2]], DEFAULT_HALF),
         };
-        measured.insert(node, (samples, side, lo, hi, o[1] + y));
+        measured.insert(node, (samples, side, centre, half));
     }
     links.retain(|(a, b, _)| measured.contains_key(a) && measured.contains_key(b));
     smooth(&mut measured, &links);
@@ -711,9 +851,9 @@ pub fn build_with_anchor(
     }
     let mut nodes: Vec<RoadNode> = measured
         .iter()
-        .map(|(&node, &(samples, side, lo, hi, y))| {
+        .map(|(&node, &(samples, side, centre, half))| {
             let o = origin[&node];
-            let at = |t: f32| [o[0] + side[0] * t, y, o[2] + side[1] * t];
+            let at = |t: f32| [centre[0] + side[0] * t, centre[1], centre[2] + side[1] * t];
             let provisional = !solved.contains(&node);
             let seen = (samples as f32 / MIN_SAMPLES as f32).min(1.0);
             let linked = (support.get(&node).copied().unwrap_or(0) as f32
@@ -724,8 +864,8 @@ pub fn build_with_anchor(
                 node,
                 samples,
                 origin: o,
-                a: at(lo),
-                b: at(hi),
+                a: at(-half),
+                b: at(half),
                 confidence: placement * (0.5 * seen + 0.5 * linked),
                 provisional,
                 measured: has_edges.contains(&node),
@@ -749,22 +889,325 @@ pub fn build_with_anchor(
     }
 }
 
-/// A node's edges (lateral offsets from its origin) and mean height above
-/// it, from its position cells: within the busiest group of cells with no
-/// empty gap of STRAY_GAP across the road (a barrier splits the roads), the
-/// outermost lateral offsets EDGE_HITS positions reach from each side,
-/// widened by HALF_CAR (the positions are car centres).
-fn edges(cells: &[(i16, i16, u32, f32)], side: [f32; 2]) -> Option<(f32, f32, f32)> {
-    let mut lateral: Vec<(f32, u32, f32)> = cells
+/// Longest alternate route considered when finding shortcuts, in links. A
+/// frame can skip a few short nodes, but not go around the loop: without the
+/// limit every edge of a strongly connected loop has a long way round.
+const MAX_SHORTCUT_LINKS: usize = 6;
+
+/// Removes links that do not belong to a road route: skipped-node shortcuts,
+/// weak cross transitions between overlapping roads, reversed edges and
+/// dangling paths that never rejoin the road.
+fn prune_links(links: &mut Vec<(u16, u16, u32)>, centres: &HashMap<u16, [f32; 2]>) {
+    // Both directions between the same nodes: a one-way track cannot use
+    // both. A clearly stronger direction keeps its link; otherwise both are
+    // cross-talk between overlapping routes.
+    let weights: HashMap<(u16, u16), u32> = links.iter().map(|&(a, b, w)| ((a, b), w)).collect();
+    let mut both = HashSet::new();
+    for &(a, b, w) in links.iter() {
+        if a >= b {
+            continue;
+        }
+        let Some(&reverse) = weights.get(&(b, a)) else {
+            continue;
+        };
+        let (high, low) = (w.max(reverse), w.min(reverse));
+        if high > low.saturating_mul(2) {
+            if w > reverse {
+                both.insert((b, a));
+            } else if reverse > w {
+                both.insert((a, b));
+            }
+        } else {
+            both.insert((a, b));
+            both.insert((b, a));
+        }
+    }
+    links.retain(|(a, b, _)| !both.contains(&(*a, *b)));
+
+    loop {
+        let adjacency = adjacency(links);
+        // A shortcut skipped over one or more short nodes: either the
+        // alternate route is a smooth continuation of the same road, or the
+        // shortcut has much less support than the road it cuts across.
+        let mut remove = None;
+        for i in 0..links.len() {
+            let (a, b, w) = links[i];
+            let Some(alt) = shortest_alt(links, &adjacency, a, b, i) else {
+                continue;
+            };
+            let metrics = shortcut_metrics(links, &alt, centres, a, b);
+            let max_support = alt.iter().map(|&j| links[j].2).max().unwrap_or(0);
+            let smooth = metrics.ratio <= 1.05 && metrics.turn <= 45.0 && metrics.dev <= 4.0;
+            let weaker = u64::from(w) * 2 <= u64::from(max_support);
+            if smooth || weaker {
+                remove = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = remove {
+            links.remove(i);
+            continue;
+        }
+
+        // A detour's path edge with far less support than the direct road
+        // edge is a cross transition between two overlapping routes.
+        let mut changed = false;
+        for i in 0..links.len() {
+            let (a, b, w) = links[i];
+            let Some(alt) = shortest_alt(links, &adjacency, a, b, i) else {
+                continue;
+            };
+            let Some((weakest, weak_edge)) = alt
+                .iter()
+                .map(|&j| (links[j].2, j))
+                .min_by_key(|&(support, _)| support)
+            else {
+                continue;
+            };
+            if u64::from(weakest) * 2 < u64::from(w) {
+                links.remove(weak_edge);
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        // A weak cross link with stronger routes continuing both before and
+        // after it is a transition between overlapping routes, not a fork.
+        let mut remove = None;
+        for i in 0..links.len() {
+            let (a, b, w) = links[i];
+            let before = links
+                .iter()
+                .enumerate()
+                .filter(|&(j, &(x, _, _))| j != i && x == a)
+                .map(|(_, &(_, _, n))| n)
+                .max()
+                .unwrap_or(0);
+            let after = links
+                .iter()
+                .enumerate()
+                .filter(|&(j, &(_, y, _))| j != i && y == b)
+                .map(|(_, &(_, _, n))| n)
+                .max()
+                .unwrap_or(0);
+            if before >= w.saturating_mul(2) && after >= w.saturating_mul(2) {
+                remove = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = remove {
+            links.remove(i);
+            continue;
+        }
+        break;
+    }
+
+    // Only keep the largest closed network: a spur that leaves the road and
+    // never rejoins is not a route-change branch.
+    let main = largest_scc(links);
+    if main.len() > 1 {
+        links.retain(|(a, b, _)| main.contains(a) && main.contains(b));
+    }
+}
+
+fn adjacency(links: &[(u16, u16, u32)]) -> HashMap<u16, Vec<usize>> {
+    let mut from: HashMap<u16, Vec<usize>> = HashMap::new();
+    for (i, &(a, _, _)) in links.iter().enumerate() {
+        from.entry(a).or_default().push(i);
+    }
+    from
+}
+
+/// The shortest alternate path from `a` to `b`, excluding link `skip`, up to
+/// `MAX_SHORTCUT_LINKS` edges, as edge indices.
+fn shortest_alt(
+    links: &[(u16, u16, u32)],
+    from: &HashMap<u16, Vec<usize>>,
+    a: u16,
+    b: u16,
+    skip: usize,
+) -> Option<Vec<usize>> {
+    let mut seen = HashSet::from([a]);
+    let mut queue = VecDeque::from([(a, Vec::new())]);
+    while let Some((node, path)) = queue.pop_front() {
+        if path.len() >= MAX_SHORTCUT_LINKS {
+            continue;
+        }
+        for &edge in from.get(&node).into_iter().flatten() {
+            if edge == skip {
+                continue;
+            }
+            let next = links[edge].1;
+            let mut next_path = path.clone();
+            next_path.push(edge);
+            if next == b {
+                return Some(next_path);
+            }
+            if seen.insert(next) {
+                queue.push_back((next, next_path));
+            }
+        }
+    }
+    None
+}
+
+struct ShortcutMetrics {
+    ratio: f32,
+    turn: f32,
+    dev: f32,
+}
+
+fn shortcut_metrics(
+    links: &[(u16, u16, u32)],
+    alt: &[usize],
+    centres: &HashMap<u16, [f32; 2]>,
+    a: u16,
+    b: u16,
+) -> ShortcutMetrics {
+    let ca = centres[&a];
+    let cb = centres[&b];
+    let direct = [cb[0] - ca[0], cb[1] - ca[1]];
+    let direct_len = (direct[0] * direct[0] + direct[1] * direct[1]).sqrt();
+    let mut total = 0.0f32;
+    let mut max_turn = 0.0f32;
+    let mut dev = 0.0f32;
+    let mut previous: Option<([f32; 2], f32)> = None;
+    for (i, &edge) in alt.iter().enumerate() {
+        let start = centres[&links[edge].0];
+        let end = centres[&links[edge].1];
+        let segment = [end[0] - start[0], end[1] - start[1]];
+        let length = (segment[0] * segment[0] + segment[1] * segment[1]).sqrt();
+        total += length;
+        if let Some((prev, prev_len)) = previous {
+            if length > 1e-3 && prev_len > 1e-3 {
+                let cos = ((prev[0] * segment[0] + prev[1] * segment[1]) / (prev_len * length))
+                    .clamp(-1.0, 1.0);
+                max_turn = max_turn.max(cos.acos().to_degrees());
+            }
+        }
+        previous = Some((segment, length));
+        if i + 1 < alt.len() && direct_len > 0.0 {
+            let rx = end[0] - ca[0];
+            let rz = end[1] - ca[1];
+            dev = dev.max((rx * direct[1] - rz * direct[0]).abs() / direct_len);
+        }
+    }
+    ShortcutMetrics {
+        ratio: if direct_len > 0.0 {
+            total / direct_len
+        } else {
+            0.0
+        },
+        turn: max_turn,
+        dev,
+    }
+}
+
+fn visit_order(
+    node: u16,
+    adj: &HashMap<u16, Vec<u16>>,
+    seen: &mut HashSet<u16>,
+    order: &mut Vec<u16>,
+) {
+    seen.insert(node);
+    for &next in adj.get(&node).into_iter().flatten() {
+        if !seen.contains(&next) {
+            visit_order(next, adj, seen, order);
+        }
+    }
+    order.push(node);
+}
+
+fn collect_component(
+    node: u16,
+    adj: &HashMap<u16, Vec<u16>>,
+    seen: &mut HashSet<u16>,
+    component: &mut Vec<u16>,
+) {
+    seen.insert(node);
+    component.push(node);
+    for &next in adj.get(&node).into_iter().flatten() {
+        if !seen.contains(&next) {
+            collect_component(next, adj, seen, component);
+        }
+    }
+}
+
+/// The nodes of the largest strongly connected component of the link graph.
+fn largest_scc(links: &[(u16, u16, u32)]) -> HashSet<u16> {
+    let mut adj: HashMap<u16, Vec<u16>> = HashMap::new();
+    let mut rev: HashMap<u16, Vec<u16>> = HashMap::new();
+    let mut nodes = HashSet::new();
+    for &(a, b, _) in links {
+        adj.entry(a).or_default().push(b);
+        rev.entry(b).or_default().push(a);
+        nodes.insert(a);
+        nodes.insert(b);
+    }
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    for &node in &nodes {
+        if !seen.contains(&node) {
+            visit_order(node, &adj, &mut seen, &mut order);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut best = HashSet::new();
+    for &node in order.iter().rev() {
+        if seen.contains(&node) {
+            continue;
+        }
+        let mut component = Vec::new();
+        collect_component(node, &rev, &mut seen, &mut component);
+        if component.len() > best.len() {
+            best = component.into_iter().collect();
+        }
+    }
+    best
+}
+
+/// The most crossed link into each node and out of each node.
+fn through_links(links: &[(u16, u16, u32)]) -> ThroughLinks {
+    let mut before: HashMap<u16, (u16, u32)> = HashMap::new();
+    let mut after: HashMap<u16, (u16, u32)> = HashMap::new();
+    for &(a, b, n) in links {
+        if before.get(&b).is_none_or(|&(_, m)| n > m) {
+            before.insert(b, (a, n));
+        }
+        if after.get(&a).is_none_or(|&(_, m)| n > m) {
+            after.insert(a, (b, n));
+        }
+    }
+    (before, after)
+}
+
+/// A node's lateral edges (relative to its tile origin), mean longitudinal
+/// offset and mean height above it, from its position cells: within the
+/// busiest group of cells with no empty gap of STRAY_GAP across the road (a
+/// barrier splits the roads), the outermost lateral offsets EDGE_HITS
+/// positions reach from each side, widened by HALF_CAR (the positions are car
+/// centres).
+fn edges(
+    cells: &[(i16, i16, u32, f32)],
+    heading: [f32; 2],
+    side: [f32; 2],
+) -> Option<(f32, f32, f32, f32)> {
+    // (lateral offset, hits, height sum, weighted longitudinal offset)
+    let mut lateral: Vec<(f32, u32, f32, f32)> = cells
         .iter()
-        .map(|&(cx, cz, hits, y)| {
+        .map(|&(cx, cz, hits, y_sum)| {
             let x = (f32::from(cx) + 0.5) * CELL;
             let z = (f32::from(cz) + 0.5) * CELL;
-            (x * side[0] + z * side[1], hits, y)
+            let lat = x * side[0] + z * side[1];
+            let along = x * heading[0] + z * heading[1];
+            (lat, hits, y_sum, along * hits as f32)
         })
         .collect();
     lateral.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut best: &[(f32, u32, f32)] = &[];
+    let mut best: &[(f32, u32, f32, f32)] = &[];
     let mut best_hits = 0;
     let mut start = 0;
     for i in 1..=lateral.len() {
@@ -781,13 +1224,14 @@ fn edges(cells: &[(i16, i16, u32, f32)], side: [f32; 2]) -> Option<(f32, f32, f3
     if best.is_empty() {
         return None;
     }
-    let reach = |cells: &mut dyn Iterator<Item = &(f32, u32, f32)>| {
+    let edge_hits = EDGE_HITS.min((best_hits / 2).max(1));
+    let reach = |cells: &mut dyn Iterator<Item = &(f32, u32, f32, f32)>| {
         let mut seen = 0;
         let mut last = None;
         for c in cells {
             seen += c.1;
             last = Some(c.0);
-            if seen >= EDGE_HITS {
+            if seen >= edge_hits {
                 break;
             }
         }
@@ -796,27 +1240,21 @@ fn edges(cells: &[(i16, i16, u32, f32)], side: [f32; 2]) -> Option<(f32, f32, f3
     let lo = reach(&mut best.iter())? - HALF_CAR;
     let hi = reach(&mut best.iter().rev())? + HALF_CAR;
     let y = best.iter().map(|c| c.2).sum::<f32>() / best_hits as f32;
-    Some((lo, hi, y))
+    let along = best.iter().map(|c| c.3).sum::<f32>() / best_hits as f32;
+    Some((lo, hi, along, y))
 }
 
-/// Evens out each node's edge offsets and height with its through
-/// neighbours (the most crossed link in and out), a 1-2-1 blend done
-/// SMOOTH_PASSES times: the width no longer jumps from node to node, and at a
-/// split the other road is never blended in.
-fn smooth(measured: &mut HashMap<u16, (u32, [f32; 2], f32, f32, f32)>, links: &[(u16, u16, u32)]) {
-    let mut before: HashMap<u16, (u16, u32)> = HashMap::new();
-    let mut after: HashMap<u16, (u16, u32)> = HashMap::new();
-    for &(a, b, n) in links {
-        if before.get(&b).is_none_or(|&(_, m)| n > m) {
-            before.insert(b, (a, n));
-        }
-        if after.get(&a).is_none_or(|&(_, m)| n > m) {
-            after.insert(a, (b, n));
-        }
-    }
+/// Evens out each node's half width and height with its through neighbours
+/// (the most crossed link in and out), a 1-2-1 blend done SMOOTH_PASSES
+/// times: the width no longer jumps from node to node, and at a split the
+/// other road is never blended in. The centre in the ground plane stays where
+/// the cars were measured: blending positions across a turn would cut the
+/// corner and pull an off-road tile origin back toward the chord.
+fn smooth(measured: &mut HashMap<u16, Measured>, links: &[(u16, u16, u32)]) {
+    let (before, after) = through_links(links);
     for _ in 0..SMOOTH_PASSES {
         let mut new = Vec::new();
-        for (&node, &(_, _, lo, hi, y)) in measured.iter() {
+        for (&node, &(_, _, centre, half)) in measured.iter() {
             let near: Vec<_> = [before.get(&node), after.get(&node)]
                 .into_iter()
                 .flatten()
@@ -826,16 +1264,14 @@ fn smooth(measured: &mut HashMap<u16, (u32, [f32; 2], f32, f32, f32)>, links: &[
                 continue;
             }
             let w = 2.0 + near.len() as f32;
-            new.push((
-                node,
-                (2.0 * lo + near.iter().map(|n| n.2).sum::<f32>()) / w,
-                (2.0 * hi + near.iter().map(|n| n.3).sum::<f32>()) / w,
-                (2.0 * y + near.iter().map(|n| n.4).sum::<f32>()) / w,
-            ));
+            let y = (2.0 * centre[1] + near.iter().map(|n| n.2[1]).sum::<f32>()) / w;
+            let centre = [centre[0], y, centre[2]];
+            let half = (2.0 * half + near.iter().map(|n| n.3).sum::<f32>()) / w;
+            new.push((node, centre, half));
         }
-        for (node, lo, hi, y) in new {
+        for (node, centre, half) in new {
             let m = measured.get_mut(&node).unwrap();
-            (m.2, m.3, m.4) = (lo, hi, y);
+            (m.2, m.3) = (centre, half);
         }
     }
 }
@@ -1174,7 +1610,6 @@ mod tests {
     fn places_nodes_and_finds_edges() {
         let lanes: Vec<f32> = (0..9).map(|i| -4.0 + i as f32).collect();
         let totals = fold(&straight(&lanes, 5));
-        assert!((totals.calibration.0 / totals.calibration.1 - 1.0).abs() < 1e-3);
         let map = build(4, &totals);
         assert_eq!(map.nodes.len(), 5);
         let second = map.nodes.iter().find(|n| n.node == 54).unwrap();
@@ -1282,5 +1717,135 @@ mod tests {
             motion: [0.5, 0.0, -7.0],
         };
         assert_eq!(Crossing::from_bytes(&c.to_bytes()), vec![c]);
+    }
+
+    #[test]
+    fn calibrates_each_sender_separately() {
+        // Two machines report the same true 5 m steps with different velocity
+        // scales: sender 1 says 20 m/s, sender 2 says 10 m/s.
+        let mut replay = straight(&[0.0, 0.0], 5);
+        for frame in &mut replay.frames {
+            if frame.object == 2 {
+                frame.sender = 2;
+                frame.velocity = [10.0, 0.0, 0.0];
+            }
+        }
+        let map = build(4, &fold(&replay));
+        assert_eq!(map.nodes.len(), 5);
+        assert_eq!(map.links.len(), 4);
+        let second = map.nodes.iter().find(|n| n.node == 54).unwrap();
+        assert!(
+            (second.origin[0] - (-8.76 + 100.0)).abs() < 0.01,
+            "{:?}",
+            second.origin
+        );
+        assert!((second.origin[2] - -6.04).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_short_track_counts_a_lap() {
+        let mut lap: Vec<u16> = (300..370).collect();
+        lap.push(300);
+        assert!(has_full_lap(&node_runs(&[lap])));
+        let mut partial: Vec<u16> = (300..355).collect();
+        partial.push(300);
+        assert!(!has_full_lap(&node_runs(&[partial])));
+    }
+
+    #[test]
+    fn pruning_drops_bidirectional_pairs_and_weak_reverses() {
+        let centres = HashMap::from([
+            (0, [0.0, 0.0]),
+            (1, [10.0, 0.0]),
+            (2, [10.0, 10.0]),
+            (3, [0.0, 10.0]),
+            (4, [20.0, 10.0]),
+            (5, [20.0, 0.0]),
+        ]);
+        let mut links = vec![
+            (0, 1, 10),
+            (1, 2, 10),
+            (2, 3, 10),
+            (3, 0, 10),
+            (2, 4, 10),
+            (4, 3, 10),
+            (4, 2, 2), // clearly weaker reverse: dropped
+            (2, 5, 3),
+            (5, 2, 3), // balanced reverse pair: both dropped
+        ];
+        prune_links(&mut links, &centres);
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            vec![
+                (0, 1, 10),
+                (1, 2, 10),
+                (2, 3, 10),
+                (2, 4, 10),
+                (3, 0, 10),
+                (4, 3, 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn pruning_drops_weak_cross_links_between_overlapping_routes() {
+        // A ring of ten nodes with one weak chord that is not a shortcut within
+        // MAX_SHORTCUT_LINKS, but has stronger routes continuing before and after.
+        let centres: HashMap<u16, [f32; 2]> = (0..10)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 10.0;
+                (i, [40.0 * angle.cos(), 40.0 * angle.sin()])
+            })
+            .collect();
+        let mut links: Vec<(u16, u16, u32)> = (0..10).map(|i| (i, (i + 1) % 10, 20)).collect();
+        links.push((1, 8, 2)); // weak cross transition between both sides of the ring
+        prune_links(&mut links, &centres);
+        links.sort_unstable();
+        let expected: Vec<(u16, u16, u32)> = (0..10).map(|i| (i, (i + 1) % 10, 20)).collect();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(links, expected);
+    }
+
+    #[test]
+    fn pruning_keeps_routes_and_drops_shortcuts_and_spurs() {
+        let centres = HashMap::from([
+            (0, [0.0, 0.0]),
+            (1, [10.0, 0.0]),
+            (2, [20.0, 0.0]),
+            (3, [20.0, 10.0]),
+            (4, [0.0, 10.0]),
+            (5, [10.0, 8.0]),
+            (7, [30.0, 0.0]),
+            (8, [40.0, 0.0]),
+        ]);
+        let mut links = vec![
+            (0, 1, 10),
+            (0, 2, 2), // shortcut over 1
+            (1, 2, 10),
+            (1, 5, 2), // route-change branch 1 -> 5 -> 3
+            (2, 1, 1), // reversed noise
+            (2, 3, 10),
+            (2, 7, 1), // spur that never rejoins
+            (3, 4, 10),
+            (4, 0, 10),
+            (5, 3, 2),
+            (7, 8, 1),
+        ];
+        prune_links(&mut links, &centres);
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            vec![
+                (0, 1, 10),
+                (1, 2, 10),
+                (1, 5, 2),
+                (2, 3, 10),
+                (3, 4, 10),
+                (4, 0, 10),
+                (5, 3, 2),
+            ]
+        );
     }
 }

@@ -1011,10 +1011,12 @@ impl Accounts for Database {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
+        let skipped = totals.matches == 0;
         let new = tx
             .execute(
-                "INSERT INTO road_matches (match_id, track) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                &[&match_id, &track],
+                "INSERT INTO road_matches (match_id, track, skipped) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING",
+                &[&match_id, &track, &skipped],
             )
             .map_err(|e| e.to_string())?;
         if new == 0 {
@@ -1057,13 +1059,6 @@ impl Accounts for Database {
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.execute(
-            "INSERT INTO road_calibration (track, top, bottom) VALUES ($1, $2, $3)
-             ON CONFLICT (track) DO UPDATE
-             SET top = road_calibration.top + excluded.top, bottom = road_calibration.bottom + excluded.bottom",
-            &[&track, &totals.calibration.0, &totals.calibration.1],
-        )
-        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -1100,18 +1095,9 @@ impl Accounts for Database {
                 .crossings
                 .insert((a, b), (total, roads::Crossing::from_bytes(&recent)));
         }
-        if let Some(row) = client
-            .query_opt(
-                "SELECT top, bottom FROM road_calibration WHERE track = $1",
-                &[&track],
-            )
-            .map_err(|e| e.to_string())?
-        {
-            totals.calibration = (row.get(0), row.get(1));
-        }
         let matches: i64 = client
             .query_one(
-                "SELECT count(*) FROM road_matches WHERE track = $1",
+                "SELECT count(*) FROM road_matches WHERE track = $1 AND NOT skipped",
                 &[&track],
             )
             .map_err(|e| e.to_string())?

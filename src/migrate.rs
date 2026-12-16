@@ -37,6 +37,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0007_match_uuid",
         include_str!("../migrations/0007_match_uuid.sql"),
     ),
+    (
+        "0008_road_sender_calibration",
+        include_str!("../migrations/0008_road_sender_calibration.sql"),
+    ),
 ];
 
 /// The lock both a deploy hook and a manual run take, so that two of them
@@ -177,5 +181,31 @@ mod tests {
             .collect();
         assert!(!schema.contains("address"));
         assert!(!schema.contains("inet"));
+    }
+
+    #[test]
+    fn the_road_map_tables_are_created_and_migrated() {
+        let created = MIGRATIONS[4].1;
+        for table in [
+            "road_matches",
+            "road_cells",
+            "road_crossings",
+            "road_calibration",
+            "road_maps",
+        ] {
+            assert!(
+                created.contains(&format!("CREATE TABLE {table}")),
+                "{table}"
+            );
+        }
+        let migration = MIGRATIONS[7].1;
+        assert!(migration.contains("ALTER TABLE road_matches ADD COLUMN skipped"));
+        assert!(migration.contains("DROP TABLE road_calibration"));
+        for table in ["road_crossings", "road_cells", "road_matches", "road_maps"] {
+            assert!(
+                migration.contains(&format!("DELETE FROM {table}")),
+                "{table}"
+            );
+        }
     }
 }
