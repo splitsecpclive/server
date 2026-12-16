@@ -1973,6 +1973,156 @@ fn rewrite_local_direct(
     Some(out)
 }
 
+/// Station data relayed between two real players carries the station URLs
+/// each sender learned for its other peers, each on the tunnel port the
+/// *sender* uses to reach that station. Both games behind one NAT have the
+/// same public address, so the race tunnel cannot tell a stray connection to
+/// another viewer's port apart by source address; the guest would dial the
+/// host's stand-in port, the stand-in would take that CONNECT for the host's
+/// session and overwrite its signature, and the host's countdown would abort
+/// (seen live on production 2026-12-16, when both games shared a home NAT).
+/// Retarget every tunnel URL in the forwarded datagram to the port the
+/// receiver uses for that station. Ports stay five digits in the configured
+/// range, so the replacement keeps lengths, framing and checksums intact.
+fn rewrite_tunnel_urls(
+    datagram: &[u8],
+    table: &mut Table,
+    shared: &Arc<Mutex<Table>>,
+    target: u32,
+) -> Option<Vec<u8>> {
+    let ip = table.ip?;
+    let prefix = format!("address={ip};port=");
+    if !contains(datagram, prefix.as_bytes()) {
+        return None;
+    }
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let ports: Vec<(u16, u32)> = table
+        .ports
+        .iter()
+        .map(|(&(_, station), port)| (port.number, station))
+        .collect();
+    for (old, station) in ports {
+        if station == target {
+            continue;
+        }
+        let old = old.to_string();
+        if !contains(datagram, old.as_bytes()) {
+            continue;
+        }
+        let new = match table.ports.get(&(target, station)) {
+            Some(port) => port.number,
+            None => match ensure_pair_port(table, shared, target, station) {
+                Some(number) => number,
+                None => continue,
+            },
+        };
+        if old == new.to_string() {
+            continue;
+        }
+        let new = new.to_string();
+        // Lengths are baked into the station data (u16 URL lengths, blob
+        // lengths and the NetZ framing), so only same-length ports can be
+        // swapped without rebuilding all of them.
+        if old.len() != new.len() {
+            continue;
+        }
+        pairs.push((old.into_bytes(), new.into_bytes()));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut out = datagram.to_vec();
+    let mut changed = false;
+    let mut at = 0;
+    while at < datagram.len() {
+        if at + 11 > datagram.len() || datagram[at] != 0x11 || datagram[at + 1] != 0x11 {
+            return None;
+        }
+        let kind = datagram[at + 2] & 0x7;
+        let flags = datagram[at + 2] >> 3;
+        let mut head = at + 10;
+        if kind == crate::prudp::TYPE_SYN || kind == crate::prudp::TYPE_CONNECT {
+            head += 4;
+        } else if kind == crate::prudp::TYPE_DATA {
+            head += 1;
+        }
+        let fragment = if kind == crate::prudp::TYPE_DATA {
+            datagram[head - 1]
+        } else {
+            0
+        };
+        let (size, sized) = if flags & 0x8 != 0 {
+            if head + 2 > datagram.len() {
+                return None;
+            }
+            (
+                usize::from(u16::from_le_bytes(
+                    datagram[head..head + 2].try_into().ok()?,
+                )),
+                true,
+            )
+        } else {
+            (datagram.len().checked_sub(head + 1)?, false)
+        };
+        if sized {
+            head += 2;
+        }
+        if head + size + 1 > datagram.len() {
+            return None;
+        }
+        if crate::prudp::checksum_with(0, &datagram[at..head + size]) != datagram[head + size] {
+            return None;
+        }
+        let payload_start = head;
+        let payload_end = head + size;
+        if kind == crate::prudp::TYPE_DATA && fragment == 0 && size >= 6 {
+            let payload = &datagram[payload_start..payload_end];
+            if u32::from_le_bytes(payload[..4].try_into().ok()?) as usize + 5 == payload.len()
+                && crate::prudp::checksum_with(0, &payload[..payload.len() - 1])
+                    == payload[payload.len() - 1]
+                && rewrite_url_ports(
+                    &mut out[payload_start + 5..payload_end - 1],
+                    prefix.as_bytes(),
+                    &pairs,
+                )
+            {
+                let sum = crate::prudp::checksum_with(0, &out[payload_start..payload_end - 1]);
+                out[payload_end - 1] = sum;
+                let sum = crate::prudp::checksum_with(0, &out[at..head + size]);
+                out[head + size] = sum;
+                changed = true;
+            }
+        }
+        at = head + size + 1;
+    }
+    (at == datagram.len() && changed).then_some(out)
+}
+
+fn rewrite_url_ports(body: &mut [u8], prefix: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    let mut changed = false;
+    let mut at = 0;
+    while at + prefix.len() < body.len() {
+        if &body[at..at + prefix.len()] == prefix {
+            let start = at + prefix.len();
+            let mut end = start;
+            while end < body.len() && body[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Some((_, new)) = pairs
+                .iter()
+                .find(|(old, _)| old.as_slice() == &body[start..end])
+            {
+                body[start..end].copy_from_slice(new);
+                changed = true;
+            }
+            at = end.max(at + 1);
+        } else {
+            at += 1;
+        }
+    }
+    changed
+}
+
 /// The address a `prudp:` station URL names, if it is a numeric IPv4 one.
 fn url_address(url: &str) -> Option<SocketAddr> {
     let field = |name: &str| {
@@ -2095,10 +2245,13 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
         }
         // Station data naming the local player by their direct address is
         // retargeted to the tunnel port the receiver reaches them on (see
-        // `rewrite_local_direct`); everything else passes as it is.
-        let rewritten =
-            rewrite_local_direct(&buffer[..length], &mut table, &shared, viewer, target);
-        let outgoing: &[u8] = rewritten.as_deref().unwrap_or(&buffer[..length]);
+        // `rewrite_local_direct`); tunnel URLs from another viewer are
+        // retargeted to the receiver's own port for the same station (see
+        // `rewrite_tunnel_urls`). Everything else passes as it is.
+        let local = rewrite_local_direct(&buffer[..length], &mut table, &shared, viewer, target);
+        let base = local.as_deref().unwrap_or(&buffer[..length]);
+        let tunnel_urls = rewrite_tunnel_urls(base, &mut table, &shared, target);
+        let outgoing: &[u8] = tunnel_urls.as_deref().unwrap_or(base);
         let fallback = table.players.get(&target).copied().or_else(|| {
             table
                 .remote_players
@@ -2339,6 +2492,74 @@ mod tests {
             crate::prudp::checksum_with(0, &netz[..netz.len() - 1]),
             netz[netz.len() - 1]
         );
+    }
+
+    #[test]
+    fn relayed_tunnel_urls_are_retargeted_for_the_receiver() {
+        // The host's station data names its stand-in on the host's own
+        // tunnel port. Forwarded to the guest, that URL must name the
+        // guest's port for the stand-in instead; otherwise a guest behind
+        // the same NAT would dial the host's port and the stand-in would
+        // merge its CONNECT into the host's session.
+        let mut tunnel = RaceTunnel::new(Ipv4Addr::LOCALHOST, 41600);
+        tunnel.set_player(1000, "127.0.0.1:9103".parse().unwrap());
+        tunnel.set_player(1005, "127.0.0.1:9103".parse().unwrap());
+        tunnel.enable_fake_station(1008, "Stand-in");
+        let host_to_fake = tunnel.port(1000, 1008).unwrap();
+        let guest_to_fake = tunnel.port(1005, 1008).unwrap();
+        assert_ne!(host_to_fake, guest_to_fake);
+        assert_eq!(
+            host_to_fake.to_string().len(),
+            guest_to_fake.to_string().len()
+        );
+
+        let url = format!("prudp:/address=127.0.0.1;port={host_to_fake};sid=1");
+        let mut netz = bundle(&[url.as_bytes()]);
+        let sum = crate::prudp::checksum_with(0, &netz[..netz.len() - 1]);
+        *netz.last_mut().unwrap() = sum;
+        let datagram = packet(&netz);
+
+        let shared = Arc::clone(&tunnel.table);
+        let mut table = shared.lock().unwrap();
+        let out = rewrite_tunnel_urls(&datagram, &mut table, &shared, 1005)
+            .expect("the host's tunnel URL should be retargeted");
+        drop(table);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(&format!("address=127.0.0.1;port={guest_to_fake}")),
+            "retargeted URL in: {text}"
+        );
+        assert!(!text.contains(&format!("address=127.0.0.1;port={host_to_fake}")));
+        assert_eq!(
+            crate::prudp::checksum_with(0, &out[..out.len() - 1]),
+            out[out.len() - 1]
+        );
+        let plen = usize::from(u16::from_le_bytes(out[11..13].try_into().unwrap()));
+        let netz = &out[13..13 + plen];
+        assert_eq!(
+            crate::prudp::checksum_with(0, &netz[..netz.len() - 1]),
+            netz[netz.len() - 1]
+        );
+
+        // The other direction: the guest's URL for the stand-in becomes
+        // the host's port when forwarded to the host.
+        let url = format!("prudp:/address=127.0.0.1;port={guest_to_fake};sid=1");
+        let mut netz = bundle(&[url.as_bytes()]);
+        let sum = crate::prudp::checksum_with(0, &netz[..netz.len() - 1]);
+        *netz.last_mut().unwrap() = sum;
+        let datagram = packet(&netz);
+        let shared = Arc::clone(&tunnel.table);
+        let mut table = shared.lock().unwrap();
+        let out = rewrite_tunnel_urls(&datagram, &mut table, &shared, 1000)
+            .expect("the guest's tunnel URL should be retargeted");
+        drop(table);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(&format!("address=127.0.0.1;port={host_to_fake}")),
+            "retargeted URL in: {text}"
+        );
+        tunnel.forget(1000);
+        tunnel.forget(1005);
     }
 
     #[test]
