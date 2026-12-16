@@ -224,13 +224,6 @@ pub struct Matchmaking {
     /// `None` is unlimited. Stand-ins are allocated lazily as lobbies
     /// need them.
     standin_limit: Option<usize>,
-    /// Account-name base for allocated stand-ins (the database key).
-    standin_account_base: String,
-    /// Display-name base for allocated stand-ins (may be empty).
-    standin_display_base: String,
-    /// Allocated stand-ins are named from the AI driver table
-    /// (idrivers::pool_driver_name) instead of the display base.
-    standin_ai_names: bool,
     /// How long after a public lobby is created its stand-in
     /// top-up waits (`SPLITSECPC_STANDIN_DELAY_SECS`, default
     /// 12 s when the pool is configured, 0 = immediate): a real
@@ -359,66 +352,36 @@ pub struct StateSnapshot {
 const STANDIN_PID: u32 = 0x00FF_FFFF;
 
 /// `base` for the first of a series, `base 2`, `base 3`, ... after that
-/// (capped at the game's 16-character name limit). A base made only of
-/// invisible characters (the default stand-in name is a zero-width
-/// space) instead gains one more invisible character per step, so every
-/// name in the series stays invisible and unique.
+/// (capped at the game's 16-character name limit).
 fn suffixed(base: &str, index: usize) -> String {
     if index == 0 {
-        return base.to_string();
-    }
-    if !base.is_empty() && base.chars().all(is_invisible) {
-        let last = base.chars().last().expect("non-empty");
-        let mut out = base.to_string();
-        for _ in 0..index {
-            if out.len() + last.len_utf8() > 16 {
-                break;
-            }
-            out.push(last);
-        }
-        return out;
-    }
-    format!("{base} {}", index + 1).chars().take(16).collect()
-}
-
-/// The display name for pool stand-in `index`: in AI mode a
-/// static surname from the full AI pool (`aidrivers::pool_driver_name`,
-/// `AI` past the pool's end) - one server-published name in
-/// participant lists, join notifications and the stand-in's own
-/// player data/slot alike, so the lobby name cannot desync from
-/// the name the host caches at join (e.g. for its "player left"
-/// toast) or between races; only the published car follows the
-/// per-race rating pick. Otherwise the configured base, suffixed
-/// per stand-in (empty stays empty).
-fn standin_display_name(index: usize, ai_names: bool, display_base: &str) -> String {
-    if ai_names {
-        crate::aidrivers::pool_driver_name(index)
-            .unwrap_or("AI")
-            .to_string()
-    } else if display_base.is_empty() {
-        String::new()
+        base.to_string()
     } else {
-        suffixed(display_base, index)
+        format!("{base} {}", index + 1).chars().take(16).collect()
     }
 }
 
-/// Characters that render as nothing (or as a blank) but are not a
-/// space: they cannot be typed in the game's name field, yet a name made
-/// of them is non-empty.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{2060}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}'
-    )
+/// The display name for stand-in `index`: the `index`-th surname from
+/// the fixed AI driver table (`aidrivers::pool_driver_name`, `AI` past
+/// the pool's end) - one server-published name in participant lists,
+/// join notifications and the stand-in's own player data/slot alike, so
+/// the lobby name cannot desync from the name the host caches at join
+/// (e.g. for its "player left" toast) or between races; only the
+/// published car follows the per-race rating pick.
+fn standin_display_name(index: usize) -> String {
+    crate::aidrivers::pool_driver_name(index)
+        .unwrap_or("AI")
+        .to_string()
 }
 
 impl Matchmaking {
-    /// Enables the public-lobby stand-in with a display name and the station
-    /// URL the game is given for it. Its own traffic never arrives.
-    pub fn set_standin(&mut self, name: &str) {
+    /// Enables the public-lobby stand-in with the fixed AI-table name and
+    /// the station URL the game is given for it. Its own traffic never
+    /// arrives.
+    pub fn set_standin(&mut self) {
         self.standins = vec![Standin {
             pid: STANDIN_PID,
-            name: name.to_string(),
+            name: standin_display_name(0),
         }];
     }
 
@@ -442,21 +405,10 @@ impl Matchmaking {
     /// Configures the stand-in pool for real stations
     /// (`SPLITSECPC_STANDIN_PEER`): at most `limit` stations may exist in
     /// total (`None`: unlimited), allocated lazily as lobbies need them.
-    /// Account names derive from `account_base` (the first station uses
-    /// the base, later ones a number suffix). Display names are AI-pool
-    /// surnames when `ai_names` (or `SPLITSECPC_STANDIN_AI`) is set, else
-    /// `display_base` with the same suffix rule (empty stays empty).
-    pub fn set_standin_pool(
-        &mut self,
-        limit: Option<usize>,
-        account_base: &str,
-        display_base: &str,
-        ai_names: bool,
-    ) {
+    /// Display names always come from the fixed AI driver table (one
+    /// surname per station); accounts keep the `Stand-in N` series.
+    pub fn set_standin_pool(&mut self, limit: Option<usize>) {
         self.standin_limit = limit;
-        self.standin_account_base = account_base.to_string();
-        self.standin_display_base = display_base.to_string();
-        self.standin_ai_names = ai_names || crate::server::switched_on("SPLITSECPC_STANDIN_AI");
         self.standin_peer = true;
         // Delayed top-up (see the `standin_delay` field):
         // SPLITSECPC_STANDIN_DELAY_SECS, default 12, 0 = immediate.
@@ -495,16 +447,13 @@ impl Matchmaking {
         }
         let accounts = self.accounts.as_ref()?;
         let index = self.standins.len();
-        let account_name = suffixed(&self.standin_account_base, index);
-        // In AI mode (`SPLITSECPC_STANDIN_AI`) every stand-in's
-        // display name is a static surname from the full AI pool
-        // from allocation (see `standin_display_name`): the one
-        // name the server publishes in participant lists, join
-        // notifications and the stand-in's player data/slot, so
-        // lobby, records and the host's "player left" toast
-        // cannot desync.
-        let display_name =
-            standin_display_name(index, self.standin_ai_names, &self.standin_display_base);
+        let account_name = suffixed("Stand-in", index);
+        // Every stand-in's display name is a static surname from the fixed
+        // AI driver table from allocation (see `standin_display_name`): the
+        // one name the server publishes in participant lists, join
+        // notifications and the stand-in's player data/slot, so lobby,
+        // records and the host's "player left" toast cannot desync.
+        let display_name = standin_display_name(index);
         let existing = accounts.by_name(&account_name).ok().flatten();
         let pid = match existing {
             Some(account) => Some(account.pid),
@@ -2162,14 +2111,11 @@ mod tests {
 
     #[test]
     fn standin_display_names() {
-        assert_eq!(standin_display_name(0, true, "Stand-in"), "ARMSTRONG");
-        assert_eq!(standin_display_name(1, true, "Stand-in"), "SMITH");
-        assert_eq!(standin_display_name(5, true, "Stand-in"), "NEUER");
-        assert_eq!(standin_display_name(91, true, "Stand-in"), "PARRISH");
-        assert_eq!(standin_display_name(92, true, "Stand-in"), "AI");
-        assert_eq!(standin_display_name(0, false, "Stand-in"), "Stand-in");
-        assert_eq!(standin_display_name(1, false, "Stand-in"), "Stand-in 2");
-        assert_eq!(standin_display_name(0, false, ""), "");
+        assert_eq!(standin_display_name(0), "ARMSTRONG");
+        assert_eq!(standin_display_name(1), "SMITH");
+        assert_eq!(standin_display_name(5), "NEUER");
+        assert_eq!(standin_display_name(91), "PARRISH");
+        assert_eq!(standin_display_name(92), "AI");
     }
 
     #[test]
@@ -2209,7 +2155,7 @@ mod tests {
             .gatherings
             .insert(7, gathering(7, 3, 2, &[1000, 1001]));
         matchmaking.last_id = 7;
-        matchmaking.set_standin("Stand-in");
+        matchmaking.set_standin();
         let snapshot = matchmaking.snapshot();
         assert_eq!(snapshot.newest_lobby, 7);
         assert_eq!(snapshot.lobbies.len(), 1);
@@ -2240,7 +2186,7 @@ mod tests {
             .find(|player| player.pid == STANDIN_PID)
             .expect("stand-in player");
         assert!(standin.standin);
-        assert_eq!(standin.name.as_deref(), Some("Stand-in"));
+        assert_eq!(standin.name.as_deref(), Some("ARMSTRONG"));
         assert_eq!(standin.lobby, None);
     }
 
@@ -2597,7 +2543,7 @@ mod tests {
     #[test]
     fn a_public_lobby_accepts_the_early_launch_call() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
 
@@ -2611,7 +2557,7 @@ mod tests {
     #[test]
     fn a_public_lobby_of_two_keeps_the_standin_through_the_launch() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -2652,7 +2598,7 @@ mod tests {
     #[test]
     fn a_solo_host_gets_the_standin_too() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
@@ -2679,7 +2625,7 @@ mod tests {
         // players (no top-up, no removal, no pairing) and the tunnel's
         // restored stations are orphaned.
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
         lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
         lobby.register_stations(STANDIN_PID, vec!["prudp:/address=10.0.0.2;port=2".into()]);
@@ -2691,7 +2637,7 @@ mod tests {
         restored.restore(&saved).expect("restores");
         assert_eq!(restored.standins.len(), 1);
         assert_eq!(restored.standins[0].pid, STANDIN_PID);
-        assert_eq!(restored.standins[0].name, "Stand-in");
+        assert_eq!(restored.standins[0].name, "ARMSTRONG");
         assert!(restored.is_standin(STANDIN_PID));
         // A refresh keeps the same single stand-in, and it can be removed.
         restored.refresh_standin(1);
@@ -2703,7 +2649,7 @@ mod tests {
     #[test]
     fn the_standin_topup_can_be_delayed() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby.standin_delay = Duration::from_secs(60);
         lobby
             .gatherings
@@ -2827,7 +2773,7 @@ mod tests {
     #[test]
     fn standins_are_allocated_lazily_up_to_the_cap() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(Some(2), "Stand-in", "", false);
+        lobby.set_standin_pool(Some(2));
         let accounts = Arc::new(RecordingAccounts::default());
         lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
         lobby
@@ -2849,7 +2795,7 @@ mod tests {
         lobby.register_stations(3001, vec!["prudp:/address=10.0.0.6;port=6".into()]);
 
         // One allocated for each of the first two lobbies (the cap),
-        // none for the third; display names stay empty.
+        // none for the third; names come from the AI driver table.
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants.len(), 3);
         lobby.refresh_standin(2);
@@ -2857,7 +2803,8 @@ mod tests {
         lobby.refresh_standin(3);
         assert_eq!(lobby.gatherings[&3].participants, [3000, 3001]);
         assert_eq!(lobby.standins.len(), 2);
-        assert!(lobby.standins.iter().all(|standin| standin.name.is_empty()));
+        assert_eq!(lobby.standins[0].name, "ARMSTRONG");
+        assert_eq!(lobby.standins[1].name, "SMITH");
         assert_eq!(
             *accounts.0.lock().unwrap(),
             ["Stand-in".to_string(), "Stand-in 2".to_string()]
@@ -2865,12 +2812,11 @@ mod tests {
     }
 
     #[test]
-    fn an_ai_named_pool_needs_no_name_env() {
-        // With no name configured the stand-ins are named from the AI
-        // driver table, one surname per station, while their accounts keep
-        // the "Stand-in N" series.
+    fn pool_standins_are_named_from_the_ai_driver_table() {
+        // Stand-ins are always named from the AI driver table, one surname
+        // per station, while their accounts keep the "Stand-in N" series.
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(None, "Stand-in", "", true);
+        lobby.set_standin_pool(None);
         let accounts = Arc::new(RecordingAccounts::default());
         lobby.accounts = Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>);
         lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
@@ -2888,7 +2834,7 @@ mod tests {
     #[test]
     fn an_unlimited_pool_allocates_as_needed() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin_pool(None, "Stand-in", "Stand-in", false);
+        lobby.set_standin_pool(None);
         lobby.accounts =
             Some(Arc::new(RecordingAccounts::default()) as Arc<dyn crate::accounts::Accounts>);
         for id in 1..=3u32 {
@@ -2906,14 +2852,14 @@ mod tests {
             assert_eq!(lobby.gatherings[&id].participants.len(), 3);
         }
         assert_eq!(lobby.standins.len(), 3);
-        assert_eq!(lobby.standins[0].name, "Stand-in");
-        assert_eq!(lobby.standins[2].name, "Stand-in 3");
+        assert_eq!(lobby.standins[0].name, "ARMSTRONG");
+        assert_eq!(lobby.standins[2].name, "KNOWLER");
     }
 
     #[test]
     fn closing_a_lobby_frees_its_standins() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -2969,17 +2915,15 @@ mod tests {
     }
 
     #[test]
-    fn invisible_names_stay_invisible_when_suffixed() {
-        assert_eq!(suffixed("\u{200B}", 0), "\u{200B}");
-        assert_eq!(suffixed("\u{200B}", 1), "\u{200B}\u{200B}");
-        assert_eq!(suffixed("\u{200B}", 2), "\u{200B}\u{200B}\u{200B}");
+    fn suffixed_names_stay_numbered() {
+        assert_eq!(suffixed("Stand-in", 0), "Stand-in");
         assert_eq!(suffixed("Stand-in", 1), "Stand-in 2");
     }
 
     #[test]
     fn a_lobby_that_already_launched_gets_the_standin_back() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -2993,7 +2937,7 @@ mod tests {
     #[test]
     fn a_third_real_player_replaces_the_standin() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 1, &[1000, 1001]));
@@ -3012,7 +2956,7 @@ mod tests {
     #[test]
     fn a_private_lobby_gets_no_standin() {
         let mut lobby = Matchmaking::default();
-        lobby.set_standin("Stand-in");
+        lobby.set_standin();
         lobby
             .gatherings
             .insert(1, gathering(1, 0, 2, &[1000, 1001]));

@@ -215,11 +215,7 @@ $env:SPLITSECPC_ADDRESS = '192.168.3.30'
 $env:SPLITSECPC_NOTIFICATIONS = '1'
 if ($NoStandin) {
     Remove-Item Env:SPLITSECPC_STANDIN -ErrorAction SilentlyContinue
-    Remove-Item Env:SPLITSECPC_STANDIN_NAME -ErrorAction SilentlyContinue
-} elseif (-not (Test-Path Env:SPLITSECPC_STANDIN) -and -not (Test-Path Env:SPLITSECPC_STANDIN_NAME)) {
-    # A name set in the environment (SPLITSECPC_STANDIN or
-    # SPLITSECPC_STANDIN_NAME, even an empty one) is kept; this is only
-    # the default ("1" = the server's default invisible name).
+} elseif (-not (Test-Path Env:SPLITSECPC_STANDIN)) {
     $env:SPLITSECPC_STANDIN = '1'
 }
 if ($StandinPeer -and -not $NoStandin) {

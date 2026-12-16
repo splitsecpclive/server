@@ -93,21 +93,17 @@ Environment:
                        their shared login password (default: password)
   SPLITSECPC_RACE_TUNNEL_PORT
                        first race tunnel port (default: 31200)
-  SPLITSECPC_STANDIN   name for a fake third player in public lobbies
-                       (default: an invisible zero-width space);
-                       with SPLITSECPC_STANDIN_PEER=1 it is a real station
-                       the server answers for (needs its own account)
-  SPLITSECPC_STANDIN_NAME
-                       the stand-in's name, overriding SPLITSECPC_STANDIN
-                       (may be empty: the stand-in then shows with no name)
+  SPLITSECPC_STANDIN   enable a fake third player in public lobbies
+                       (names always come from the fixed AI driver table,
+                       one surname per stand-in)
   SPLITSECPC_MAX_STANDIN_COUNT
                        maximum stand-in stations that may exist on the
                        server in total; unset is unlimited. At most two
                        join any one public lobby, allocated as needed
   SPLITSECPC_STANDIN_PEER
-                       answer the stand-in as a peer station; without a
-                       name variable the stations are named from the AI
-                       driver table (one surname each)
+                       answer the stand-in as a peer station; names still
+                       come from the fixed AI driver table (one surname
+                       each)
   SPLITSECPC_STANDIN_AI
                        clear the stand-in slot's human byte so the host
                        remaps it onto an AI driver (experiment)";

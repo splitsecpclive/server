@@ -1702,20 +1702,14 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     // and the race tunnel answers its ports itself. Without it the stand-in
     // is the older lobby-only listing pointed at the host.
     let standin_peer = switched_on("SPLITSECPC_STANDIN_PEER");
-    // The stand-in's display name: SPLITSECPC_STANDIN_NAME, else the value
-    // of SPLITSECPC_STANDIN (a bare "1" there means the default name). An
-    // explicitly empty SPLITSECPC_STANDIN_NAME is kept: the stand-in then
-    // shows with an empty name (its account still uses the default name).
-    // The default name is a single zero-width space: invisible in the
-    // lobby and impossible to type in the game, but non-empty, so other
-    // games still count the slot (an empty name is not counted by guests).
-    let standin_name = std::env::var("SPLITSECPC_STANDIN_NAME")
-        .ok()
-        .or_else(|| std::env::var("SPLITSECPC_STANDIN").ok());
+    // Stand-ins enable with SPLITSECPC_STANDIN=1 (or SPLITSECPC_STANDIN_PEER=1
+    // alone) and always take their display names from the fixed AI driver
+    // table, one surname per station.
+    let standin_enabled = switched_on("SPLITSECPC_STANDIN") || standin_peer;
     // A server with stand-in stations keeps its peering observer online even
     // with no real player of its own, so the stand-ins can join the peers'
     // public lobbies.
-    let hosting = standin_peer || standin_name.is_some();
+    let hosting = standin_enabled;
     // SPLITSECPC_MAX_STANDIN_COUNT caps how many stand-in stations may
     // exist on the server in total; unset is unlimited.
     let standin_limit = || {
@@ -1730,40 +1724,20 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         }
         None => log_info!("Public lobby stand-in pool: unlimited peer stations, {how}"),
     };
-    if let Some(name) = standin_name {
-        let name = if name == "1" {
-            "\u{200B}".to_string()
-        } else {
-            name
-        };
+    if standin_enabled {
         if standin_peer {
-            // The account name (the database key) and the display name
-            // sent to the games are the same unless the display name is
-            // empty, in which case the account keeps the default name.
             let limit = standin_limit();
-            let account_base = if name.is_empty() {
-                "\u{200B}".to_string()
-            } else {
-                name.clone()
-            };
-            matchmaking.set_standin_pool(limit, &account_base, &name, false);
-            log_standin_pool(limit, &format!("display name {name:?}"));
+            matchmaking.set_standin_pool(limit);
+            log_standin_pool(limit, "names from the AI driver table");
         } else {
-            matchmaking.set_standin(&name);
-            log_info!("Public lobby stand-in: {name}, with join notifications on");
+            matchmaking.set_standin();
+            log_info!(
+                "Public lobby stand-in, with join notifications on (names from the AI driver table)"
+            );
         }
         // The game only learns about the stand-in from its join notification;
         // without notifications the host still sees one player and its launch
         // is refused.
-        notifications = true;
-    } else if standin_peer {
-        // No name configured: the stand-ins take their names from the AI
-        // driver table (`aidrivers::pool_driver_name`, one surname per
-        // station), whose 92 surnames are reserved accounts, so SPLITSECPC_STANDIN_NAME
-        // is optional. Their accounts keep the "Stand-in N" series.
-        let limit = standin_limit();
-        matchmaking.set_standin_pool(limit, "Stand-in", "", true);
-        log_standin_pool(limit, "names from the AI driver table");
         notifications = true;
     }
     // With SPLITSECPC_TUNNELS, both tunnels run in their own process
