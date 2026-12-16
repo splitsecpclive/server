@@ -1330,6 +1330,14 @@ impl Matchmaking {
                 }),
             gathering.participants.clone(),
         );
+        // The history lists the stand-ins that have accounts (peer
+        // stations, named after AI drivers) beside the real players; the
+        // tunnel only follows the real ones.
+        let listed: Vec<u32> = players
+            .iter()
+            .copied()
+            .filter(|player| !self.is_standin(*player) || self.is_peer_standin(*player))
+            .collect();
         players.retain(|player| !self.is_standin(*player));
         if let Some(previous) = self.matches.remove(&lobby) {
             if let Some(tunnel) = &mut self.race_tunnel {
@@ -1338,7 +1346,7 @@ impl Matchmaking {
         }
         let mut match_id = None;
         if let Some(accounts) = &self.accounts {
-            match accounts.match_started(lobby, host, mode, visibility, &players) {
+            match accounts.match_started(lobby, host, mode, visibility, &listed) {
                 Ok(id) => match_id = Some(id),
                 Err(error) => log_error!("Match history: starting match failed: {error}"),
             }
