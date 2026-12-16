@@ -1807,7 +1807,7 @@ fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation
                     // Byte-level record of what the stand-in sends (debug log
                     // only), for diffing against a real joiner's packets.
                     log_debug!(
-                        "Stand-in out to PID {dest} via port {}: {}",
+                        "Stand-in out to PID {dest} via port {} to {address}: {}",
                         port.number,
                         datagram
                             .iter()
@@ -1815,10 +1815,10 @@ fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation
                             .collect::<String>()
                     );
                     let result = port.socket.send_to(&datagram, address);
-                    metrics::sent(metrics::RACE_TUNNEL, &result);
-                    if let Err(error) = result {
+                    if let Err(error) = &result {
                         log_warn!("Stand-in: sending to PID {dest} failed: {error}");
                     }
+                    metrics::sent(metrics::RACE_TUNNEL, &result);
                 }
                 None => log_debug!("Stand-in: PID {dest} has no known address; dropping datagram"),
             }

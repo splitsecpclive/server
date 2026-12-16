@@ -799,20 +799,64 @@ to pre-host a public lobby with a map it chooses. It answers as station 1
 (`0x00C00001`) and the real guest as station 2 (`0x00C00002`): on the guest's
 `0x14` announce it answers `0x15`; on its `0x00` join request it opens its own
 PRUDP session back; after its CONNECT is acknowledged it sends the ver-01
-mapping, synthesized class-0 subtype-3/1 registrations, its Station and
-Session objects, the 21 IDGenerators, the singletons including the GameSetup
-(class 24; the `02 05 00 00 06 01 <b6> <mode> <track>` create carrying the
-server's map) and RoomState (class 27; the 124-byte create with the lobby
-stamp and zeroed slots), then its own player objects (classes 19, 22, 25, 26,
-28) in block 0. It answers the guest's kind-0 IDGenerator requests using the
-captured table (granting the guest block 1 as the normal second station), and
-accepts the guest's created objects. After the guest has sent its slot and
-stayed `grace`, the server sends it a PRUDP DISCONNECT from the fake host and
-removes the lobby with a `NOTIFY_GONE` notification, so the guest game can
-create its own lobby/host as it does when a real host leaves. The host role is
-implemented in `src/fakestation.rs` and enabled by `SPLITSECPC_SEAT_WARMER=1`
-(`README.md`); it is unit-tested with a synthetic guest, not yet tried
-against the retail game.
+mapping, class-0 subtype-3/1 registrations in the captured layouts, its
+Station and Session objects, the 21 IDGenerators, the singletons including
+GameSetup (class 24) and RoomState (class 27), and finally its own player
+objects once the guest's slot create arrives.
+
+The captured layouts it reproduces (capture 064849, and checked by a unit
+test):
+
+- **class-0 subtype-3** (137 bytes for a 44-char URL): `10 <counter> 03 00 00
+  00 <handle 0x00020001> c0 00 <master 0x00C00001> 02`, then two u32s equal
+  to `total_len - 28` and `total_len - 32`, then `01 00 <u16 url_len> <url
+  NUL> <60-byte fixed tail>`. The URL is the host's view of the joiner's
+  tunnel URL (`announce_url + ";sid=1"`), one URL, not the joiner's three
+  announced interfaces. Subtype-1 is 28 bytes: `10 <counter> 01 00 00 00
+  <handle 0x00010001> c0 00 <master 0x00C00002> 02 00 c0 00 03 00 00 00 00`.
+- **Station** (class 3, dataset 1): `01 <u16 url_len> <url NUL> <55-byte
+  tail>` with one URL; tail bytes 48..51 are the station IPv4 address stored
+  little-endian (`03 03 a8 c0` = 192.168.3.3 in the capture), patched from
+  the announce URL. The bundles stay unfragmented and under ~1 KiB: Station
+  alone, then the filled Session (class 4: length-prefixed
+  `BlockPlayersFromJoining=0|...|GameName=<host>|...|NumPlayers=8|` text and
+  the 17-byte tail) with the first 15 IDGenerators, then the remaining 6
+  IDGenerators plus the 6 singleton creates.
+- **GameSetup** (class 24): three stream bytes `[difficulty << 4, mode,
+  track]`; the low bit seen in some captures is 0 in this host's capture.
+- **RoomState** (class 27): 97-byte create stream with the lobby stamp at 0,
+  `0xDEADBEEF` at 72, counter byte 1 at 88 and the stamp repeated at 89..92.
+- **Kind-0 answers**: for each unique guest IDGenerator request one class-5
+  UPDATE dataset 1 (`[b0, b1, 0, 0, FE FF 3F 00]`, the captured grant table)
+  and one `0x0b` reply, byte-identical to the host capture. Retransmitted
+  requests for a target already answered are ignored (bitmask in the fake's
+  peer state); answers are flushed as one bundle per inbound bundle. A
+  reliable sequence older than `reliable_in_next` is ACKed but never
+  re-delivered: the old resync code pulled `reliable_in_next` backwards and
+  replayed bundles forever.
+- **Host player objects** (sent only after the guest's own objects, as in the
+  capture): classes 19 and 22 carry elapsed/stamp fields (37-byte and
+  13-byte streams), class 25 is 35-byte host player data + byte 1 + the
+  36-byte captured vehicle segment, class 26 is the 35-byte slot with zero
+  game-mode/car handles and the host's class-28/class-25 handles, class 28
+  is `[2]`. All are block-0 handles.
+
+After the guest has sent its slot and stayed `grace` (default 4 s), the
+server sends it a PRUDP DISCONNECT from the fake host and removes the lobby
+with a `NOTIFY_GONE` notification (`kind 109000`, `[1, 0]` observed live), so
+the guest game creates its own lobby/host as when a real host leaves.
+
+**Verified live against the retail game** (ThinkPad guest, local server,
+2026-12-16/17): the guest joined, requested all 21 IDGenerators, created its
+own objects and slot, synced in ~0.2 s, stayed through the 4 s grace; the
+seat-warmer retired and the guest created its own public lobby ~8 s later,
+which then got the normal stand-in top-up and auto-started a match. Watch:
+the retail guest needed a freshly launched game in these tests (a
+long-running ThinkPad instance processed the same bursts in 35 s/20 s jumps
+and left the quickmatch lobby); this is a game-side stall, not a host wire
+change. The seat warmer is one-shot per server process and has only been
+live-tested with one real guest; the second-guest `ERROR_SESSION_FULL` path
+is unit-tested.
 
 The AI pool's surnames are reserved account names (`accounts::valid_name`:
 all 92 in `data/ai-drivers.tsv`, plus `AI` and `Stand-in`/`Stand-in N`;

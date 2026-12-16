@@ -193,6 +193,21 @@ functions above.
    reconfirmed 2026-12-16 with a ~7.3 s timeout). A prompt join arriving
    inside the 12 s waiting window does work end to end once the stand-in's
    block is the frozen majority.
+   **Seat-warmer variant (verified live 2026-12-16/17, ThinkPad guest):**
+   with `SPLITSECPC_SEAT_WARMER=1` the pre-hosted public lobby's host is a
+   fake station that speaks the host side of this same exchange. The guest
+   maps at once, sends all 21 kind-0 IDGenerator requests in one burst, gets
+   the captured answer pairs, then creates its own classes 28/22/19/25/26 at
+   block 1 (station datasets 1 and 4 first). The host sends its own player
+   objects only after seeing the guest's slot create, both sides reach lobby
+   state, and after the 4 s grace the fake host disconnects and the lobby is
+   removed with `NOTIFY_GONE`. The guest stays alive and creates a fresh
+   public lobby (it becomes owner/host) ~8 s after the leave; the normal
+   stand-in top-up then joins that new lobby. A long-running ThinkPad game
+   that was stuck in quickmatch earlier stalled for 35 s/20 s instead; a
+   fresh game launch completed the whole exchange in under a second. The
+   wire layouts and the reliable-retransmission fix are in
+   `race-protocol.md` ("Seat-warmer host station").
 3. **A stand-in becomes a station (verified, lobbies 138/139).** With
    `SPLITSECPC_STANDIN_PEER` the stand-in is not a listing: it signs in
    as its own account, gets station URLs that are its own race-tunnel

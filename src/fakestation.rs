@@ -169,7 +169,7 @@ pub struct SeatWarmerConfig {
 impl SeatWarmerConfig {
     /// The byte the host's 9-byte setup message carries before mode and track.
     pub fn setup_byte(self) -> u8 {
-        (self.difficulty << 4) | 1
+        self.difficulty << 4
     }
 }
 
@@ -499,6 +499,10 @@ struct Peer {
     /// Kind-0 events this peer sent us answered so far, and whether
     /// every established IDGenerator (class 5) object has been answered.
     kind0_answers_sent: usize,
+    /// Which established IDGenerator targets already got an answer
+    /// (bit per position in `established_cls5`): retransmitted events
+    /// must not produce duplicate answers or advance the count.
+    kind0_answered_mask: u32,
     kind0_from_peer_done: bool,
     /// The joining guest's slot (class 26) create has arrived -
     /// possibly in the same bundle as its kind-0 events, before
@@ -668,6 +672,7 @@ impl Peer {
             established_sent: false,
             established_cls5: Vec::new(),
             kind0_answers_sent: 0,
+            kind0_answered_mask: 0,
             kind0_from_peer_done: false,
             guest_slot_seen: false,
             pending_answers: Vec::new(),
@@ -1374,11 +1379,18 @@ impl FakeStation {
 
     fn on_data(&mut self, pid: u32, packet: Parsed, now: Instant, out: &mut Vec<Out>) {
         if packet.flags & FLAG_ACK != 0 {
-            self.peers
+            let was_unacked = self
+                .peers
                 .get_mut(&pid)
                 .expect("peer")
                 .unacked
-                .remove(&packet.sequence);
+                .remove(&packet.sequence)
+                .is_some();
+            log_debug!(
+                "Stand-in: ACK from PID {pid} seq {} (we had {} unacked)",
+                packet.sequence,
+                if was_unacked { "it" } else { "none" }
+            );
             return;
         }
         let reliable = packet.flags & FLAG_RELIABLE != 0;
@@ -1402,14 +1414,24 @@ impl FakeStation {
         let payloads = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if reliable {
-                peer.ahead.insert(packet.sequence, packet);
+                // Old retransmissions (already delivered) must not re-enter
+                // `ahead`: they would pull `reliable_in_next` back and make
+                // the same reliable bundle replay forever.
+                let ahead_of = packet.sequence.wrapping_sub(peer.reliable_in_next) as i16;
+                if ahead_of >= 0 {
+                    peer.ahead.insert(packet.sequence, packet);
+                }
                 let mut ready = Vec::new();
                 // Resync tolerance: if the expected sequence was skipped
                 // (a CONNECT consumed one, or an early packet was missed),
                 // jump to the lowest buffered sequence.
                 if !peer.ahead.contains_key(&peer.reliable_in_next) {
-                    if let Some(&lowest) = peer.ahead.keys().min() {
-                        let gap = peer.reliable_in_next.abs_diff(lowest);
+                    if let Some(&lowest) = peer
+                        .ahead
+                        .keys()
+                        .min_by_key(|&&s| s.wrapping_sub(peer.reliable_in_next))
+                    {
+                        let gap = lowest.wrapping_sub(peer.reliable_in_next);
                         if gap > 0 && gap < 32768 {
                             peer.reliable_in_next = lowest;
                         }
@@ -1502,45 +1524,72 @@ impl FakeStation {
         urls
     }
 
-    /// A station URL list stream in the form the game's class-3 station
-    /// dataset uses, with the given URLs (up to three).
-    fn url_list_stream(urls: &[String]) -> Vec<u8> {
-        let mut stream = vec![1u8];
-        for url in urls.iter().take(3) {
-            stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
-            stream.extend_from_slice(url.as_bytes());
-            stream.push(0);
+    /// Captured class-0 subtype-3 registration tail after the joiner's
+    /// URL (capture 064849, 60 bytes after the URL's NUL).
+    const CLS0_SUB3_TAIL: [u8; 60] = [
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+        0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// Captured station (class 3) dataset-1 tail after the URL: bytes
+    /// 48..52 are the station's IPv4 address stored little-endian
+    /// (`03 03 a8 c0` = 192.168.3.3 in capture 064849), patched to ours.
+    const STATION_TAIL: [u8; 55] = [
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x03, 0x03, 0xa8, 0xc0, 0x01, 0x03, 0x00,
+    ];
+
+    fn url_ipv4(url: &str) -> Option<[u8; 4]> {
+        let rest = url.split("address=").nth(1)?;
+        let host = rest.split([';', '/']).next()?;
+        let mut bytes = [0u8; 4];
+        let mut parts = host.split('.');
+        for byte in &mut bytes {
+            *byte = parts.next()?.parse().ok()?;
         }
-        stream.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0]);
-        stream.resize(stream.len() + 15, 0);
-        stream
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(bytes)
     }
 
-    /// A class-0 subtype-1/3 station-registration create, in the generated
-    /// layout (the two extra bytes and the recipient byte mirror the captured
-    /// class-0 messages).
-    fn cls0_create_message(
-        counter: u32,
-        subtype: u32,
-        handle: u32,
-        master: u32,
-        recipient: u8,
-        stream: &[u8],
-    ) -> Vec<u8> {
+    /// Captured class-0 subtype-3 create layout (28-byte header, two
+    /// lengths whose values count from offsets 28 and 32, then
+    /// `01 00 <u16 url_len> <url NUL> <60-byte tail>`).
+    fn cls0_sub3_message(counter: u32, peer_station: u32, my_station: u32, url: &str) -> Vec<u8> {
         let mut m = vec![0x10];
         m.extend_from_slice(&counter.to_le_bytes());
-        m.extend_from_slice(&subtype.to_le_bytes());
-        m.extend_from_slice(&handle.to_le_bytes());
-        // The extra class-0 pair after the handle: marker 0x00c0 in the
-        // captured layout, then the master station and recipient byte.
+        m.extend_from_slice(&3u32.to_le_bytes());
+        m.extend_from_slice(&(((peer_station & 0xFF) << 16) | 1).to_le_bytes());
         m.extend_from_slice(&[0xC0, 0x00]);
-        m.extend_from_slice(&master.to_le_bytes());
-        m.push(recipient);
-        let blob_len = stream.len() + 1;
-        m.extend_from_slice(&((blob_len + 4) as u32).to_le_bytes());
-        m.extend_from_slice(&(blob_len as u32).to_le_bytes());
-        m.push(1);
-        m.extend_from_slice(stream);
+        m.extend_from_slice(&((CLASS_STATION << 22) | (my_station & 0xFF)).to_le_bytes());
+        m.push((peer_station & 0xFF) as u8);
+        let mut body = vec![0x01, 0x00];
+        body.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+        body.extend_from_slice(url.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&Self::CLS0_SUB3_TAIL);
+        let body_len = body.len() as u32;
+        m.extend_from_slice(&body_len.to_le_bytes());
+        m.extend_from_slice(&(body_len - 4).to_le_bytes());
+        m.extend_from_slice(&body);
+        m
+    }
+
+    /// Captured class-0 subtype-1 create (28 bytes, no blob lengths).
+    fn cls0_sub1_message(counter: u32, my_station: u32, peer_station: u32) -> Vec<u8> {
+        let mut m = vec![0x10];
+        m.extend_from_slice(&counter.to_le_bytes());
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.extend_from_slice(&(((my_station & 0xFF) << 16) | 1).to_le_bytes());
+        m.extend_from_slice(&[0xC0, 0x00]);
+        m.extend_from_slice(&((CLASS_STATION << 22) | (peer_station & 0xFF)).to_le_bytes());
+        m.push((peer_station & 0xFF) as u8);
+        m.extend_from_slice(&[0x00, 0xC0, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00]);
         m
     }
 
@@ -1614,15 +1663,22 @@ impl FakeStation {
         let class = handle >> 22;
         let master_at = if subtype == 2 { 13 } else { 15 };
         let master = u32_at(message, master_at).unwrap_or(0);
+        let mut counted_slot = false;
         {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
             };
             peer.objects.insert(handle, (class, master));
             if class == CLASS_PLAYER_DO_HANDLES {
+                counted_slot = true;
                 peer.guest_slot_seen = true;
             }
         }
+        log_debug!(
+            "Stand-in: seat warmer {} guest create from PID {pid}: handle {handle:#x} class {class}{}",
+            self.pid,
+            if counted_slot { " (slot)" } else { "" }
+        );
         self.after_host_inbound(pid, now, out);
     }
 
@@ -1649,7 +1705,9 @@ impl FakeStation {
             let Some(peer) = self.peers.get(&pid) else {
                 return;
             };
-            !peer.host_objects_sent && peer.established_sent
+            // Like a real host (capture 064849): our own player objects
+            // follow the guest's own objects, i.e. its slot create.
+            !peer.host_objects_sent && peer.established_sent && peer.guest_slot_seen
         };
         if send_objects {
             self.send_host_player_objects(pid, now, out);
@@ -1686,7 +1744,7 @@ impl FakeStation {
         let Some(config) = self.seat_warmer else {
             return;
         };
-        let (host_station, guest_station, guest_urls) = {
+        let (host_station, guest_station) = {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
             };
@@ -1696,7 +1754,7 @@ impl FakeStation {
             peer.established_sent = true;
             peer.my_station = (CLASS_STATION << 22) | 1;
             peer.peer_station = (CLASS_STATION << 22) | 2;
-            (peer.my_station, peer.peer_station, peer.guest_urls.clone())
+            (peer.my_station, peer.peer_station)
         };
         log_info!(
             "Stand-in: seat warmer {} hosting room toward PID {pid} (our {host_station:#x}, guest {guest_station:#x}, mode {} track {})",
@@ -1709,15 +1767,12 @@ impl FakeStation {
         mapping.extend_from_slice(&host_station.to_le_bytes());
         mapping.extend_from_slice(&[0, 0]);
         let mut first = vec![mapping];
-        // class-0 subtype-3: the joiner's station object with its URLs.
-        let sub3_stream = {
-            let urls: Vec<String> = if guest_urls.is_empty() {
-                let peer = self.peers.get(&pid).expect("peer");
-                vec![format!("{};sid=1", self.announce_url(peer))]
-            } else {
-                guest_urls
-            };
-            Self::url_list_stream(&urls)
+        // Class-0 subtype-3: the joiner's station object with the URL the
+        // tunnel gave it (captured layout: single URL list with the host's
+        // view of the joiner, then the fixed station tail).
+        let guest_url = {
+            let peer = self.peers.get(&pid).expect("peer");
+            format!("{};sid=1", self.announce_url(peer))
         };
         let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
@@ -1725,84 +1780,101 @@ impl FakeStation {
             peer.create_counter = peer.create_counter.wrapping_add(1);
             c
         };
-        let sub3 = Self::cls0_create_message(
-            counter,
-            3,
-            ((guest_station & 0x3F) << 16) | 1,
-            host_station,
-            (guest_station & 0xFF) as u8,
-            &sub3_stream,
-        );
+        let sub3 = Self::cls0_sub3_message(counter, guest_station, host_station, &guest_url);
         first.push(sub3);
-        // class-0 subtype-1: the host's station object, its blob a station handle.
+        // Class-0 subtype-1: the host's station registration (captured
+        // 28-byte layout: handle, master, recipient and the fixed tail).
         let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             let c = peer.create_counter;
             peer.create_counter = peer.create_counter.wrapping_add(1);
             c
         };
-        let sub1 = Self::cls0_create_message(
-            counter,
-            1,
-            ((host_station & 0x3F) << 16) | 1,
-            guest_station,
-            (guest_station & 0xFF) as u8,
-            &host_station.to_le_bytes(),
-        );
+        let sub1 = Self::cls0_sub1_message(counter, host_station, guest_station);
         first.push(sub1);
         self.send_bundle(pid, &first, now, out);
 
-        // Our Station object (class 3) and its URL list, before the class-5
-        // creates that name us as master.
+        // The real host's first lobby bursts: its Station (class 3), then the
+        // filled Session attributes object (class 4) with the first 15
+        // IDGenerators (class 5), then the remaining class-5 creates with the
+        // singleton objects. Keep each bundle under the client's receive
+        // limit (the Station + Session + 15 IDGenerators bundle must stay
+        // unfragmented and below ~1 KiB: at 1042 bytes the retail guest
+        // ACKed the packets but ignored every object and left the lobby).
         let station_stream = {
             let peer = self.peers.get(&pid).expect("peer");
             self.station_stream(peer)
         };
-        let station_msgs = vec![
-            self.create_message(pid, host_station, &station_stream),
-            self.update_message(host_station, 4, &[3, 0]),
-        ];
-        self.send_bundle(pid, &station_msgs, now, out);
+        let station = self.create_message(pid, host_station, &station_stream);
+        self.send_bundle(pid, &[station], now, out);
 
-        // Session attributes object (class 4): an empty create is enough for
-        // the join; its handle is the fixed one captures show.
+        let session_stream = self.session_stream();
         let session_handle = (CLASS_SESSION << 22) | 2;
-        let session_msg = self.create_message(pid, session_handle, &[]);
-        self.send_bundle(pid, &[session_msg], now, out);
-
-        let mut messages = Vec::new();
+        let mut messages = vec![self.create_message(pid, session_handle, &session_stream)];
         let mut handles = Vec::new();
-        for (index, b0, b1) in CLS5_OBJECTS {
+        let mut late_cls5 = Vec::new();
+        for (position, (index, b0, b1)) in CLS5_OBJECTS.iter().copied().enumerate() {
             let handle = (CLASS_ID_GENERATOR << 22) | index;
             handles.push(handle);
-            messages.push(self.create_message(
-                pid,
-                handle,
-                &[b0, b1, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
-            ));
+            let message = self.create_message(pid, handle, &[b0, b1, 0, 0, 0xFE, 0xFF, 0x3F, 0x00]);
+            if position < 15 {
+                messages.push(message);
+            } else {
+                late_cls5.push(message);
+            }
         }
         self.peers.get_mut(&pid).expect("peer").established_cls5 = handles;
         self.send_bundle(pid, &messages, now, out);
 
         let setup_stream = [config.setup_byte(), config.mode, config.track];
-        let mut singles = vec![
+        let mut singles = late_cls5;
+        singles.extend([
             self.create_message(pid, (CLASS_PROMOTION_REFEREE << 22) | 1, &[]),
             self.create_message(pid, (CLASS_SESSION_CLOCK << 22) | 3, &[]),
             self.create_message(pid, (CLASS_LIVE_DO_ROOM << 22) | 6, &[0, 8]),
             self.create_message(pid, (CLASS_DO_MESSAGES << 22) | 4, &[]),
             self.create_message(pid, (CLASS_GAME_SETUP << 22) | 5, &setup_stream),
-        ];
+        ]);
         let mut room_stream = vec![0u8; 97];
-        room_stream[..4].copy_from_slice(&self.station_clock(now).to_le_bytes());
+        let stamp = self.station_clock(now);
+        room_stream[..4].copy_from_slice(&stamp.to_le_bytes());
+        // Captured lobby-open RoomState create: 0xDEADBEEF marker at 72,
+        // then the repeated stamp after a counter byte at 88.
+        room_stream[72..76].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        room_stream[88] = 1;
+        room_stream[89..93].copy_from_slice(&stamp.to_le_bytes());
         singles.push(self.create_message(pid, (CLASS_ROOM_STATE << 22) | 7, &room_stream));
         self.send_bundle(pid, &singles, now, out);
+        // Host player objects are sent only after the guest creates its
+        // own (see `after_host_inbound`), as in the real host capture.
+    }
 
-        self.send_host_player_objects(pid, now, out);
+    /// The host's Session attributes object (class 4) dataset stream: the
+    /// length-prefixed pipe-separated properties captured from a real host
+    /// (`BlockPlayersFromJoining=0|...|GameName=<name>|...|NumPlayers=8|`),
+    /// then the fixed trailing fields (`[14 bytes][4-byte id][7 bytes]`).
+    fn session_stream(&self) -> Vec<u8> {
+        let text = format!(
+            "BlockPlayersFromJoining=0|EVENT=0|EVENT_IN_PROGRESS=0|GAME_MODE=0|GAME_NAME=0|GAME_TYPE=1|GROUP_NUMBER=1|GameName={}|Major=1|Minor=12|NumFilledFriends=0|NumFilledPlayers=0|NumFriends=0|NumPlayers=8|",
+            self.name
+        );
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&((text.len() + 1) as u16).to_le_bytes());
+        stream.extend_from_slice(text.as_bytes());
+        stream.push(0);
+        stream.extend_from_slice(&[1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0]);
+        let mut id = Self::random4();
+        if id == [0; 4] {
+            id[0] = 1;
+        }
+        stream.extend_from_slice(&id);
+        stream.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+        stream
     }
 
     /// The host's own player objects (classes 19, 22, 25, 26, 28) in block 0.
     fn send_host_player_objects(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let (created, already) = {
+        let created = {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
             };
@@ -1810,57 +1882,51 @@ impl FakeStation {
                 return;
             }
             peer.host_objects_sent = true;
-            (peer.created, false)
+            peer.created
         };
-        let _ = already;
         let peer_game_state = (CLASS_PEER_GAME_STATE << 22) | 1;
         let setup = (CLASS_PLAYER_SETUP << 22) | 1;
         let slot = (CLASS_PLAYER_DO_HANDLES << 22) | 1;
         let live_station = (CLASS_LIVE_DO_STATION << 22) | 1;
         let chat_participant = (CLASS_NET_CHAT_PARTICIPANT << 22) | 1;
-        let planned_gamemode = (CLASS_GAME_MODE_UPDATER << 22) | 1;
-        let planned_car = (CLASS_PLAYER_UPDATER << 22) | 1;
         let player_stream = self.host_player_data_stream();
-        let vehicle_stream = self.vehicle_data_stream(pid);
-        let segment = self.vehicle_segment_stream(pid);
         let elapsed_us = now.duration_since(created).as_micros() as u32;
         let stamp2 = elapsed_us.wrapping_add(52_027_408);
-        let mut live_station_blob = vec![38u8, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        // Captured host creates (2026-12-16, capture 064849): class 19 is
+        // 37 bytes ([0000000001] + elapsed/stamp + zero fill), class 22 is
+        // 13 bytes ([0000000000] + elapsed/stamp). Sending the guest's
+        // older longer layouts as the host made the retail guest leave.
+        let mut live_station_blob = vec![0u8, 0, 0, 0, 1];
         live_station_blob.extend_from_slice(&elapsed_us.to_le_bytes());
         live_station_blob.extend_from_slice(&stamp2.to_le_bytes());
-        live_station_blob.resize(46, 0);
-        let mut chat_stream = vec![18u8, 0, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        live_station_blob.resize(37, 0);
+        let mut chat_stream = vec![0u8, 0, 0, 0, 0];
         chat_stream.extend_from_slice(&elapsed_us.to_le_bytes());
         chat_stream.extend_from_slice(&stamp2.to_le_bytes());
-        let mut blob25 = player_stream.clone();
+        // The setup create blob is player data (35 bytes), marker 1, and
+        // the 36-byte vehicle segment in its lobby form.
+        let mut blob25 = player_stream;
         blob25.push(1);
-        blob25.extend_from_slice(&segment);
-        let slot_stream = self.slot_stream(
-            planned_gamemode,
-            1,
-            peer_game_state,
-            setup,
-            planned_car,
-            true,
-            &self.name,
-        );
-        let first = vec![
-            self.create_message(pid, peer_game_state, &[6, 0, 0, 0, 2, 0, 0, 0, 1, 0]),
-            self.create_message(pid, chat_participant, &chat_stream),
+        blob25.extend_from_slice(&Self::host_vehicle_segment());
+        // Lobby slot: game-mode and car handles are zero until race setup.
+        let slot_stream = self.slot_stream(0, 1, peer_game_state, setup, 0, true, &self.name);
+        let messages = vec![
             self.create_message(pid, live_station, &live_station_blob),
+            self.create_message(pid, chat_participant, &chat_stream),
             self.create_message(pid, setup, &blob25),
-            self.update_message(setup, 1, &player_stream),
-            self.update_message(setup, 2, &vehicle_stream),
             self.create_message(pid, slot, &slot_stream),
+            self.create_message(pid, peer_game_state, &[2]),
         ];
-        let second = vec![
-            self.update_message(slot, 1, &slot_stream),
-            self.update_message(peer_game_state, 1, &[2]),
-            self.update_message(live_station, 1, &live_station_blob),
-        ];
-        self.send_bundle(pid, &first, now, out);
-        self.send_bundle(pid, &second, now, out);
-        let _ = setup;
+        self.send_bundle(pid, &messages, now, out);
+    }
+
+    /// The host's lobby vehicle segment (`Musclecar_01` + captured
+    /// settings prefix, fixed 36 bytes as in capture 064849).
+    fn host_vehicle_segment() -> Vec<u8> {
+        let mut segment = vec![0u8, 0, 0, 0];
+        segment.extend_from_slice(b"Musclecar_01\0");
+        segment.extend_from_slice(b"DE=0|GAME_NAME=0|GA");
+        segment
     }
 
     fn announce_payload(&self, peer: &Peer) -> Vec<u8> {
@@ -3003,10 +3069,25 @@ impl FakeStation {
             log_debug!("Stand-in: kind-0 event for unexpected target {target:#x} from PID {pid}");
             return;
         }
+        let position = peer
+            .established_cls5
+            .iter()
+            .position(|&handle| handle == target)
+            .unwrap_or(0);
+        if peer.kind0_answered_mask & (1u32 << position) != 0 {
+            return;
+        }
         let [upd, resp] = cls5_answer_messages(counter, target, b0, b1);
         peer.pending_answers.push(upd);
         peer.pending_answers.push(resp);
+        peer.kind0_answered_mask |= 1u32 << position;
         peer.kind0_answers_sent += 1;
+        log_debug!(
+            "Stand-in: seat warmer {} kind-0 event from PID {pid} target {target:#x} ({}/{} answered)",
+            self.pid,
+            peer.kind0_answers_sent,
+            peer.established_cls5.len()
+        );
     }
 
     /// Our station handle as `pid`'s side assigns it to us.
@@ -3224,20 +3305,18 @@ impl FakeStation {
     }
 
     fn station_stream(&self, peer: &Peer) -> Vec<u8> {
-        // As captured (match 155/171): the tunnel address with sid=1 first,
-        // then the plain address twice (a real game's other interfaces are
-        // unreachable placeholders here; the session runs over the tunnel
-        // port in the first). No RVCID tags in this dataset.
-        let base = self.announce_url(peer);
-        let urls = [format!("{base};sid=1"), base.clone(), base];
+        // Captured host Station dataset 1 (capture 064849): one URL and
+        // the fixed station tail (flags plus the station's IPv4 at 48..52).
+        let url = self.announce_url(peer);
         let mut stream = vec![1u8];
-        for url in &urls {
-            stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
-            stream.extend_from_slice(url.as_bytes());
-            stream.push(0);
+        stream.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+        stream.extend_from_slice(url.as_bytes());
+        stream.push(0);
+        let mut tail = Self::STATION_TAIL;
+        if let Some([a, b, c, d]) = Self::url_ipv4(&url) {
+            tail[48..52].copy_from_slice(&[d, c, b, a]);
         }
-        stream.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0]);
-        stream.resize(stream.len() + 15, 0);
+        stream.extend_from_slice(&tail);
         stream
     }
 
@@ -3255,7 +3334,9 @@ impl FakeStation {
         // for its own player data, and applying it as a guest's at race
         // setup crashed the host (matches 213/214).
         let mut stream = if host {
-            vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+            // Captured from the real host in capture 064849 (the earlier
+            // stand-in guest used the other game's 00 1c 00 00 00 42 00 00).
+            vec![0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         } else {
             vec![0x00, 0x1C, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00]
         };
@@ -4768,6 +4849,7 @@ fn write_peer(out: &mut Vec<u8>, now: Instant, peer: &Peer) {
         put_u32(out, handle);
     }
     put_u32(out, peer.kind0_answers_sent as u32);
+    put_u32(out, peer.kind0_answered_mask);
     put_bool(out, peer.kind0_from_peer_done);
     put_bool(out, peer.guest_slot_seen);
     out.push(peer.peer_state);
@@ -4900,6 +4982,7 @@ fn read_peer(r: &mut Reader, now: Instant) -> Option<Peer> {
         peer.established_cls5.push(r.u32()?);
     }
     peer.kind0_answers_sent = r.u32()? as usize;
+    peer.kind0_answered_mask = r.u32()?;
     peer.kind0_from_peer_done = r.u8()? != 0;
     peer.guest_slot_seen = r.u8()? != 0;
     peer.peer_state = r.u8()?;
@@ -6098,6 +6181,43 @@ mod tests {
         assert!(
             answered,
             "the physics updater create is answered by handle index"
+        );
+    }
+
+    #[test]
+    fn seat_warmer_class0_and_station_match_capture() {
+        let host_station = (CLASS_STATION << 22) | 1;
+        let guest_station = (CLASS_STATION << 22) | 2;
+        let sub3 = FakeStation::cls0_sub3_message(
+            28,
+            guest_station,
+            host_station,
+            "prudp:/address=192.168.3.30;port=31200;sid=1",
+        );
+        assert_eq!(
+            sub3,
+            crate::prudp::hex("101c0000000300000001000200c0000100c000026d0000006900000001002d0070727564703a2f616464726573733d3139322e3136382e332e33303b706f72743d33313230303b7369643d3100010000010000010000010000000000000000000000000000000000000102003000010000000000000000000001000000000000000001010000000000")
+        );
+        let sub1 = FakeStation::cls0_sub1_message(27, host_station, guest_station);
+        assert_eq!(
+            sub1,
+            crate::prudp::hex("101b0000000100000001000100c0000200c0000200c0000300000000")
+        );
+        let host = FakeStation::new_seat_warmer(
+            2000,
+            "VM1",
+            SeatWarmerConfig {
+                mode: 0,
+                track: 6,
+                difficulty: 1,
+                grace: Duration::from_millis(4000),
+            },
+        );
+        let mut peer = Peer::new(Instant::now());
+        peer.announce_url = "prudp:/address=192.168.3.3;port=9103".into();
+        assert_eq!(
+            host.station_stream(&peer),
+            crate::prudp::hex("01250070727564703a2f616464726573733d3139322e3136382e332e333b706f72743d39313033000100000100000100000100000000000000000000000000000000000001010000010000000000000000000001000000000303a8c0010300")
         );
     }
 
