@@ -192,7 +192,8 @@ functions above.
    join while its countdown runs, and the guest times out after ~6.5 s;
    reconfirmed 2026-12-16 with a ~7.3 s timeout). A prompt join arriving
    inside the 12 s waiting window does work end to end once the stand-in's
-   block is the frozen majority.
+   block is the majority of the host's method responses to its kind-0
+   events.
    **Seat-warmer variant (verified live 2026-12-16/17, ThinkPad guest):**
    with `SPLITSECPC_SEAT_WARMER=1` the pre-hosted public lobby's host is a
    fake station that speaks the host side of this same exchange. The guest
@@ -244,16 +245,27 @@ functions above.
    station registrations by handle index. The host then creates its lobby
    objects: the 21 class-5 IDGenerators, the class-23 message pump and
    the class-27 room state. For each IDGenerator the stand-in sends one
-   kind-0 event (`0x0a`, 21 bytes); each generator answers with dataset 1,
-   `m_oMasterRange` `[start u32][size 0x3FFFFE]`, and `start >> 8` is the
-   0x100 object block this station owns (the per-class low bytes vary).
-   The answers name **every** station's block, and not every answer is
-   the joining station's: the block the room host allocated to us is the
-   one that reaches eight votes first (the vote freezes, because handles
-   already sent must not move). Do not let the station number override
-   it. On 2026-12-16 a 2-real + 1-stand-in lobby (host station 1, guest
+   kind-0 event (`0x0a`, 21 bytes); each generator answers with a dataset-1
+   UPDATE (`0x02`, `m_oMasterRange` `[start u32][size 0x3FFFFE]`, `start
+   >> 8` is the 0x100 object block, per-class low bytes vary) and a
+   method RESPONSE (`0x0b`, 15 bytes, new range `[b0, b1, 0, 0]` at offset
+   11). The UPDATE is broadcast to every peer and names every station's
+   allocation: two stand-ins requesting in the same host tick both received
+   the block-1 UPDATE broadcast before their own response (live 2026-12-17),
+   so voting on UPDATEs froze both at block 1 and the host's gather looped
+   4 -> 2 every 5 s. The grant for this station is the RESPONSE to its own
+   event (the counter matches, delivered only to the requester); the
+   stand-in votes only on those responses and sends its own objects as
+   soon as it has all 21 responses (the vote still freezes at eight so
+   handles already sent never move). Live 2026-12-17 with a solo host and
+   two stand-ins: station 2's responses majority block 1, station 3's
+   block 2; both created their objects at their own blocks and the host's
+   gather ran 0 -> 3 -> 4 -> 6 -> 7 -> 8 -> 9 to the grid in non-AI mode
+   (stand-in quits the race at load) and in AI mode (stand-in stays and
+   drives). Do not let the station number override the response majority.
+   On 2026-12-16 a 2-real + 1-stand-in lobby (host station 1, guest
    station 2, stand-in station 3) answered the stand-in with 15 block-2
-   and 6 block-3 answers; the host's copies and the guest's load
+   and 6 block-3 responses; the host's copies and the guest's load
    validation used block 2, and forcing the station-named block 3 made
    the guest abort 8 -> 12 at load on both a fast host and a fast guest
    (the same mismatch, not machine timing). With the frozen majority
@@ -306,18 +318,28 @@ functions above.
    index about 5.7 s later.
 
 7. **Load and 8→9 (verified).** The host steps to 8 (setup done) and,
-   about 18 s later (the track load), to 9 (race loaded). At 9 the
-   stand-in quits the race, not the room: it parks its car with node-0
-   drops, steps its peer state back to 2, deletes its car and game-mode
-   objects (its own and the host's copies for the slot), and keeps its
-   slot object so a rematch works (a disconnect at load purged the lobby
-   row and no rematch formed, seen 2026-12-12). With a solo host and two
-   stand-ins (live 2026-12-14) that did not happen: both stand-ins stayed
-   in the race, the results listed them first and third with the host
-   second, and the lobby showed both again with racing number 99 for the
-   next race. Which condition makes a parked stand-in leave at load and
-   which leaves it in the results is open (the two-real-player run, where
-   it left, had a real guest in the room).
+   about 18 s later (the track load), to 9 (race loaded). In the default
+   mode the stand-in quits the race, not the room: it parks its car with
+   node-0 drops, steps its peer state back to 2, deletes its car and
+   game-mode objects (its own and the host's copies for the slot), and
+   keeps its slot object so a rematch works (a disconnect at load purged
+   the lobby row and no rematch formed, seen 2026-12-12). With a solo
+   host and two stand-ins (live 2026-12-14) both stayed in the race, the
+   results listed them first and third with the host second, and the
+   lobby showed both again with racing number 99 for the next race. With
+   `SPLITSECPC_STANDIN_AI=1` the stand-in deliberately stays in the race
+   like a real player at peer state 9: it keeps its slot/car objects and
+   sends its own car updates every tick, replaying the room host's own
+   car class-29 updates (identified by the host's local=1 slot update)
+   lagged by 600 ms + 600 ms per station slot (so two stand-ins trail the
+   host at different offsets) with its own clock in the 15-bit clock
+   field, starting from the oldest held sample while it waits for the
+   lag. Live 2026-12-17: a solo ThinkPad host and two AI-mode stand-ins
+   loaded to 9, both logged `racing in AI mode`, echoed the host's slot
+   updates, and sent host-following car updates on their own handles for
+   the running race (with the host idle their replayed pose stayed on
+   the grid). The class-29 host-follow simulation is in the unit test
+   `ai_car_follows_the_hosts_state_with_its_own_clock`.
 8. **The start gate (decompiled, above).** The countdown starts only
    when the human count (`0x873540`, objects whose type is not 4) meets
    the required number (3 when `DAT_00D6F830+0x5C == 1` and that object's
@@ -353,10 +375,13 @@ Remaining unknowns, flagged:
 - How the host allocates object blocks when stations join: the
   four-station capture gave station 3 block 1 and station 4 block 3; a
   2-real + 1-stand-in lobby (stations 1, 2, 3) answered the stand-in
-  mostly block 2 (15 answers) with 6 block-3 answers, and block 2 was
+  mostly block 2 (15 responses) with 6 block-3 responses, and block 2 was
   the one the host and guest used; a solo host with two stand-ins gave
-  blocks 1 and 2. The stand-in uses the frozen majority; the host's
-  allocation rule is still open.
+  blocks 1 and 2 (station 3's own method RESPONSEs, when both stand-ins
+  joined in the same tick, carried block 2 while the block-1 UPDATE
+  broadcast also reached it). The stand-in uses the majority of the
+  RESPONSEs to its own kind-0 events; the host's allocation rule itself
+  is still open.
 - The order of room-state writes that satisfies the start gate: the
   function's inputs are known, the exact sequence of stamp and slot
   writes that ends with a passing gate is not.

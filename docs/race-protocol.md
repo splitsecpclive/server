@@ -692,7 +692,10 @@ listing), it must, per real station:
   hardcoded mid-0 handle made a real guest drop every clock packet);
 - play the joiner's part: `0x14` announce, answer `0x01` with `0x0d` and
   `0x08`s, kind-`0x00` events to the host's twenty-one class-5 objects
-  (exact contents **Likely** copied from a captured join), create its
+  (exact contents **Likely** copied from a captured join; each event's
+  `0x0b` RESPONSE carries the block granted to this station, while the
+  dataset-1 `0x02` UPDATE is a broadcast that can name another
+  station's block - vote only on the responses), create its
   classes 19, 22, 25, 26, 28 and send their datasets, and answer the
   host's equivalent creates;
 - at race setup, first refresh its player data at peer state 3; then,
@@ -721,7 +724,9 @@ listing), it must, per real station:
   the start window (peer state 7 or later, the last seconds
   before racing), where car changes are blocked and the
   stand-in's car stays frozen for the match (2026-12-12);
-- at peer state 9 (race loaded) quit the *race*, not the room:
+- at peer state 9 (race loaded), in the default mode, quit the *race*,
+  not the room (with `SPLITSECPC_STANDIN_AI=1` it stays in the race and
+  follows the host's car, see below):
   park its car under the track, step its peer state back to 2
   (lobby), delete its car and game-mode objects (`0x04`, its own
   and the host's copies for the slot), and stay connected with
@@ -747,7 +752,7 @@ listing), it must, per real station:
   runs setup on the live session — the owner's bundle re-send
   on the host's peer-state-6 create retries (see
   `maybe_send_own_setup`) guards the gather there. With
-  `SPLITSECPC_STANDIN_AI=1` (experiment, off by default) the
+  `SPLITSECPC_STANDIN_AI=1` (off by default) the
   stand-in instead publishes the per-race picked AI driver's own car
   under its static pool surname. The pick is recomputed from the
   room's seed and difficulty (preferring the room host's session,
@@ -767,8 +772,22 @@ listing), it must, per real station:
   combined lobbies; the flips were removed on 2026-12-13 (lobbies
   3-10). Merely staying silent in the session at race load was also
   tried: the slot stayed human and parked, and the next rematch looped
-  at the host's gather. The stand-in's slot therefore stays human and
-  parked; it does not race yet.
+  at the host's gather.
+  In the default mode the stand-in quits the race at load (step 7 of
+  the gather above / `start_race`). In AI mode it stays in the race
+  like a real player: at peer state 9 it keeps its slot, car and
+  game-mode objects, and its periodic car updates publish the room
+  host's own car state (class-29 dataset 1, handle from the host's
+  local=1 slot update) replayed with the stand-in's own car handle and
+  clock: lagged 600 ms + 600 ms per station slot so two stand-ins trail
+  the host at different offsets, holding the oldest sample until the
+  lag elapses. The car's class-25 vehicle data remains the picked AI
+  driver's car, frozen at peer state 7; only the driven state follows
+  the host. Live 2026-12-17 (ThinkPad host idle, solo host + two
+  stand-ins): the host loaded to 9, both stand-ins stayed (`racing in
+  AI mode`) and sent host-following car updates under their own handles
+  for the running race; the lagged replay is covered by the unit test
+  `ai_car_follows_the_hosts_state_with_its_own_clock`.
   Its name is a static surname from
   the full AI pool (pool order, one per stand-in,
   `aidrivers::pool_driver_name`), published by the server
@@ -909,26 +928,30 @@ hosting, two VM guests, 2026-12-14; capture window 125623-157750):
   `0x083C`). The method ID (11/12/13) is fixed by the class.
 - Object-ID blocks are granted, not derived from the station number:
   the host's 21 IDGenerator (class 5) objects answer each joiner's
-  kind-0 events with `m_oMasterRange` (dataset 1: `start u32`, `size
-  0x3FFFFE`), and `start >> 8` is the 0x100 slice the station owns for
-  all its classes. In that capture station 3 held block 1 while station
-  4 held block 3; `(station - 1)` would have said 2 and 3. The per-class
-  answers differ in their low bytes, and the answers also name blocks
-  that are not the joining station's: in a solo host with two stand-ins
-  (live 2026-12-14) each connection saw blocks 1, 2 and 3. The block
-  granted to the joining station is the majority that reaches eight
-  votes first; the vote freezes so handles already sent never move.
-  Do not override it with the station number or with answers that
-  arrive after the freeze: live 2026-12-16, a station-3 stand-in in a
-  2-real + 1-stand-in lobby got 15 block-2 and 6 block-3 answers, with
-  extra `0x301` answers at race setup; block 2 was the host's
-  allocation (its copies and the guest's load validation used block 2),
-  and the station-number override made the guest abort 8 -> 12 at load
-  in both host/guest machine arrangements. With the frozen majority the
-  guest loaded and raced (ThinkPad host, VM1 guest, public race). A solo
-  host with two stand-ins under the same rule gave them blocks 1 and 2
-  and reached the grid (live 2026-12-16). Keep the clock target's mid
-  byte at `(station - 1)`, which is what a real guest accepted live.
+  kind-0 events with a dataset-1 UPDATE `0x02` (`m_oMasterRange`:
+  `start u32`, `size 0x3FFFFE`) and a method RESPONSE `0x0b` (15 bytes,
+  new `start` at offset 11, `[b0, b1, 0, 0]`), and `start >> 8` is the
+  0x100 slice the station owns for all its classes. In that capture
+  station 3 held block 1 while station 4 held block 3; `(station - 1)`
+  would have said 2 and 3. The per-class answers differ in their low
+  bytes. The UPDATE is broadcast to every peer and names **every**
+  station's allocation; the RESPONSE is delivered only to the station
+  whose kind-0 event it answers. Live 2026-12-17: two stand-ins in a
+  solo host's lobby requested in the same host tick, both received the
+  other's block-1 UPDATE before their own answer, so counting UPDATEs
+  froze both at block 1 and the host's gather looped 4 -> 2 every 5 s.
+  The grant for a station is the majority of the method RESPONSEs to its
+  own kind-0 events; freeze it once eight agree so handles already sent
+  never move, and send the station's objects once all 21 responses are
+  in. Do not override it with the station number or with UPDATE
+  broadcasts. Under that rule the solo host's station 2 got block 1 and
+  station 3 block 2, and the gather ran 0 -> 3 -> 4 -> 6 -> 7 -> 8 -> 9
+  to the grid both in the default mode and with `SPLITSECPC_STANDIN_AI=1`
+  (ThinkPad host, live 2026-12-17). Live 2026-12-16, a station-3 stand-in
+  in a 2-real + 1-stand-in lobby got 15 block-2 and 6 block-3 answers;
+  block 2 was the host's allocation, and the station-number override made
+  the guest abort 8 -> 12 at load. Keep the clock target's mid byte at
+  `(station - 1)`, which is what a real guest accepted live.
 - Sessions: the joiner SYNs the host, the host CONNECTs back and opens
   its own session, sends the mapping and T05 introductions plus the
   existing stations' URLs, and each existing guest then opens its
@@ -945,8 +968,13 @@ started with the two real games racing while the stand-in left the race
 at load by design, the results returned to the lobby, a second race
 started, and the stand-in was removed again when one real player left.
 It ran again on 2026-12-16 (ThinkPad host, VM1 guest, public race) once
-the stand-in's block was the frozen majority (block 2 for station 3)
-instead of the station number.
+the stand-in's block was the response majority (block 2 for station 3)
+instead of the station number. Live 2026-12-17, a solo ThinkPad host with
+two peer stand-ins (host-idle race) gathered and loaded with blocks 1 and
+2 under the response rule; in the default mode both stand-ins quit the
+race at load as before, and with `SPLITSECPC_STANDIN_AI=1` both logged
+`racing in AI mode`, stayed at peer state 9, followed the host's own car
+updates and sent their own car updates for the running race.
 
 Still not known (needs the library code): how AI updaters split across
 three or more stations (rotation `0x879190`). A stand-in only has to
