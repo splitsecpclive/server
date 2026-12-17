@@ -33,7 +33,7 @@ Split/Second ──UDP──> relay (127.0.0.1:31120) ──UDP──> server (a
 
 ## Desktop app
 
-The tray app lives in its own repository, [splitsecpclive/desktop](https://github.com/splitsecpclive/desktop), with builds on its releases page. It runs the relay to `splitsecpclive.went.tf`, so an unmodified game goes online there. The first start copies it into your user folders, adds menu entries and starts it with your computer; the tray menu can switch that off and quit. `--stop` and `--uninstall` do what they say (for desktops without a tray). Another server can be set in its settings file (`~/.config/splitsecpclive/settings`, `%APPDATA%\splitsecpclive\settings` on Windows).
+The tray app lives in its own repository, [splitsecpclive/desktop](https://github.com/splitsecpclive/desktop), with builds on its releases page. It runs the relay to `splitsecpc.live`, so an unmodified game goes online there. The first start copies it into your user folders, adds menu entries and starts it with your computer; the tray menu can switch that off and quit. `--stop` and `--uninstall` do what they say (for desktops without a tray). Another server can be set in its settings file (`~/.config/splitsecpclive/settings`, `%APPDATA%\splitsecpclive\settings` on Windows).
 
 It has been used with the game on Windows (in a virtual machine) and Linux to create an account, sign in and send an invitation. Races through the deployed server's tunnel have been completed with it on two Linux machines. The Linux tray menu is untested.
 

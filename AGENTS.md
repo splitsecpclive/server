@@ -26,7 +26,7 @@ Any unhandled call is answered with an error, since an unanswered one freezes th
 
 Known: a crashed or force-closed game stays in a shared lobby until `IDLE_DROP_IN_GAME` (20 minutes of silence) or until it signs in again from the same port. Idle games ping about every 10 s; the longest silence in this project's logs was 49 s.
 
-Verified against the deployed server (`splitsecpclive.went.tf`, given to games by name) with unmodified games and the desktop app: account creation from the game's own prompt, sign-in, and an invitation from one game to another. Joining failed ("no longer exists") with one game in a virtual machine behind its own NAT. The secure connection goes straight to the server, not through the app.
+Verified against the deployed server (`splitsecpc.live`, given to games by name) with unmodified games and the desktop app: account creation from the game's own prompt, sign-in, and an invitation from one game to another. Joining failed ("no longer exists") with one game in a virtual machine behind its own NAT. The secure connection goes straight to the server, not through the app.
 
 Verified over the deployed server with two unmodified games (desktop app on each, 2026-12-03): invite, join and complete races through the race tunnel. A packet capture on one machine during a race showed no packets to or from the other, only to the server, at about 6 to 7 datagrams a second each way (about 105 bytes each). Both machines were behind the same home router for that capture. A complete race between different networks also worked, with one machine on a phone hotspot, its traffic going through the race tunnel (server log).
 
