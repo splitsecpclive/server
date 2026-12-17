@@ -1,10 +1,10 @@
 # Stand-in AI driving
 
-Status: design + first implementation (2026-12-17). The recorded-profile path
-is wired into the stand-in station behind `SPLITSECPC_STANDIN_AI=1`; it has
-unit tests only and has not been live-tested in the retail game yet. The
-existing host-follow replay remains the fallback when a track has no profile
-and stays available for comparison. Production has not enabled this mode.
+Status: design + implementation (2026-12-17), **live-tested** on track 3
+with the retail game on 2026-12-17. The recorded-profile path is wired into
+the stand-in station behind `SPLITSECPC_STANDIN_AI=1`; it uses the existing
+host-follow replay as fallback when a track has no profile. Production has
+not enabled this mode.
 
 ## Why not a byte replay
 
@@ -74,17 +74,30 @@ separately by `roads::fold`.
    between route branches; it does not alternate routes per lap.
 2. Steering is pure-pursuit-like: it projects the car onto the current link
    and aims at a look-ahead point on the successor polyline
-   (`max(12 m, 0.9 s × speed)`), so it starts turning before the next node.
-3. Target speed is the profile median for the stand-in's car model when that
-   model has recorded samples, otherwise the overall median scaled by the
-   game's car rating table (`0.85 + 0.30 × rating`). The target is reduced for
-   the upcoming turn angle and current heading error, and acceleration,
-   braking and lateral grip scale with the car rating.
-4. It integrates yaw rate and forward speed with a 0.5 s dt cap. A sector
-   boundary is crossed when the projected distance reaches the next node
-   within the road corridor (or within 4.5 m of it).
-5. Each update packs the state into the game's 23-byte class-29 dataset-1
-   form:
+   (`(0.6 s × speed)` clamped to 8-32 m), so it starts turning before the next
+   node. Each update integrates in fixed 50 ms substeps (total update capped
+   to 0.5 s): the live stand-in emits about every 233 ms
+   (`CARS_EVERY`), and at racing speed a single step is wider than the
+   node-crossing corridor, so without substeps the car skips nodes.
+3. Target speed comes from the profile median for the stand-in's car model
+   when that model has recorded samples, otherwise the overall median scaled
+   by the game's car rating table (`0.85 + 0.30 × rating`). `planned_speed`
+   looks up to eight sectors ahead, caps each upcoming node's speed by a
+   geometric corner speed (`sqrt(0.65 × max_lateral × corner_radius)`, leaving
+   35% of lateral grip for feedback) and by braking distance
+   (`sqrt(v^2 + 2 × brake × distance)`), holds the corner cap while the car is
+   still turning through just-entered nodes, and reduces target speed for
+   current heading error. Acceleration, braking and lateral grip scale with
+   the car rating.
+4. A sector boundary is crossed only when the car reaches the next node's
+   plane within the road corridor (`along` in `[segment_len - 0.5,
+   segment_len + corridor]`, lateral within `corridor = max(half widths) ×
+   1.15 + 1 m`), so a wide or off-road line cannot advance sectors on an
+   extended ray. A successor-less dead-end node falls forward to the nearest
+   node within 120 m ahead (dot >= 0.6) so a one-replay map still completes
+   its route.
+5. It integrates yaw rate and forward speed with a 0.5 s dt cap. Each update
+   packs the state into the game's 23-byte class-29 dataset-1 form:
    - offsets 0-5: local x/y/z as half-precision floats from `node.origin`;
    - offsets 6-13: velocity x/y/z and angular velocity x/y/z as the game's
      10-bit floats, with accelerate/brake 2-bit inputs in bits 60-63;
@@ -123,11 +136,18 @@ host's slot/gather lifecycle messages required by the race protocol.
 
 ## Limitations and next validation steps
 
-- The implementation is unit-tested (profile geometry/speeds, model loop,
-  wire packing, FakeStation selection and fallback) but not yet live-tested
-  with the retail game. The live lab should verify that stand-ins follow the
-  recorded line, stay in the corridor, and remain plausible to a watching
-  client, then compare their speed/lap timing against the recording.
+- Live result (2026-12-17, local PC server, retail game, seat-warmer race on
+  track 3 with `SPLITSECPC_STANDIN_AI=1`, `SPLITSECPC_STANDIN_DELAY_SECS=0`):
+  both stand-ins selected their recorded profiles (`Supercar_04` and
+  `Musclecar_03`, 139 sectors from one replay each), raced for ~193 s with
+  clocks advancing, varied steering, up to 195 node transitions and 119
+  distinct sectors (the full recorded route) while staying mostly within one
+  half-width of the road centre (worst lateral error 1.8-2.3 half-widths at a
+  couple of corners). The first live run before the fixed-substep fix went
+  off-road at the first few corners because updates arrived every ~233 ms;
+  the substep fix resolves it. `SPLITSECPC_STANDIN_DELAY_SECS=0` worked for
+  both solo public lobby creation and seat-warmer handoff top-up, but a real
+  guest joining during a running countdown was not re-tested.
 - Route-change power plays are not simulated: `successors` contains both
   branches, and the seed chooses a deterministic branch at each split. This is
   valid where both routes close the lap, but dynamic section opening/closing

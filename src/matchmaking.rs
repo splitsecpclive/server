@@ -264,6 +264,10 @@ pub struct Matchmaking {
     seat_warmer_settings: BTreeMap<u8, SeatWarmerSettings>,
     /// When a failed seat-warmer creation for a mode may be tried again.
     seat_warmer_retry_at: BTreeMap<u8, Instant>,
+    /// Next time an idle auto-track seat warmer for a mode may check whether
+    /// its map still needs the most data and rotate to another track.
+    /// Transient: not saved.
+    seat_warmer_track_check: BTreeMap<u8, Instant>,
     /// After a handoff, the guest whose new public lobby should receive the
     /// rejoining AI stand-ins at once, and how long to wait for it.
     seat_warmer_rejoin: BTreeMap<u8, SeatWarmerRejoin>,
@@ -309,6 +313,9 @@ struct SeatWarmer {
 /// How long after a handoff the server waits for the guest's own public
 /// lobby before arming the next seat-warmer lobby for that mode.
 const SEAT_WARMER_REJOIN_WAIT: Duration = Duration::from_secs(20);
+/// How often an idle auto-track seat warmer re-checks which track of its
+/// mode needs road-map data most and may rotate to it.
+const SEAT_WARMER_TRACK_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct SeatWarmerRejoin {
@@ -587,10 +594,10 @@ impl Matchmaking {
         true
     }
 
-    /// A track for a new seat-warmer lobby: the first track of the mode that
-    /// has no built road map yet, so pre-hosted races collect the missing
-    /// track data, preferring one not already hosted by another seat warmer;
-    /// the mode's usual default once every track has a map.
+    /// A track for a new seat-warmer lobby of `mode`: the mode's track with
+    /// the fewest folded matches carrying road data (so tracks with no map
+    /// or little data win), preferring a track no other active seat warmer
+    /// hosts, and the mode's usual default if the accounts store is absent.
     fn seat_warmer_track(&self, mode: u8) -> u8 {
         const RACE: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         const SURVIVAL: [u8; 4] = [11, 12, 13, 14];
@@ -599,27 +606,66 @@ impl Matchmaking {
             return default;
         };
         let candidates: &[u8] = if mode == 7 { &SURVIVAL } else { &RACE };
-        let mut untracked = None;
+        let mut best: Option<(u32, bool, u8)> = None;
         for &track in candidates {
-            match accounts.road_map_exists(i16::from(track)) {
-                Ok(false) => {
-                    if !self
-                        .seat_warmers
-                        .values()
-                        .any(|seat| seat.config.track == track)
-                    {
-                        return track;
-                    }
-                    untracked.get_or_insert(track);
-                }
-                Ok(true) => {}
+            let need = match accounts.road_folded_matches(i16::from(track)) {
+                Ok(need) => need,
                 Err(error) => {
                     log_warn!("Seat warmer: could not check track data for track {track}: {error}");
                     return default;
                 }
+            };
+            let used_by_other = self
+                .seat_warmers
+                .iter()
+                .any(|(&other, seat)| other != mode && seat.config.track == track);
+            let key = (need, used_by_other, track);
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
             }
         }
-        untracked.unwrap_or(default)
+        best.map_or(default, |(_, _, track)| track)
+    }
+
+    /// Re-checks one mode's idle pre-hosted lobby and retires it if another
+    /// track now has less road-map data, so the next `ensure_seat_warmer`
+    /// arms with that track. Never disturbs a lobby a real guest is in.
+    fn rotate_idle_seat_warmer(&mut self, mode: u8) {
+        let Some(settings) = self.seat_warmer_settings.get(&mode).copied() else {
+            return;
+        };
+        if settings.track.is_some() {
+            return;
+        }
+        let Some(seat) = self.seat_warmers.get(&mode).copied() else {
+            return;
+        };
+        let Some(gathering) = self.gatherings.get(&seat.gathering) else {
+            return;
+        };
+        if gathering
+            .participants
+            .iter()
+            .any(|&participant| participant != seat.pid)
+        {
+            return;
+        }
+        if self.seat_warmer_rejoin.contains_key(&mode) {
+            return;
+        }
+        let best = self.seat_warmer_track(mode);
+        if best != seat.config.track {
+            log_info!(
+                "Public lobby: seat warmer {} (PID {}) switching mode {mode} track {} -> {best} for map data",
+                self.names
+                    .get(&seat.pid)
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                seat.pid,
+                seat.config.track
+            );
+            self.remove(seat.gathering);
+        }
     }
 
     /// Whether a real player owns a public lobby of this game mode (so a
@@ -648,6 +694,15 @@ impl Matchmaking {
             .retain(|_, rejoin| now < rejoin.until);
         let modes: Vec<u8> = self.seat_warmer_settings.keys().copied().collect();
         for mode in modes {
+            let check_due = self
+                .seat_warmer_track_check
+                .get(&mode)
+                .is_none_or(|at| now >= *at);
+            if check_due {
+                self.seat_warmer_track_check
+                    .insert(mode, now + SEAT_WARMER_TRACK_CHECK);
+                self.rotate_idle_seat_warmer(mode);
+            }
             let active = self
                 .seat_warmers
                 .get(&mode)
@@ -2675,8 +2730,8 @@ mod tests {
             Ok(None)
         }
 
-        fn road_map_exists(&self, track: i16) -> Result<bool, String> {
-            Ok(self.1.lock().unwrap().contains(&track))
+        fn road_folded_matches(&self, track: i16) -> Result<u32, String> {
+            Ok(u32::from(self.1.lock().unwrap().contains(&track)))
         }
 
         fn match_started(
@@ -3015,7 +3070,7 @@ mod tests {
     fn seat_warmer_prefers_tracks_without_road_data() {
         let accounts = Arc::new(RecordingAccounts::default());
         accounts.1.lock().unwrap().extend([0, 2, 4, 7, 9, 12]);
-        let (tunnel, tunnel_state) = RecordingTunnel::new();
+        let (tunnel, _tunnel_state) = RecordingTunnel::new();
         let mut lobby = Matchmaking {
             accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
             race_tunnel: Some(Box::new(tunnel)),
@@ -3030,16 +3085,15 @@ mod tests {
         assert!(lobby.ensure_seat_warmer(settings));
         let first = lobby.seat_warmers[&0];
         assert_eq!(first.config.track, 1, "first race track without data");
-        // Once track 1 has data, the next pre-hosted lobby prefers the next
-        // track without data.
+        // Once track 1 gets road data while the pre-hosted lobby is idle, the
+        // next tick rotates the seat warmer to the next track without data.
         accounts.1.lock().unwrap().insert(1);
-        tunnel_state.lock().unwrap().ready = Some(first.pid);
-        lobby.tick_seat_warmer();
-        assert!(lobby.seat_warmers.is_empty());
         lobby.tick_seat_warmer();
         let second = lobby.seat_warmers[&0];
         assert_eq!(second.config.track, 3);
-        // Removing the lobby (for example by an operator) also re-arms on tick.
+        assert_ne!(second.pid, first.pid);
+        assert!(!lobby.gatherings.contains_key(&first.gathering));
+        // Closing that lobby re-arms on tick with the same track (still no data).
         let id = second.gathering;
         lobby.close_lobby(id);
         assert!(lobby.seat_warmers.is_empty());
@@ -3047,7 +3101,8 @@ mod tests {
         let third = lobby.seat_warmers[&0];
         assert_eq!(third.config.track, 3);
         assert_eq!(lobby.public_lobbies().len(), 1);
-        // Once every race track has data, the default track is the fallback.
+        // Once every race track has equal data, the first track is the
+        // deterministic choice.
         accounts.1.lock().unwrap().extend(0..=10);
         let mut fallback = Matchmaking {
             accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
@@ -3055,7 +3110,7 @@ mod tests {
             ..Default::default()
         };
         assert!(fallback.ensure_seat_warmer(settings));
-        assert_eq!(fallback.seat_warmers[&0].config.track, 4);
+        assert_eq!(fallback.seat_warmers[&0].config.track, 0);
         // Survival keeps to survival tracks and prefers those without data.
         accounts.1.lock().unwrap().extend([11, 12, 13]);
         let survival = SeatWarmerSettings {
@@ -3075,6 +3130,71 @@ mod tests {
         lobby.close_lobby(lobby.seat_warmers[&7].gathering);
         lobby.tick_seat_warmer();
         assert_eq!(lobby.seat_warmers[&7].config.track, 11, "fallback track");
+    }
+
+    #[test]
+    fn a_seat_warmer_rotates_its_track_on_the_fly_when_its_map_has_data() {
+        let accounts = Arc::new(RecordingAccounts::default());
+        accounts.1.lock().unwrap().extend([0, 2, 4, 7, 9, 12]);
+        let (tunnel, tunnel_state) = RecordingTunnel::new();
+        let mut lobby = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Default::default()
+        };
+        let settings = SeatWarmerSettings {
+            mode: 0,
+            track: None,
+            difficulty: 1,
+            grace: Duration::from_secs(4),
+        };
+        assert!(lobby.ensure_seat_warmer(settings));
+        let first = lobby.seat_warmers[&0];
+        assert_eq!(first.config.track, 1);
+        // While the pre-hosted lobby is idle, a folded race adds road data for
+        // its track: the next check retires it and arms another track.
+        accounts.1.lock().unwrap().insert(1);
+        lobby.rotate_idle_seat_warmer(0);
+        assert!(
+            !lobby.gatherings.contains_key(&first.gathering),
+            "old idle lobby removed"
+        );
+        lobby.tick_seat_warmer();
+        assert_eq!(lobby.seat_warmers[&0].config.track, 3);
+        assert_ne!(lobby.seat_warmers[&0].pid, first.pid);
+        assert!(tunnel_state.lock().unwrap().retired.contains(&first.pid));
+
+        // A real guest in the lobby stops rotation even if its map gets data.
+        let second = lobby.seat_warmers[&0];
+        lobby
+            .gatherings
+            .get_mut(&second.gathering)
+            .unwrap()
+            .participants
+            .push(1003);
+        accounts.1.lock().unwrap().insert(3);
+        lobby.rotate_idle_seat_warmer(0);
+        assert!(
+            lobby.gatherings.contains_key(&second.gathering),
+            "lobby with a real guest is not rotated"
+        );
+
+        // A fixed track from the environment never rotates automatically.
+        let mut fixed = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(RecordingTunnel::new().0)),
+            ..Default::default()
+        };
+        let fixed_settings = SeatWarmerSettings {
+            track: Some(5),
+            ..settings
+        };
+        assert!(fixed.ensure_seat_warmer(fixed_settings));
+        let chosen = fixed.seat_warmers[&0];
+        assert_eq!(chosen.config.track, 5);
+        accounts.1.lock().unwrap().insert(5);
+        fixed.rotate_idle_seat_warmer(0);
+        assert!(fixed.gatherings.contains_key(&chosen.gathering));
     }
 
     #[test]

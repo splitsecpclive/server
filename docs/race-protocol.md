@@ -894,11 +894,14 @@ armed again, but only when no real public lobby of that mode is open. With
 default (`race`, `elimination`, `survival`; `SPLITSECPC_SEAT_WARMER_MODE`
 restricts it to one), arms missing seat-warmer lobbies only when no real
 public lobby of that mode is open (retrying a failed creation after 5 s), and
-with no fixed `SPLITSECPC_SEAT_WARMER_TRACK` picks the first track of its
-mode whose `road_maps` row does not exist yet and which no active seat warmer
-already hosts (race/elimination 0-10, survival 11-14), falling back to 4 (or
-11 for survival) once every track has data; a fixed track overrides the
-choice when valid for the mode. Changing a real player's car in the lobby
+with no fixed `SPLITSECPC_SEAT_WARMER_TRACK` picks the track of its mode
+with the fewest folded non-skipped `road_matches` (so tracks with no built
+`road_maps` row or little data come first), preferring one no other active
+seat warmer hosts (race/elimination 0-10, survival 11-14), and re-checks an
+idle pre-hosted lobby every 5 s, retiring and re-arming it on another track
+when that track needs road-map data more (never a lobby with a real guest);
+a fixed track overrides the choice when valid for the mode. Changing a real
+player's car in the lobby
 needs no stand-in name or player-setup update: the name stays the static
 published pool name, the slot and handles stay, and the stand-in resends only
 its class-25 dataset 2 (the followed host car, or the re-picked AI driver's

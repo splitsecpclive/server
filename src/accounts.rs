@@ -289,6 +289,12 @@ pub trait Accounts: Send + Sync {
         Ok(roads::Totals::default())
     }
 
+    /// How many folded matches with road data (not skipped) a track has.
+    /// Lower means its map needs more data; the seat warmer rotates on this.
+    fn road_folded_matches(&self, _track: i16) -> Result<u32, String> {
+        Ok(0)
+    }
+
     fn road_map_save(&self, _track: i16, _map: &str) -> Result<(), String> {
         Ok(())
     }
@@ -296,11 +302,6 @@ pub trait Accounts: Send + Sync {
     /// The last map built for a track, as JSON.
     fn road_map(&self, _track: i16) -> Result<Option<String>, String> {
         Ok(None)
-    }
-
-    /// Whether a track has a built road map yet (track data).
-    fn road_map_exists(&self, _track: i16) -> Result<bool, String> {
-        Ok(false)
     }
 
     /// Ended matches with a replay and a known track, not yet folded into the
@@ -1127,6 +1128,19 @@ impl Accounts for Database {
         Ok(totals)
     }
 
+    fn road_folded_matches(&self, track: i16) -> Result<u32, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        let count: i64 = client
+            .query_one(
+                "SELECT count(*) FROM road_matches WHERE track = $1 AND NOT skipped",
+                &[&track],
+            )
+            .map_err(|e| e.to_string())?
+            .get(0);
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     fn road_map_save(&self, track: i16, map: &str) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
@@ -1146,18 +1160,6 @@ impl Accounts for Database {
         client
             .query_opt("SELECT map FROM road_maps WHERE track = $1", &[&track])
             .map(|row| row.map(|row| row.get(0)))
-            .map_err(|e| e.to_string())
-    }
-
-    fn road_map_exists(&self, track: i16) -> Result<bool, String> {
-        let _timer = query_timer();
-        let mut client = self.client.lock().map_err(|e| e.to_string())?;
-        client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM road_maps WHERE track = $1)",
-                &[&track],
-            )
-            .map(|row| row.get(0))
             .map_err(|e| e.to_string())
     }
 

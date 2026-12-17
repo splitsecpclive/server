@@ -152,6 +152,38 @@ fn normalize2(v: [f32; 2]) -> Option<[f32; 2]> {
     (len > 1e-4).then(|| [v[0] / len, v[1] / len])
 }
 
+/// Safe speed through a turn at `sector` between `previous` and `next`: a
+/// conservative share (65%) of the rating's lateral grip limits how fast the
+/// turn can be taken, leaving the rest for feedback corrections.
+fn corner_speed(
+    previous: &DriveSector,
+    sector: &DriveSector,
+    next: &DriveSector,
+    max_lateral: f32,
+) -> Option<f32> {
+    let into = [
+        sector.center[0] - previous.center[0],
+        sector.center[2] - previous.center[2],
+    ];
+    let away = [
+        next.center[0] - sector.center[0],
+        next.center[2] - sector.center[2],
+    ];
+    let into_len = (into[0] * into[0] + into[1] * into[1]).sqrt();
+    let away_len = (away[0] * away[0] + away[1] * away[1]).sqrt();
+    if into_len <= 1e-3 || away_len <= 1e-3 {
+        return None;
+    }
+    let cosine = ((into[0] * away[0] + into[1] * away[1]) / (into_len * away_len)).clamp(-1.0, 1.0);
+    let turn = cosine.acos();
+    let arc = 0.5 * (into_len + away_len);
+    if turn <= 0.02 || arc <= 0.1 {
+        return None;
+    }
+    let radius = (arc / turn).max(1.0);
+    Some((max_lateral * 0.65 * radius).sqrt())
+}
+
 type MapGeometry = ([f32; 3], [f32; 3], f32, [f32; 2]);
 
 /// Compile a drive profile from a track's road map and recorded races.
@@ -391,6 +423,7 @@ pub struct StandinDrive {
     profile: DriveProfile,
     index: HashMap<u16, usize>,
     sector: usize,
+    previous: Option<usize>,
     next: usize,
     world: [f32; 3],
     yaw: f32,
@@ -451,6 +484,7 @@ impl StandinDrive {
             profile: profile.clone(),
             index,
             sector: start,
+            previous: None,
             next,
             world,
             yaw,
@@ -466,16 +500,27 @@ impl StandinDrive {
     }
 
     /// Advance the closed-loop model by `dt` seconds (clamped to 0.5 s).
+    /// The controller integrates in fixed 50 ms substeps so its steering and
+    /// node-crossing checks behave the same at the stand-in update rate
+    /// (~230 ms) as at simulation rate.
     pub fn advance(&mut self, dt: f32) {
-        let dt = dt.clamp(0.0, 0.5);
+        let mut remaining = dt.clamp(0.0, 0.5);
+        while remaining > 0.0 {
+            let step = remaining.min(0.05);
+            self.advance_step(step);
+            remaining -= step;
+        }
+    }
+
+    fn advance_step(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
         if dt <= 0.0 {
             return;
         }
-        // Cross a sector boundary when the next node's plane is passed within
-        // the road corridor (or we are close to it). This must happen before
-        // aiming so a corner is not approached after the car already reached
-        // it; checking lateral distance stops a wide line from switching node
-        // early on the crossroad.
+        // Cross the sector boundary when the car is near the next node's
+        // centre (within the road corridor). Requiring proximity rather than
+        // just passing its plane on an extension stops a car that ran wide
+        // from advancing to the next sector far off the road.
         for _ in 0..4 {
             let current = &self.profile.sectors[self.sector];
             let next = &self.profile.sectors[self.next];
@@ -495,13 +540,16 @@ impl StandinDrive {
             let along = rel[0] * dir[0] + rel[1] * dir[1];
             let side = [-dir[1], dir[0]];
             let lateral = (rel[0] * side[0] + rel[1] * side[1]).abs();
-            let dist = distance2(
-                [self.world[0], self.world[2]],
-                [next.center[0], next.center[2]],
-            );
-            let corridor = current.half_width.max(next.half_width) * 2.0 + 6.0;
-            let reached = dist <= 4.5 || (along >= segment_len - 1.0 && lateral <= corridor);
+            let corridor = (current.half_width.max(next.half_width) * 1.15 + 1.0).max(4.5);
+            // Cross the node plane only near the node (not on its extended
+            // ray far off-road), so the corner speed at the node stays in
+            // force until the car has actually reached it.
+            let passed = along >= segment_len - 0.5
+                && along <= segment_len + corridor
+                && lateral <= corridor;
+            let reached = passed;
             if reached {
+                self.previous = Some(self.sector);
                 self.sector = self.next;
                 self.next = choose_next(&self.profile, &self.index, self.sector, self.seed)
                     .unwrap_or(self.sector);
@@ -525,48 +573,19 @@ impl StandinDrive {
         let brake_max = 10.0 + 6.0 * rating;
         let max_lateral = 7.0 + 6.0 * rating;
         let max_yaw_rate = (max_lateral / self.speed.max(5.0)).min(2.4);
-        let desired_yaw_rate = (yaw_error * 2.8).clamp(-max_yaw_rate, max_yaw_rate);
-        let blend = 1.0 - (-4.0 * dt).exp();
+        let desired_yaw_rate = (yaw_error * 3.0).clamp(-max_yaw_rate, max_yaw_rate);
+        let blend = 1.0 - (-5.0 * dt).exp();
         self.yaw_rate += (desired_yaw_rate - self.yaw_rate) * blend;
         self.steering_left = (yaw_error * 1.8).clamp(-1.0, 1.0);
 
-        let mut target_speed = self.profile.speed_for(current, &self.car_model);
-        // Plan for the next link too: braking has to start before the corner
-        // node is crossed, otherwise the car arrives too fast and runs wide.
-        if self.next != self.sector {
-            let next_sector = &self.profile.sectors[self.next];
-            let next2 =
-                choose_next(&self.profile, &self.index, self.next, self.seed).unwrap_or(self.next);
-            if next2 != self.next {
-                let a = [
-                    next_sector.center[0] - current.center[0],
-                    next_sector.center[2] - current.center[2],
-                ];
-                let b = &self.profile.sectors[next2];
-                let b = [
-                    b.center[0] - next_sector.center[0],
-                    b.center[2] - next_sector.center[2],
-                ];
-                let (la, lb) = (
-                    (a[0] * a[0] + a[1] * a[1]).sqrt(),
-                    (b[0] * b[0] + b[1] * b[1]).sqrt(),
-                );
-                if la > 1e-3 && lb > 1e-3 {
-                    let cos = ((a[0] * b[0] + a[1] * b[1]) / (la * lb)).clamp(-1.0, 1.0);
-                    let turn = cos.acos();
-                    target_speed *= 1.0 - (turn / std::f32::consts::FRAC_PI_2).min(1.0) * 0.75;
-                }
-            }
-        }
-        target_speed *= 1.0 - (yaw_error.abs() / std::f32::consts::FRAC_PI_2).min(1.0) * 0.5;
-        target_speed = target_speed.clamp(4.0, 75.0);
+        let target_speed = self.planned_speed(max_lateral, brake_max, yaw_error);
         if self.speed < target_speed {
-            let need = ((target_speed - self.speed) / 3.0).clamp(0.0, 1.0);
+            let need = ((target_speed - self.speed) / 0.5).clamp(0.0, 1.0);
             self.accel = need;
             self.brake = 0.0;
             self.speed = (self.speed + accel_max * self.accel * dt).min(target_speed);
         } else {
-            let need = ((self.speed - target_speed) / 3.0).clamp(0.0, 1.0);
+            let need = ((self.speed - target_speed) / 0.5).clamp(0.0, 1.0);
             self.brake = need;
             self.accel = 0.0;
             self.speed = (self.speed - brake_max * self.brake * dt).max(target_speed);
@@ -579,12 +598,89 @@ impl StandinDrive {
         self.world[1] = current.center[1];
     }
 
+    /// Up to eight sectors ahead along the deterministic route, starting with
+    /// the current one.
+    fn path_ahead(&self) -> Vec<usize> {
+        let mut path = vec![self.sector];
+        if self.next == self.sector {
+            return path;
+        }
+        path.push(self.next);
+        for _ in 0..6 {
+            let last = *path.last().expect("path");
+            let next = choose_next(&self.profile, &self.index, last, self.seed).unwrap_or(last);
+            if next == last || path.contains(&next) {
+                break;
+            }
+            path.push(next);
+        }
+        path
+    }
+
+    /// Target speed for the current position: the recorded speed for the
+    /// current sector, capped by a geometric corner speed at each upcoming
+    /// node and by what the brakes can still shed before reaching it. This
+    /// makes the car brake for a corner before it crosses the previous node
+    /// rather than after.
+    fn planned_speed(&self, max_lateral: f32, brake_max: f32, yaw_error: f32) -> f32 {
+        let path = self.path_ahead();
+        let current = &self.profile.sectors[self.sector];
+        let mut target = self.profile.speed_for(current, &self.car_model);
+        // After crossing into a sector the car may still be turning through
+        // that node; keep the node's corner speed until it has aligned with
+        // the next link instead of accelerating into the turn.
+        if yaw_error.abs() > 0.1 && self.next != self.sector {
+            if let Some(previous) = self.previous {
+                if let Some(corner) = corner_speed(
+                    &self.profile.sectors[previous],
+                    current,
+                    &self.profile.sectors[self.next],
+                    max_lateral,
+                ) {
+                    target = target.min(corner);
+                }
+            }
+        }
+        let effective_brake = (brake_max * 0.85).max(1.0);
+        let mut distance = if path.len() > 1 {
+            let next = &self.profile.sectors[path[1]];
+            distance2(
+                [self.world[0], self.world[2]],
+                [next.center[0], next.center[2]],
+            )
+        } else {
+            0.0
+        };
+        for index in 1..path.len() {
+            let sector = &self.profile.sectors[path[index]];
+            let mut speed = self.profile.speed_for(sector, &self.car_model);
+            if index + 1 < path.len() {
+                let previous = &self.profile.sectors[path[index - 1]];
+                let next = &self.profile.sectors[path[index + 1]];
+                if let Some(corner) = corner_speed(previous, sector, next, max_lateral) {
+                    speed = speed.min(corner);
+                }
+            }
+            let allowed = (speed * speed + 2.0 * effective_brake * distance.max(0.0)).sqrt();
+            target = target.min(allowed);
+            if index + 1 < path.len() {
+                let next = &self.profile.sectors[path[index + 1]];
+                distance += distance2(
+                    [sector.center[0], sector.center[2]],
+                    [next.center[0], next.center[2]],
+                );
+            }
+        }
+        target *= 1.0 - (yaw_error.abs() / std::f32::consts::FRAC_PI_2).min(1.0) * 0.4;
+        target.clamp(4.0, 75.0)
+    }
+
     /// A point a short distance ahead along the successor polyline, projected
     /// from the car's current position. This starts the turn toward the next
     /// link before the node centre is reached, so corners are rounded rather
     /// than overshot (pure-pursuit style).
     fn lookahead_target(&self) -> [f32; 2] {
-        let lookahead = (self.speed * 0.9).max(12.0);
+        let lookahead = (self.speed * 0.6).clamp(8.0, 32.0);
         let mut remaining = lookahead;
         let mut from = self.sector;
         let mut to = self.next;
@@ -696,6 +792,32 @@ fn choose_next(
         .filter(|&next| next != sector)
         .collect();
     if valid.is_empty() {
+        // A one-replay road map can carry a reachable node whose outgoing
+        // link was never recorded (a dangling end). Continue to the nearest
+        // node ahead of the current heading instead of holding the car there.
+        let current = profile.sectors.get(sector)?;
+        let mut best: Option<(f32, usize)> = None;
+        for (index, candidate) in profile.sectors.iter().enumerate() {
+            if index == sector {
+                continue;
+            }
+            let dx = candidate.center[0] - current.center[0];
+            let dz = candidate.center[2] - current.center[2];
+            let distance = (dx * dx + dz * dz).sqrt();
+            if !(1.0..=120.0).contains(&distance) {
+                continue;
+            }
+            let dot = (dx / distance) * current.heading[0] + (dz / distance) * current.heading[1];
+            if dot < 0.6 {
+                continue;
+            }
+            if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                best = Some((distance, index));
+            }
+        }
+        if let Some((_, index)) = best {
+            return Some(index);
+        }
         return Some(sector);
     }
     Some(valid[(seed as usize) % valid.len()])
@@ -796,12 +918,12 @@ mod tests {
     use crate::roads::{Report, RoadNode};
     use uuid::Uuid;
 
-    fn loop_map() -> RoadMap {
+    fn loop_map_at(size: f32) -> RoadMap {
         let points = [
             (1u16, 0.0f32, 0.0f32),
-            (2, 200.0, 0.0),
-            (3, 200.0, 200.0),
-            (4, 0.0, 200.0),
+            (2, size, 0.0),
+            (3, size, size),
+            (4, 0.0, size),
         ];
         let nodes = points
             .iter()
@@ -825,6 +947,10 @@ mod tests {
             confidence: 1.0,
             report: Report::default(),
         }
+    }
+
+    fn loop_map() -> RoadMap {
+        loop_map_at(200.0)
     }
 
     fn frame(time_ms: u32, sender: u32, object: u32, node: u16, x: f32, z: f32) -> Frame {
@@ -960,8 +1086,99 @@ mod tests {
     }
 
     #[test]
+    fn large_update_steps_still_cross_nodes() {
+        // The live stand-in is updated about every 233 ms (the station's
+        // CARS_EVERY), i.e. ~10.5 m per update at 45 m/s. That is wider than
+        // the node-crossing corridor (half width 4 m * 1.15 + 1 m = 5.6 m),
+        // so the crossing check must run in fixed substeps or the car steps
+        // over the allowed window and misses the node.
+        let speed = SpeedProfile::from_samples(vec![45.0; 5]);
+        let sector = |node: u16, z: f32, successors: Vec<u16>| DriveSector {
+            node,
+            origin: [0.0, 0.0, z],
+            center: [0.0, 0.0, z],
+            heading: [0.0, 1.0],
+            half_width: 4.0,
+            successors,
+            overall: speed.clone(),
+            models: BTreeMap::new(),
+        };
+        let profile = DriveProfile {
+            version: PROFILE_VERSION,
+            track: 3,
+            matches: 1,
+            sectors: vec![
+                sector(1, 0.0, vec![2]),
+                sector(2, 50.0, vec![3]),
+                sector(3, 100.0, vec![]),
+            ],
+        };
+        let mut drive = StandinDrive::new(&profile, "Musclecar_01", 0, 1024).unwrap();
+        drive.speed = 45.0;
+        let mut nodes = std::collections::HashSet::new();
+        nodes.insert(drive.sector_node());
+        for _ in 0..60 {
+            drive.advance(0.233);
+            nodes.insert(drive.sector_node());
+        }
+        assert_eq!(nodes.len(), 3, "the stand-in crossed both nodes");
+        assert_eq!(drive.sector_node(), 3);
+    }
+
+    #[test]
+    fn a_dead_end_node_continues_to_the_nearest_node_ahead() {
+        let profile = DriveProfile {
+            version: PROFILE_VERSION,
+            track: 9,
+            matches: 1,
+            sectors: vec![
+                DriveSector {
+                    node: 1,
+                    origin: [0.0, 0.0, 0.0],
+                    center: [0.0, 0.0, 0.0],
+                    heading: [0.0, 1.0],
+                    half_width: 7.0,
+                    successors: vec![2],
+                    overall: SpeedProfile::default(),
+                    models: BTreeMap::new(),
+                },
+                DriveSector {
+                    node: 2,
+                    origin: [0.0, 0.0, 50.0],
+                    center: [0.0, 0.0, 50.0],
+                    heading: [0.0, 1.0],
+                    half_width: 7.0,
+                    successors: vec![],
+                    overall: SpeedProfile::default(),
+                    models: BTreeMap::new(),
+                },
+                DriveSector {
+                    node: 3,
+                    origin: [0.0, 0.0, 90.0],
+                    center: [2.0, 0.0, 90.0],
+                    heading: [0.0, 1.0],
+                    half_width: 7.0,
+                    successors: vec![1],
+                    overall: SpeedProfile::default(),
+                    models: BTreeMap::new(),
+                },
+            ],
+        };
+        let index: HashMap<u16, usize> = profile
+            .sectors
+            .iter()
+            .enumerate()
+            .map(|(i, sector)| (sector.node, i))
+            .collect();
+        assert_eq!(choose_next(&profile, &index, 1, 0), Some(2));
+        assert_ne!(choose_next(&profile, &index, 0, 0), Some(0));
+    }
+
+    #[test]
     fn the_model_speed_changes_the_car_speed() {
-        let map = loop_map();
+        // A large loop's corners do not cap speed in this short run, so the
+        // recorded per-model target is what separates the two cars.
+        let map = loop_map_at(4000.0);
         let replays = [
             replay_with_speed("Supercar_01", 40.0),
             replay_with_speed("Musclecar_01", 20.0),
@@ -974,7 +1191,7 @@ mod tests {
             slow.advance(0.05);
         }
         assert!(
-            fast.speed() > slow.speed() * 1.2,
+            fast.speed() > slow.speed() * 1.5,
             "{} vs {}",
             fast.speed(),
             slow.speed()

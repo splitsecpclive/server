@@ -1715,7 +1715,6 @@ fn seat_warmer_configs() -> Vec<crate::matchmaking::SeatWarmerSettings> {
         .unwrap_or(Duration::from_secs(4));
     let mut configs = Vec::with_capacity(modes.len());
     for &mode in &modes {
-        let default_track = if mode == 7 { 11 } else { 4 };
         let track = match track_value.as_deref() {
             Some(value) => value
                 .parse::<u8>()
@@ -1731,13 +1730,13 @@ fn seat_warmer_configs() -> Vec<crate::matchmaking::SeatWarmerSettings> {
                     log_warn!("SPLITSECPC_SEAT_WARMER_TRACK={value:?} is not a valid track for mode {mode}; choosing automatically");
                     None
                 }),
-            // Unset: prefer tracks without road-map data, falling back to the
-            // mode's default once every track has data.
+            // Unset: pick the mode track with the fewest folded road-map
+            // matches, re-checked on idle lobbies so it follows arriving data.
             None => None,
         };
         log_info!(
             "Seat warmer: pre-hosted public lobby enabled for mode {mode} (track {}, difficulty {difficulty}, grace {} s)",
-            track.map_or_else(|| format!("auto (preferring maps without track data; fallback {default_track})"), |track| track.to_string()),
+            track.map_or_else(|| "auto (least road-map data per mode; rotates on change)".to_string(), |track| track.to_string()),
             grace.as_secs()
         );
         configs.push(crate::matchmaking::SeatWarmerSettings {

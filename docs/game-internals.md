@@ -214,10 +214,13 @@ functions above.
    or an expired wait lets a fresh pre-hosted lobby be armed for that mode,
    but only when no real public lobby of that mode is open; a failed
    creation retries after 5 s. By default one seat warmer runs per game
-   mode (race, elimination, survival); with no fixed track each chooses the
-   first track of its mode with no built road map (`road_maps`) yet and not
-   already hosted by another seat warmer (race/elimination 0-10, survival
-   11-14; fallback 4 or 11). Changing a player's car in the lobby needs no
+   mode (race, elimination, survival); with no fixed track each picks the
+   track of its mode with the fewest folded non-skipped road matches
+   (preferring one not already hosted by another seat warmer; race and
+   elimination 0-10, survival 11-14), and idle pre-hosted lobbies re-check
+   every 5 s and rotate when another track needs road-map data more, without
+   restarting the server or touching a lobby with a real guest. Changing a
+   player's car in the lobby needs no
    stand-in rename or player-setup rebuild: the static published name and
    slot handles stay, and only class-25 dataset 2 is resent (the mirrored
    host car, or the re-picked AI driver's car with `SPLITSECPC_STANDIN_AI=1`

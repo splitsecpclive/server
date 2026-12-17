@@ -122,8 +122,9 @@ Environment:
                        all (default: race, elimination and survival), or
                        one of race, elimination, survival
   SPLITSECPC_SEAT_WARMER_TRACK
-                       fixed track id 0-14; unset prefers a track with no
-                       built road map yet (fallback 4, or 11 for survival)
+                       fixed track id 0-14; unset picks the track of each
+                       mode with the fewest folded road-map matches and
+                       rotates idle seat warmers as new map data arrives
   SPLITSECPC_SEAT_WARMER_DIFFICULTY
                        AI difficulty 0-2 (default 1)
   SPLITSECPC_SEAT_WARMER_GRACE_SECS
