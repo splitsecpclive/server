@@ -747,38 +747,41 @@ listing), it must, per real station:
   runs setup on the live session — the owner's bundle re-send
   on the host's peer-state-6 create retries (see
   `maybe_send_own_setup`) guards the gather there. With
-  `SPLITSECPC_STANDIN_AI=1` (experiment, 2026-12-12) the
-  stand-in instead clears the slot's human byte
-  (`mIsHumanPlayer`, the last byte of its class-26 dataset) from
-  the peer-state-3 refresh onward — the update a host relays
-  when a player quits and the slot is remapped onto an AI
-  driver, `mStartedAsHuman` staying set — and skips the parked
-  updates. (Merely staying silent in the session at race load,
-  without stepping to peer state 2, was also tried: the slot
-  stayed human and parked either way, and the next rematch
-  looped at the host's gather.)
-  Clearing it only at peer state 7 left the host's slot
-  copy human (default livery, parked at the grid), so the flip
-  precedes the host's slot population: a genuine AI slot there
-  is deleted on the host and recreated with the picked AI
-  driver's own car, name and number (`src/aidrivers.rs`; the
-  pick re-rolls with the players' car ratings, and the stand-in
-  logs its prediction from the room-state seed, difficulty and
-  the latest captured car models). Whether the host then
-  replaces the slot that way (vs. keeping a flipped human slot)
-  is being verified live. Its name is a static surname from
+  `SPLITSECPC_STANDIN_AI=1` (experiment, off by default) the
+  stand-in instead publishes the per-race picked AI driver's own car
+  under its static pool surname. The pick is recomputed from the
+  room's seed and difficulty (preferring the room host's session,
+  otherwise whichever peer has them) and the latest captured car
+  model of **every** peer - not only the host's - so any
+  participant's car change re-rolls it, and the new class-25 dataset
+  2 is sent to every established peer session, frozen at peer state
+  7. The predicted driver's surname is logged only. Handing the slot
+  itself to the host's AI was tried by clearing the slot's human byte
+  (`mIsHumanPlayer`, the last byte of its class-26 dataset) from the
+  peer-state-3 refresh onward and again at peer state 7 - the update
+  a host relays when a player quits and the slot is remapped onto an
+  AI driver, `mStartedAsHuman` staying set. The host ignored the
+  flips because it latches `mStartedAsHumanPlayer` when it copies the
+  slot (default livery human car, parked at the grid), while a real
+  guest applied the cleared byte and aborted 8 -> 12 at load in
+  combined lobbies; the flips were removed on 2026-12-13 (lobbies
+  3-10). Merely staying silent in the session at race load was also
+  tried: the slot stayed human and parked, and the next rematch looped
+  at the host's gather. The stand-in's slot therefore stays human and
+  parked; it does not race yet.
+  Its name is a static surname from
   the full AI pool (pool order, one per stand-in,
   `aidrivers::pool_driver_name`), published by the server
-  everywhere at once — pool display name (participant lists,
+  everywhere at once - pool display name (participant lists,
   join notifications, the host's "player left" toast, cached
-  at join), player data and slot — so lobby list, records and
+  at join), player data and slot - so lobby list, records and
   toast cannot desync (two server names for one stand-in,
   account vs. per-race picked, desynced exactly there; the
   literal `AI` tried in between was synced but nameless).
   Seed, difficulty and car model are captured from the host's
   join-time creates (room-state stamp at create-stream
   offset 0) only to predict the pick for the car; the
-  predicted surname itself is logged, not published — the
+  predicted surname itself is logged, not published - the
   published car is the picked driver's, under the stand-in's
   static surname.
   Its published vehicle data is the picked driver's own car
@@ -786,8 +789,8 @@ listing), it must, per real station:
   table models are 11 chars), recomputed whenever a car
   change re-rolls the pick, so host mirroring cannot override
   the AI selection in this mode. Its racing number byte is
-  always 99 — not 255, which plates as 55 (mod 100) on the
-  car and reads as −1 in signed fields;
+  always 99 - not 255, which plates as 55 (mod 100) on the
+  car and reads as -1 in signed fields;
 - accept migrated AI updaters (`0x08` answers, counter = the created
   object's handle index) — sending parked updates for them is
   acceptable to the other games (**Likely**, not yet tried).

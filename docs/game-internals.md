@@ -219,8 +219,10 @@ functions above.
    11-14; fallback 4 or 11). Changing a player's car in the lobby needs no
    stand-in rename or player-setup rebuild: the static published name and
    slot handles stay, and only class-25 dataset 2 is resent (the mirrored
-   host car, or the re-picked AI driver's car with `SPLITSECPC_STANDIN_AI=1`),
-   frozen at peer state 7. A long-running ThinkPad game
+   host car, or the re-picked AI driver's car with `SPLITSECPC_STANDIN_AI=1`
+   from the pick over every peer's latest car model and room-wide seed and
+   difficulty, sent to every established peer session), frozen at peer
+   state 7. A long-running ThinkPad game
    that was stuck in quickmatch earlier stalled for 35 s/20 s instead; a
    fresh game launch completed the whole exchange in under a second. The
    wire layouts and the reliable-retransmission fix are in

@@ -787,15 +787,16 @@ pub struct FakeStation {
     /// create): the lobby host. Toward it we are the joiner;
     /// toward anyone else we may have to act established.
     room_host_pid: Option<u32>,
-    /// `SPLITSECPC_STANDIN_AI=1`: clear our slot's human byte from
-    /// the peer-state-3 refresh onward (and again at peer state 7)
-    /// so the host remaps the slot onto an AI driver — as it does
-    /// for a player who quits mid-race — instead of leaving our
-    /// car parked on the grid with a default livery. The byte
-    /// stays set through the lobby, so the countdown gate (already
-    /// passed by setup) is unaffected. Flipping only at peer
-    /// state 7 was not enough (host copy already human, seen
-    /// 2026-12-12). Experiment, off by default.
+    /// `SPLITSECPC_STANDIN_AI=1` (experiment, off by default): publish
+    /// the per-race picked AI driver's own car under the stand-in's
+    /// static pool display name. Slot flips (clearing the human byte at
+    /// peer state 3 or 7) were tried to make the host drive the slot
+    /// with an AI driver: the host ignores them because it latches
+    /// `mStartedAsHumanPlayer` when it copies the slot, while a real
+    /// guest applies them and aborts 8 -> 12 at load in combined
+    /// lobbies, so those flips were removed. The experiment currently
+    /// only selects the car and skips parked updates toward the room
+    /// host; making the host's AI actually drive the slot is still open.
     ai_slot: bool,
     /// `SPLITSECPC_STANDIN_START_DELAY_SECS`: hold our own-objects
     /// sync toward the room host for this long after the session
@@ -2667,7 +2668,7 @@ impl FakeStation {
             self.send_bundle(pid, &[outcome], now, out);
         }
         if vehicle_changed {
-            self.maybe_send_vehicle_update(pid, now, out);
+            self.maybe_send_vehicle_update(now, out);
         }
         if finalized_now {
             self.send_own_setup(pid, now, out);
@@ -2697,9 +2698,10 @@ impl FakeStation {
         if host_batch {
             self.after_lobby_objects(pid, now, out);
         }
-        // Seed, difficulty and car model may all be known now:
-        // publish the predicted AI name for the lobby list.
-        self.maybe_send_ai_vehicle(pid, now, out);
+        // Seed, difficulty and car model may all be known now, or a
+        // peer's car change may re-roll the pick: publish the picked
+        // car to every peer whose copy differs.
+        self.maybe_send_ai_vehicle(now, out);
     }
 
     /// The host's lobby objects have arrived: a burst of clock packets
@@ -3393,10 +3395,10 @@ impl FakeStation {
 
     /// The picked AI driver this stand-in presents as (`ai_slot`
     /// only): the pick recomputed from the current seed, difficulty
-    /// and peers' car models, at our own PID's index. None until
+    /// and all peers' car models, at our own PID's index. None until
     /// all three inputs are captured.
-    fn ai_driver(&self, pid: u32) -> Option<crate::aidrivers::Driver> {
-        let drivers = self.ai_pick(pid)?;
+    fn ai_driver(&self) -> Option<crate::aidrivers::Driver> {
+        let drivers = self.ai_pick()?;
         let index = (self.pid as usize) % drivers.len();
         drivers.get(index).map(|driver| (*driver).clone())
     }
@@ -3412,7 +3414,7 @@ impl FakeStation {
     /// fallback before a capture.
     fn vehicle_data_stream(&self, pid: u32) -> Vec<u8> {
         if self.ai_slot {
-            if let Some(driver) = self.ai_driver(pid) {
+            if let Some(driver) = self.ai_driver() {
                 let (ds2, segment) = self.resolved_vehicle(pid);
                 let template = ds2.or(segment).unwrap_or_else(|| {
                     let mut stream = vec![2, 0, 0, 0];
@@ -3446,7 +3448,7 @@ impl FakeStation {
     /// synthesized fallback.
     fn vehicle_segment_stream(&self, pid: u32) -> Vec<u8> {
         if self.ai_slot {
-            if let Some(driver) = self.ai_driver(pid) {
+            if let Some(driver) = self.ai_driver() {
                 let (ds2, segment) = self.resolved_vehicle(pid);
                 let template = segment.or(ds2).unwrap_or_else(|| {
                     let mut segment = vec![2, 0, 0, 0];
@@ -3472,26 +3474,31 @@ impl FakeStation {
         segment
     }
 
-    /// The peer's car changed (its class-25 vehicle data arrived
-    /// anew): resend our own dataset 2 at once, if the objects it
-    /// belongs to are already created. Called after every capture.
-    fn maybe_send_vehicle_update(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
-        let vehicle = self.vehicle_data_stream(pid);
-        let block = self.own_block(self.station_of(pid));
-        let message = {
-            let peer = self.peers.get_mut(&pid).expect("peer");
-            if !peer.creates_sent {
-                return;
-            }
-            if peer.vehicle_sent.as_deref() == Some(&vehicle[..]) {
-                return;
-            }
-            log_info!("Stand-in: following PID {pid}'s car change (vehicle data updated)");
-            peer.vehicle_sent = Some(vehicle.clone());
-            let setup = (CLASS_PLAYER_SETUP << 22) | (block << 8) | 1;
-            self.update_message(setup, 2, &vehicle)
-        };
-        self.send_bundle(pid, &[message], now, out);
+    /// A peer's car changed (its class-25 vehicle data arrived anew):
+    /// resend our own dataset 2 to every established peer whose copy
+    /// differs. In the default mode our car mirrors the room host's
+    /// car on every session, so a host change reaches guests too; in
+    /// AI mode the re-picked AI driver's car reaches every session as
+    /// well (the pick is shared, not per recipient).
+    fn maybe_send_vehicle_update(&mut self, now: Instant, out: &mut Vec<Out>) {
+        let targets: Vec<u32> = self.peers.keys().copied().collect();
+        for pid in targets {
+            let vehicle = self.vehicle_data_stream(pid);
+            let message = {
+                let Some(peer) = self.peers.get_mut(&pid) else {
+                    continue;
+                };
+                if !peer.creates_sent || peer.vehicle_sent.as_deref() == Some(&vehicle[..]) {
+                    continue;
+                }
+                log_info!("Stand-in: following PID {pid}'s car change (vehicle data updated)");
+                peer.vehicle_sent = Some(vehicle.clone());
+                let block = self.own_block(self.station_of(pid));
+                let setup = (CLASS_PLAYER_SETUP << 22) | (block << 8) | 1;
+                self.update_message(setup, 2, &vehicle)
+            };
+            self.send_bundle(pid, &[message], now, out);
+        }
     }
 
     /// The owner's race-setup bundle, as a real guest sends it once
@@ -3960,28 +3967,49 @@ impl FakeStation {
                     }
                 };
                 if changed {
-                    self.maybe_send_vehicle_update(pid, now, out);
+                    self.maybe_send_vehicle_update(now, out);
                 }
             }
             _ => {}
         }
-        // A capture above (model, seed or difficulty) may complete
-        // the prediction: publish the lobby name as soon as it does.
-        self.maybe_send_ai_vehicle(pid, now, out);
+        // A capture or any participant's car change above may complete
+        // or re-roll the pick: publish the picked car everywhere it differs.
+        self.maybe_send_ai_vehicle(now, out);
     }
 
-    /// The AI drivers predicted for this lobby's race, from the
-    /// host's room-state seed and difficulty and every peer's
-    /// latest captured car model. The pick bands candidates by
-    /// rating distance from the players' cars, so a car change
-    /// re-rolls it; models are followed until the start window
-    /// (peer state 7), as vehicle mirroring is.
-    fn ai_pick(&self, pid: u32) -> Option<Vec<&'static crate::aidrivers::Driver>> {
-        let peer = self.peers.get(&pid)?;
-        let difficulty = peer.difficulty?;
-        if peer.room_seed == 0 {
-            return None;
+    /// The room's race setup: difficulty (class 24) and seed (class 27)
+    /// are room-wide, so take them from the room host when it has sent
+    /// them and otherwise from whichever peer has.
+    fn room_setup(&self) -> Option<(u8, u32)> {
+        let prefer_host = self.room_host_pid.or(self.host_pid);
+        let ordered = prefer_host
+            .and_then(|host| self.peers.get(&host))
+            .into_iter()
+            .chain(self.peers.values());
+        let mut difficulty = None;
+        let mut seed = 0;
+        for peer in ordered {
+            if difficulty.is_none() {
+                difficulty = peer.difficulty;
+            }
+            if seed == 0 {
+                seed = peer.room_seed;
+            }
+            if difficulty.is_some() && seed != 0 {
+                break;
+            }
         }
+        Some((difficulty?, seed)).filter(|(_, seed)| *seed != 0)
+    }
+
+    /// The AI drivers predicted for this lobby's race, from the room's
+    /// seed and difficulty and **every** peer's latest captured car
+    /// model, not just the host's. The pick bands candidates by rating
+    /// distance from the players' cars, so any participant's car change
+    /// re-rolls it; models are followed until the start window (peer
+    /// state 7), as vehicle mirroring is.
+    fn ai_pick(&self) -> Option<Vec<&'static crate::aidrivers::Driver>> {
+        let (difficulty, seed) = self.room_setup()?;
         let mut cars: Vec<String> = Vec::new();
         for peer in self.peers.values() {
             let model = peer
@@ -4005,7 +4033,7 @@ impl FakeStation {
             return None;
         }
         let references: Vec<&str> = cars.iter().map(String::as_str).collect();
-        crate::aidrivers::pick(&references, difficulty, peer.room_seed)
+        crate::aidrivers::pick(&references, difficulty, seed)
     }
 
     /// Once seed, difficulty and a car model are all known (`ai_slot`
@@ -4022,32 +4050,35 @@ impl FakeStation {
     /// gives consecutive stand-ins consecutive picked drivers (the
     /// host's own assignment, if the slot becomes a genuine AI
     /// slot, is separate).
-    fn maybe_send_ai_vehicle(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+    fn maybe_send_ai_vehicle(&mut self, now: Instant, out: &mut Vec<Out>) {
         if !self.ai_slot {
             return;
         }
-        let Some(driver) = self.ai_driver(pid) else {
+        let Some(driver) = self.ai_driver() else {
             return;
         };
-        let vehicle = self.vehicle_data_stream(pid);
-        let send = {
-            let peer = &self.peers[&pid];
-            peer.creates_sent && peer.vehicle_sent.as_deref() != Some(&vehicle[..])
-        };
-        if !send {
-            return;
+        let targets: Vec<u32> = self.peers.keys().copied().collect();
+        for pid in targets {
+            let vehicle = self.vehicle_data_stream(pid);
+            let send = {
+                let peer = &self.peers[&pid];
+                peer.creates_sent && peer.vehicle_sent.as_deref() != Some(&vehicle[..])
+            };
+            if !send {
+                continue;
+            }
+            log_info!(
+                "Stand-in: publishing picked AI car {} for stand-in {} (to PID {pid}): {} (#{})",
+                model_string(&vehicle).unwrap_or_default(),
+                self.pid,
+                driver.name,
+                driver.number
+            );
+            self.peers.get_mut(&pid).expect("peer").vehicle_sent = Some(vehicle.clone());
+            let setup = self.handle(self.station_of(pid), CLASS_PLAYER_SETUP);
+            let message = self.update_message(setup, 2, &vehicle);
+            self.send_bundle(pid, &[message], now, out);
         }
-        log_info!(
-            "Stand-in: publishing picked AI car {} for stand-in {} (to PID {pid}): {} (#{})",
-            model_string(&vehicle).unwrap_or_default(),
-            self.pid,
-            driver.name,
-            driver.number
-        );
-        self.peers.get_mut(&pid).expect("peer").vehicle_sent = Some(vehicle.clone());
-        let setup = self.handle(self.station_of(pid), CLASS_PLAYER_SETUP);
-        let message = self.update_message(setup, 2, &vehicle);
-        self.send_bundle(pid, &[message], now, out);
     }
 
     /// Hand our slot to the AI: republish our PlayerDOHandles with
@@ -4079,7 +4110,7 @@ impl FakeStation {
         // Which AI drivers this race picks (see `ai_pick`): if the
         // slot became a genuine AI slot, these are its names, cars
         // and liveries.
-        if let Some(drivers) = self.ai_pick(pid) {
+        if let Some(drivers) = self.ai_pick() {
             log_info!(
                 "Stand-in: predicted AI drivers: {}",
                 format_drivers(&drivers)
@@ -5275,8 +5306,8 @@ mod tests {
         assert_eq!(message.len(), 41);
         assert_eq!(u32_at(&message, 36), Some(0x0740_0201));
         assert_eq!(message[40], 1);
-        // The AI handover (`send_ai_slot_flip`) is the same stream
-        // with only the human byte cleared.
+        // Clearing the human byte (`send_ai_slot_flip`) gives
+        // the same stream with only that last byte cleared.
         let ai_stream = fake.slot_stream(
             0x0840_0201,
             1,
@@ -5348,7 +5379,7 @@ mod tests {
         // mirrored dataset on the wire is replaced by the pick's
         // car exactly once.
         let mut out = Vec::new();
-        fake.maybe_send_ai_vehicle(1000, Instant::now(), &mut out);
+        fake.maybe_send_ai_vehicle(Instant::now(), &mut out);
         assert!(out.is_empty());
         {
             let peer = fake.peers.get_mut(&1000).expect("peer");
@@ -5356,13 +5387,13 @@ mod tests {
             peer.creates_sent = true;
             peer.vehicle_sent = Some(mirror);
         }
-        fake.maybe_send_ai_vehicle(1000, Instant::now(), &mut out);
+        fake.maybe_send_ai_vehicle(Instant::now(), &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(
             model_string(fake.peers[&1000].vehicle_sent.as_deref().expect("sent")),
             Some(expected_driver.car.to_string())
         );
-        fake.maybe_send_ai_vehicle(1000, Instant::now(), &mut out);
+        fake.maybe_send_ai_vehicle(Instant::now(), &mut out);
         assert_eq!(out.len(), 1, "unchanged pick does not resend");
     }
 
@@ -5435,14 +5466,79 @@ mod tests {
             peer.room_seed = 330;
             peer.difficulty = Some(0);
         }
-        assert!(fake.ai_pick(1000).is_none());
-        assert!(fake.ai_driver(1000).is_none());
+        assert!(fake.ai_pick().is_none());
+        assert!(fake.ai_driver().is_none());
         let vehicle = fake.vehicle_data_stream(1000);
         assert_eq!(vehicle.len(), 36);
         assert_eq!(model_string(&vehicle).as_deref(), Some("Musclecar_01"));
         let mut out = Vec::new();
-        fake.maybe_send_ai_vehicle(1000, Instant::now(), &mut out);
+        fake.maybe_send_ai_vehicle(Instant::now(), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ai_pick_counts_every_participants_car_and_updates_every_session() {
+        let mut fake = FakeStation::new(1024, "ARMSTRONG");
+        fake.ai_slot = true;
+        fake.want_peer(1000, None, String::new());
+        fake.want_peer(1005, None, String::new());
+        let car = |model: &str| {
+            let mut vehicle = vec![2, 0, 0, 0];
+            vehicle.extend_from_slice(model.as_bytes());
+            vehicle.push(0);
+            vehicle.resize(36, 0);
+            vehicle
+        };
+        for pid in [1000, 1005] {
+            let peer = fake.peers.get_mut(&pid).expect("peer");
+            peer.my_id = 7;
+            peer.creates_sent = true;
+            peer.peer_state = 4;
+        }
+        {
+            let host = fake.peers.get_mut(&1000).expect("host");
+            host.room_seed = 330;
+            host.difficulty = Some(0);
+            host.host_vehicle_ds2 = Some(car("Supercar_07"));
+        }
+        {
+            let guest = fake.peers.get_mut(&1005).expect("guest");
+            // The guest has its own car but no room seed or difficulty:
+            // those are room-wide, taken from the host session.
+            guest.host_vehicle_ds2 = Some(car("Musclecar_01"));
+        }
+        let expected =
+            crate::aidrivers::pick(&["Supercar_07", "Musclecar_01"], 0, 330).expect("pick");
+        let expected_driver = expected[(1024usize) % expected.len()].clone();
+        assert_eq!(fake.ai_driver().as_ref(), Some(&expected_driver));
+        let mut out = Vec::new();
+        fake.maybe_send_ai_vehicle(Instant::now(), &mut out);
+        assert_eq!(out.len(), 2, "published to host and guest sessions");
+        for pid in [1000, 1005] {
+            assert_eq!(
+                model_string(fake.peers[&pid].vehicle_sent.as_deref().unwrap()).as_deref(),
+                Some(expected_driver.car)
+            );
+        }
+        // Any participant's car change re-rolls the pick and reaches every
+        // session, while the stand-in keeps its static published name.
+        let mut update = vec![0x02];
+        update.extend_from_slice(&((CLASS_PLAYER_SETUP << 22) | (1 << 8) | 1).to_le_bytes());
+        update.push(2);
+        update.extend_from_slice(&car("Supercar_09"));
+        out.clear();
+        fake.on_update(1005, &update, Instant::now(), &mut out);
+        assert!(!out.is_empty());
+        let new_pick =
+            crate::aidrivers::pick(&["Supercar_07", "Supercar_09"], 0, 330).expect("pick");
+        let new_driver = new_pick[(1024usize) % new_pick.len()].clone();
+        for pid in [1000, 1005] {
+            assert_eq!(
+                model_string(fake.peers[&pid].vehicle_sent.as_deref().unwrap()).as_deref(),
+                Some(new_driver.car)
+            );
+        }
+        assert_eq!(fake.name, "ARMSTRONG", "the name never changes");
     }
 
     #[test]
