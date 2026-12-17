@@ -16,7 +16,7 @@ use crate::api;
 use crate::crypto::{self, payload_cipher};
 use crate::describe;
 use crate::limits::Buckets;
-use crate::matchmaking::{Matchmaking, NOTIFY_JOIN};
+use crate::matchmaking::{Matchmaking, NOTIFY_JOIN, VIRTUAL_STANDIN_NAME, VIRTUAL_STANDIN_PID};
 use crate::metrics;
 use crate::peer;
 use crate::prudp::ParseError;
@@ -1375,8 +1375,16 @@ impl Server {
             // assumed from Quazal's protocol; 0 for nobody.
             (Service::Secure, PROTOCOL_AUTHENTICATION, 4) => {
                 let name = parameters.string()?;
-                let found = self.config.accounts.by_name(&name).ok()?;
-                let mut found = found.map_or(0, |account| account.pid);
+                let mut found = if self.lobbies().standin_friend_enabled()
+                    && name.eq_ignore_ascii_case(VIRTUAL_STANDIN_NAME)
+                {
+                    VIRTUAL_STANDIN_PID
+                } else if let Some(pid) = self.lobbies().standin_pid_by_name(&name) {
+                    pid
+                } else {
+                    let found = self.config.accounts.by_name(&name).ok()?;
+                    found.map_or(0, |account| account.pid)
+                };
                 if pid.is_some_and(|pid| self.lobbies().hidden_by(pid, found)) {
                     found = 0;
                 }
@@ -1387,28 +1395,72 @@ impl Server {
             // the wording is assumed.
             (Service::Secure, PROTOCOL_ACCOUNTS, 18) => {
                 let other = parameters.u32()?;
-                let online = self.lobbies().stations_of(other).is_some();
+                let online = (other == VIRTUAL_STANDIN_PID
+                    && self.lobbies().standin_friend_enabled())
+                    || self.lobbies().stations_of(other).is_some();
                 let status = if online { "Online" } else { "Offline" };
                 Some(request.success(&Writer::default().string(status).0))
             }
             // Everybody is a friend unless removed, which blocks. From the
             // friends list: ClearRelationship(PID) removes (seen from the
             // game), AddFriend(PID, ..) and AddFriendByName(name, ..) bring
-            // back (the latter assumed).
+            // back (the latter assumed). The virtual Stand-in friend is
+            // never written to the database and stays listed: removing it
+            // dismisses one stand-in from a private lobby the player hosts.
+            // Fake stations are never listed as friends; AddFriend on a
+            // stand-in player row (its Player Options prompt now reads "Add
+            // to Friends") or RemoveFriend on one ejects that exact stand-in
+            // from a private lobby the caller hosts, and never writes a block.
             (Service::Secure, PROTOCOL_FRIENDS, method @ (1 | 2 | 7)) => {
                 let pid = pid?;
                 let other = if method == 2 {
                     let name = parameters.string()?;
-                    let found = self.config.accounts.by_name(&name).ok()?;
-                    found.map(|account| account.pid)
+                    if self.lobbies().standin_friend_enabled()
+                        && name.eq_ignore_ascii_case(VIRTUAL_STANDIN_NAME)
+                    {
+                        Some(VIRTUAL_STANDIN_PID)
+                    } else if let Some(pid) = self.lobbies().standin_pid_by_name(&name) {
+                        Some(pid)
+                    } else {
+                        let found = self.config.accounts.by_name(&name).ok()?;
+                        found.map(|account| account.pid)
+                    }
                 } else {
                     let other = parameters.u32()?;
-                    let found = self.config.accounts.by_pid(other).ok()?;
-                    found.map(|account| account.pid)
+                    if other == VIRTUAL_STANDIN_PID {
+                        self.lobbies()
+                            .standin_friend_enabled()
+                            .then_some(VIRTUAL_STANDIN_PID)
+                    } else if self.lobbies().is_standin_pid(other) {
+                        Some(other)
+                    } else {
+                        let found = self.config.accounts.by_pid(other).ok()?;
+                        found.map(|account| account.pid)
+                    }
                 };
                 if let Some(other) = other.filter(|&other| other != pid) {
                     let blocked = method == 7;
-                    if let Err(error) = self.config.accounts.set_block(pid, other, blocked) {
+                    if other == VIRTUAL_STANDIN_PID {
+                        if blocked {
+                            self.lobbies().remove_virtual_friend(pid);
+                            log_info!(
+                                "Friends: PID {pid} removed the virtual Stand-in friend; kept listed"
+                            );
+                        } else {
+                            log_info!("Friends: PID {pid} added the virtual Stand-in friend (always listed)");
+                        }
+                    } else if self.lobbies().is_standin_pid(other) {
+                        let dismissed = self.lobbies().dismiss_standin(pid, other);
+                        log_info!(
+                            "Friends: PID {pid} {} fake station PID {other}: {}",
+                            if blocked { "removed" } else { "added" },
+                            if dismissed {
+                                "dismissed from hosted private lobby"
+                            } else {
+                                "ignored (not host or not in hosted private lobby)"
+                            }
+                        );
+                    } else if let Err(error) = self.config.accounts.set_block(pid, other, blocked) {
                         log_error!("Friends: storing the block failed: {error}");
                     } else {
                         let verb = if blocked { "blocked" } else { "unblocked" };
@@ -1842,6 +1894,18 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
                 live_source = tunnel.live_hub();
                 matchmaking.race_tunnel = Some(Box::new(tunnel));
             }
+        }
+    }
+    if switched_on("SPLITSECPC_STANDIN_INVITES") {
+        matchmaking.set_standin_invites(true);
+        if matchmaking.standin_friend_enabled() {
+            log_info!(
+                "Virtual friend: Stand-in (PID {VIRTUAL_STANDIN_PID}) accepts private-lobby invites"
+            );
+        } else {
+            log_warn!(
+                "SPLITSECPC_STANDIN_INVITES=1 needs SPLITSECPC_STANDIN_PEER=1 and a race tunnel; the virtual friend is off"
+            );
         }
     }
     // Peering needs the race tunnel (a peer's race traffic is carried by it,
@@ -2524,5 +2588,158 @@ mod tests {
         assert!(secure
             .handle(peer(), &packet(TYPE_DATA, 2, vec![0, 1, 2]), [0; 4])
             .is_empty());
+    }
+
+    #[test]
+    fn the_virtual_standin_friend_is_resolved_and_always_listed() {
+        let mut matchmaking = Matchmaking::default();
+        matchmaking.set_standin_pool(Some(4));
+        matchmaking.set_standin_invites(true);
+        matchmaking.race_tunnel = Some(Box::new(RaceTunnel::new(
+            "127.0.0.1".parse().unwrap(),
+            49100,
+        )));
+        let config = Arc::new(Config {
+            accounts: Arc::new(OneAccount),
+            secure_address: "127.0.0.1".into(),
+            secure_port: 31121,
+            ticket_key: [7; 16],
+            matchmaking: Mutex::new(matchmaking),
+            signed_out: Mutex::default(),
+            closed: Mutex::default(),
+            notifications: false,
+            open_registration: false,
+            capacity: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        let mut server = Server::new(Service::Secure, Arc::clone(&config));
+        let call = |server: &mut Server, protocol, method, parameters: Vec<u8>| {
+            server.call(
+                peer(),
+                Some(1000),
+                &Request {
+                    protocol,
+                    call: 1,
+                    method,
+                    parameters,
+                },
+            )
+        };
+        let success = |response: Vec<u8>| {
+            let mut outer = Reader(&response);
+            let body = outer.buffer().expect("response body").to_vec();
+            let mut body = Reader(&body);
+            assert!(body.u8().is_some(), "protocol");
+            assert_eq!(body.u8(), Some(1), "success");
+            body.u32().expect("call");
+            body.u32().expect("method");
+            body.0.to_vec()
+        };
+        let friends = |server: &mut Server, relationship: u8| {
+            let data = success(
+                call(
+                    server,
+                    PROTOCOL_FRIENDS,
+                    10,
+                    Writer::default().u8(relationship).u8(0).0,
+                )
+                .unwrap(),
+            );
+            let mut r = Reader(&data);
+            let count = r.u32().unwrap();
+            (0..count)
+                .map(|_| {
+                    let pid = r.u32().unwrap();
+                    let name = r.string().unwrap();
+                    let rel = r.u8().unwrap();
+                    r.u32().unwrap();
+                    let status = r.string().unwrap();
+                    (pid, name, rel, status)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let data = success(
+            call(
+                &mut server,
+                PROTOCOL_AUTHENTICATION,
+                4,
+                Writer::default().string("Stand-in").0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(Reader(&data).u32(), Some(VIRTUAL_STANDIN_PID));
+        let data = success(
+            call(
+                &mut server,
+                PROTOCOL_ACCOUNTS,
+                18,
+                Writer::default().u32(VIRTUAL_STANDIN_PID).0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(Reader(&data).string().as_deref(), Some("Online"));
+        assert!(friends(&mut server, 1)
+            .iter()
+            .any(|(pid, name, rel, status)| *pid == VIRTUAL_STANDIN_PID
+                && name == VIRTUAL_STANDIN_NAME
+                && *rel == 1
+                && status == "Online"));
+        assert!(!friends(&mut server, 2)
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+
+        // Remove Friend (0x14/7) still answers with the game's error reply,
+        // but the virtual friend stays listed and no block is stored.
+        let removed = call(
+            &mut server,
+            PROTOCOL_FRIENDS,
+            7,
+            Writer::default().u32(VIRTUAL_STANDIN_PID).0,
+        )
+        .unwrap();
+        assert_eq!(removed, {
+            let request = Request {
+                protocol: PROTOCOL_FRIENDS,
+                call: 1,
+                method: 7,
+                parameters: Vec::new(),
+            };
+            request.error(ERROR_NOT_IMPLEMENTED)
+        });
+        assert!(friends(&mut server, 1)
+            .iter()
+            .any(|(pid, name, rel, status)| *pid == VIRTUAL_STANDIN_PID
+                && name == VIRTUAL_STANDIN_NAME
+                && *rel == 1
+                && status == "Online"));
+        assert!(!config
+            .accounts
+            .blocks()
+            .unwrap()
+            .iter()
+            .any(|&(pid, other)| pid == 1000 && other == VIRTUAL_STANDIN_PID));
+
+        // Add Friend By Name (0x14/2) also leaves it listed and unblocked.
+        call(
+            &mut server,
+            PROTOCOL_FRIENDS,
+            2,
+            Writer::default().string("Stand-in").0,
+        )
+        .unwrap();
+        assert!(friends(&mut server, 1)
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+        let accepted = success(
+            call(
+                &mut server,
+                PROTOCOL_FRIENDS,
+                3,
+                Writer::default().u32(VIRTUAL_STANDIN_PID).0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(accepted, [1]);
     }
 }

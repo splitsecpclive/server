@@ -133,6 +133,18 @@ host's slot/gather lifecycle messages required by the race protocol.
   new table is optional to old servers/tunnels; `FakeStation`'s new fields are
   not in its saved binary, so a server restored mid-race falls back to
   host-follow until the next setup message supplies the track.
+- Private-lobby invitations: `SPLITSECPC_STANDIN_INVITES=1` (needs
+  `SPLITSECPC_STANDIN_PEER=1` and a race tunnel) exposes the virtual
+  `Stand-in` friends-list entry (sentinel PID `0x00FFFFFE`, never an account);
+  inviting it into a private lobby auto-adds one pooled stand-in per invite.
+  It uses the same station, recorded-profile/host-follow driving and rematch
+  path described here; with `SPLITSECPC_STANDIN_AI` off it still parks and
+  quits the race at load. Fake stations are never listed as friends.
+  Removing the virtual friend leaves it listed and, when the private lobby's
+  host does it, ejects one stand-in from that lobby. Lobby player-list
+  "Add to Friends" on a stand-in resolves its published surname to its PID
+  and ejects that exact stand-in when the caller hosts the private lobby
+  (otherwise ignored; fake stations are never friends).
 
 ## Limitations and next validation steps
 

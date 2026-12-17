@@ -239,6 +239,16 @@ pub struct Matchmaking {
     standin_delay: Duration,
     /// Lobby ID to when its delayed stand-in top-up falls due.
     standin_due: HashMap<u32, Instant>,
+    /// Virtual "Stand-in" friend (`SPLITSECPC_STANDIN_INVITES=1`): shown in
+    /// friends lists and accepts private-lobby invites by adding one
+    /// stand-in from the pool per invite. Read from the environment at
+    /// startup, not saved.
+    standin_invites: bool,
+    /// Stand-ins invited through the virtual friend, and which player
+    /// invited them, so removing the friend removes the stand-ins that
+    /// player added. Transient; restored stand-ins fall back to their
+    /// lobby's owner.
+    standin_added_by: HashMap<u32, u32>,
     /// The player whose join is being handled right now: a stand-in the
     /// join displaces is not announced to them, since they never saw it
     /// (the game dereferenced a missing player on that leave notice and
@@ -404,6 +414,13 @@ pub struct StateSnapshot {
 /// A PID no real account reaches in practice. The accounts sequence starts at
 /// 1000 and would need millions of registrations to get here.
 const STANDIN_PID: u32 = 0x00FF_FFFF;
+/// The virtual "Stand-in" entry's PID: no account and no station uses it.
+/// Distinct from `STANDIN_PID` (the older lobby-only stand-in listing) and
+/// from peering's synthetic PIDs (`0x2000_0000...`).
+pub(crate) const VIRTUAL_STANDIN_PID: u32 = 0x00FF_FFFE;
+/// The virtual friend entry's name. Reserved by `accounts::valid_name`, so
+/// no player can register it.
+pub(crate) const VIRTUAL_STANDIN_NAME: &str = "Stand-in";
 
 /// `base` for the first of a series, `base 2`, `base 3`, ... after that
 /// (capped at the game's 16-character name limit).
@@ -474,6 +491,20 @@ impl Matchmaking {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(12),
         );
+    }
+
+    /// Configures the virtual "Stand-in" friend and its private-lobby
+    /// invites (`SPLITSECPC_STANDIN_INVITES=1`). It needs real stand-in
+    /// stations (`SPLITSECPC_STANDIN_PEER=1`) and a race tunnel; otherwise
+    /// the friend stays hidden and invites are refused.
+    pub fn set_standin_invites(&mut self, enabled: bool) {
+        self.standin_invites = enabled;
+    }
+
+    /// Whether the virtual "Stand-in" friend is exposed and accepts
+    /// private-lobby invites.
+    pub fn standin_friend_enabled(&self) -> bool {
+        self.standin_invites && self.standin_peer && self.race_tunnel.is_some()
     }
 
     /// Whether `pid` is an active seat-warmer host station.
@@ -1551,6 +1582,13 @@ impl Matchmaking {
 
     /// AcceptFriendship.
     pub fn accept_friend(&mut self, pid: u32, other: u32) -> bool {
+        if other == VIRTUAL_STANDIN_PID && self.standin_friend_enabled() {
+            return pid != other;
+        }
+        // Fake stations are not players and never become friends.
+        if self.is_standin(other) {
+            return false;
+        }
         let known = pid != other && self.names.contains_key(&other);
         if known {
             self.friendships.insert((pid, other));
@@ -1585,36 +1623,128 @@ impl Matchmaking {
         });
     }
 
-    /// The friends list: everybody else who is signed in and not blocked. Asked for
-    /// pending requests (type 2), those already accepted are left out, as the
-    /// game accepts whatever it is given there. The layout
+    /// The station PID of an active fake station (pool stand-in or seat
+    /// warmer) published under `name`, matched case-insensitively. Used by
+    /// GetPID so the game knows a stand-in's PID from its lobby player row
+    /// (its account name is `Stand-in N`, not the published AI surname).
+    pub fn standin_pid_by_name(&self, name: &str) -> Option<u32> {
+        self.names.iter().find_map(|(&pid, display)| {
+            (self.is_standin(pid) && display.eq_ignore_ascii_case(name)).then_some(pid)
+        })
+    }
+
+    /// Whether `pid` is a fake station.
+    pub(crate) fn is_standin_pid(&self, pid: u32) -> bool {
+        self.is_standin(pid)
+    }
+
+    /// The game's "Add to Friends" on a stand-in player row (now that fake
+    /// stations are not listed as friends) or Remove Friend on one: when
+    /// `host` hosts the private lobby holding that exact stand-in, eject
+    /// just that stand-in. Non-hosts and public lobbies change nothing, and
+    /// fake stations are never written to friends or `blocks`.
+    pub fn dismiss_standin(&mut self, host: u32, pid: u32) -> bool {
+        let Some((id, standin)) = self.gatherings.iter().find_map(|(&id, gathering)| {
+            if gathering.is_public() != Some(false)
+                || gathering.owner != host
+                || !gathering.participants.contains(&pid)
+            {
+                return None;
+            }
+            self.standins
+                .iter()
+                .find(|standin| standin.pid == pid)
+                .cloned()
+                .map(|standin| (id, standin))
+        }) else {
+            return false;
+        };
+        log_info!(
+            "Private lobby {id}: host PID {host} dismissed stand-in {} (PID {pid})",
+            standin.name
+        );
+        self.remove_one_standin(id, &standin, true);
+        self.refresh_standin(id);
+        true
+    }
+
+    /// Remove Friend on the virtual "Stand-in" friend is a host action: if
+    /// `pid` hosts a private lobby, it ejects that lobby's most recently
+    /// added stand-in (one per call). A guest's removal changes no lobby.
+    /// The virtual friend itself stays listed (it is not an account and no
+    /// database block is stored).
+    pub fn remove_virtual_friend(&mut self, pid: u32) {
+        let Some((id, standin)) = self.gatherings.iter().find_map(|(&id, gathering)| {
+            if gathering.is_public() != Some(false) || gathering.owner != pid {
+                return None;
+            }
+            gathering
+                .participants
+                .iter()
+                .rev()
+                .find_map(|participant| {
+                    self.standins
+                        .iter()
+                        .find(|standin| standin.pid == *participant)
+                        .cloned()
+                })
+                .map(|standin| (id, standin))
+        }) else {
+            return;
+        };
+        log_info!(
+            "Private lobby {id}: PID {pid} removed the Stand-in friend; removing {} (PID {})",
+            standin.name,
+            standin.pid
+        );
+        self.remove_one_standin(id, &standin, true);
+        self.refresh_standin(id);
+    }
+
+    /// The friends list: everybody else who is signed in and not blocked.
+    /// Asked for pending requests (type 2), those already accepted are left
+    /// out, as the game accepts whatever it is given there. Fake stations
+    /// (pool stand-ins and seat warmers) are never listed. The layout
     /// (PID, name, relationship, details, status) is that of
     /// <https://github.com/michal-kapala/acb-rdv> (MIT) and unverified here.
+    /// The virtual "Stand-in" friend is appended as an established friend
+    /// while that feature is enabled.
     pub fn friends_of(&self, pid: u32, relationship: u8) -> Vec<u8> {
         let mut others: Vec<(u32, &String)> = self
             .stations
             .keys()
             .filter(|&&other| {
                 other != pid
+                    && !self.is_standin(other)
                     && !self.blocked(pid, other)
                     && (relationship != 2 || !self.friendships.contains(&(pid, other)))
             })
             .filter_map(|&other| Some((other, self.names.get(&other)?)))
             .collect();
         others.sort_unstable();
-        others
-            .iter()
-            .fold(
-                Writer::default().u32(others.len() as u32),
-                |w, &(other, name)| {
-                    w.u32(other)
-                        .string(name)
-                        .u8(relationship)
-                        .u32(0)
-                        .string("Online")
-                },
-            )
-            .0
+        let virtual_friend = self.standin_friend_enabled()
+            && pid != VIRTUAL_STANDIN_PID
+            && relationship != 2
+            && !self.blocked(pid, VIRTUAL_STANDIN_PID);
+        let count = others.len() + usize::from(virtual_friend);
+        let mut w = Writer::default().u32(count as u32);
+        for &(other, name) in &others {
+            w = w
+                .u32(other)
+                .string(name)
+                .u8(relationship)
+                .u32(0)
+                .string("Online");
+        }
+        if virtual_friend {
+            w = w
+                .u32(VIRTUAL_STANDIN_PID)
+                .string(VIRTUAL_STANDIN_NAME)
+                .u8(relationship)
+                .u32(0)
+                .string("Online");
+        }
+        w.0
     }
 
     /// Where others can reach a player, if they are connected.
@@ -1651,6 +1781,14 @@ impl Matchmaking {
                 }
             }
         }
+        if let Some(owner) = self.gatherings.get(&id).map(|gathering| gathering.owner) {
+            if !self.is_seat_warmer(owner) {
+                // Take the stand-ins out while the gathering still lists
+                // them: dropping it first left their stations, names and
+                // sessions behind.
+                self.remove_standin(id, false);
+            }
+        }
         let Some(gathering) = self.gatherings.remove(&id) else {
             return;
         };
@@ -1663,8 +1801,6 @@ impl Matchmaking {
         }
         if self.is_seat_warmer(gathering.owner) {
             self.cleanup_seat_warmer(gathering.owner);
-        } else {
-            self.remove_standin(id, false);
         }
     }
 
@@ -1860,6 +1996,101 @@ impl Matchmaking {
         left
     }
 
+    /// Auto-accepts an invitation to the virtual "Stand-in" friend: adds
+    /// one free (or newly allocated) pool stand-in to a private lobby.
+    /// Public lobbies are out of scope and keep their normal top-up rules.
+    fn invite_standin(&mut self, pid: u32, id: u32, _message: &str) -> bool {
+        if !self.standin_friend_enabled() {
+            return false;
+        }
+        let Some(gathering) = self.gatherings.get(&id) else {
+            return false;
+        };
+        if gathering.kind != "ATVGameSession"
+            || gathering.is_public() != Some(false)
+            || self.is_seat_warmer(gathering.owner)
+        {
+            return false;
+        }
+        let (owner, host, max) = (gathering.owner, gathering.host, gathering.max);
+        if self.tunnelled.contains_key(&owner) {
+            log_warn!(
+                "Private lobby {id}: PID {pid} invited the Stand-in friend, but a tunnelled host cannot be joined"
+            );
+            return false;
+        }
+        if max != 0 && gathering.participants.len() >= usize::from(max) {
+            log_warn!(
+                "Private lobby {id}: PID {pid} invited the Stand-in friend, but the lobby is full"
+            );
+            return false;
+        }
+        let seat_pids: Vec<u32> = self.seat_warmers.values().map(|seat| seat.pid).collect();
+        let in_use: HashSet<u32> = self
+            .gatherings
+            .values()
+            .flat_map(|gathering| gathering.participants.iter().copied())
+            .collect();
+        let free = self
+            .standins
+            .iter()
+            .find(|standin| !seat_pids.contains(&standin.pid) && !in_use.contains(&standin.pid))
+            .cloned();
+        let Some(standin) = free.or_else(|| {
+            let allocated = self.alloc_standin();
+            if allocated.is_none() {
+                log_warn!(
+                    "Private lobby {id}: PID {pid} invited the Stand-in friend, but the stand-in pool is empty or at its cap"
+                );
+            }
+            allocated
+        }) else {
+            return false;
+        };
+        let real: Vec<u32> = self
+            .gatherings
+            .get(&id)
+            .map(|gathering| {
+                gathering
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|&p| !self.is_standin(p) && !is_peer_pid(p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(gathering) = self.gatherings.get_mut(&id) else {
+            return false;
+        };
+        gathering.participants.push(standin.pid);
+        if !is_peer_pid(host) {
+            if let Some(urls) = self.stations.get(&host).cloned() {
+                self.stations.insert(standin.pid, urls);
+            }
+        }
+        self.names.insert(standin.pid, standin.name.clone());
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.forget_standin(standin.pid);
+        }
+        for other in real {
+            self.notify(
+                other,
+                standin.pid,
+                NOTIFY_JOIN,
+                [id, standin.pid],
+                &standin.name,
+            );
+        }
+        self.standin_added_by.insert(standin.pid, pid);
+        log_info!(
+            "Private lobby {id}: PID {pid} invited the Stand-in friend; added {} (PID {})",
+            standin.name,
+            standin.pid
+        );
+        self.refresh_standin(id);
+        true
+    }
+
     /// Adds or removes stand-ins so a public lobby reaches the three
     /// participants the game's automatic countdown wants: two beside a
     /// solo host, one beside two real players. A solo host can start a
@@ -1924,6 +2155,11 @@ impl Matchmaking {
             // slots. Never beyond its slot count.
             let desired = if gathering.is_public() == Some(true) && (1..3).contains(&real.len()) {
                 (3 - real.len()).min(slots.saturating_sub(real.len()))
+            } else if gathering.is_public() == Some(false) {
+                // Stand-ins invited through the virtual friend stay in a
+                // private lobby until a real player displaces them or the
+                // inviter removes the friend.
+                present.len()
             } else {
                 0
             };
@@ -2100,6 +2336,7 @@ impl Matchmaking {
             }
         }
         if removed {
+            self.standin_added_by.remove(&standin.pid);
             log_info!(
                 "Lobby {id}: removed the stand-in {} (PID {})",
                 standin.name,
@@ -2441,6 +2678,12 @@ impl Matchmaking {
                 let mut sent = allowed;
                 if allowed && message.len() <= 256 {
                     for guest in guests {
+                        if guest == VIRTUAL_STANDIN_PID {
+                            // The virtual friend accepts for itself: one
+                            // stand-in per invitation, into a private lobby.
+                            sent &= self.invite_standin(pid, id, &message);
+                            continue;
+                        }
                         sent &= !self.blocked(pid, guest);
                         self.invitations
                             .retain(|i| (i.gathering, i.guest) != (id, guest));
@@ -2767,6 +3010,7 @@ mod tests {
         configs: Vec<(u32, SeatWarmerConfig)>,
         retired: Vec<u32>,
         forgotten: Vec<u32>,
+        paired: Vec<Vec<u32>>,
         peers: HashSet<u32>,
     }
 
@@ -2831,7 +3075,9 @@ mod tests {
         fn forget_standin(&mut self, pid: u32) {
             self.state.lock().unwrap().forgotten.push(pid);
         }
-        fn set_standin_peers(&mut self, _present: &[u32]) {}
+        fn set_standin_peers(&mut self, present: &[u32]) {
+            self.state.lock().unwrap().paired.push(present.to_vec());
+        }
         fn ports(&self) -> Option<usize> {
             Some(self.state.lock().unwrap().peers.len())
         }
@@ -3987,5 +4233,348 @@ mod tests {
 
         lobby.refresh_standin(1);
         assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+    }
+
+    fn parse_friends(data: &[u8]) -> Vec<(u32, String, u8, u32, String)> {
+        let mut r = Reader(data);
+        let count = r.u32().expect("count");
+        (0..count)
+            .map(|_| {
+                (
+                    r.u32().expect("pid"),
+                    r.string().expect("name"),
+                    r.u8().expect("relationship"),
+                    r.u32().expect("details"),
+                    r.string().expect("status"),
+                )
+            })
+            .collect()
+    }
+
+    fn invite_standin_call(lobby: &mut Matchmaking, from: u32, id: u32) -> Option<Vec<u8>> {
+        let invite = Writer::default()
+            .u32(id)
+            .u32(1)
+            .u32(VIRTUAL_STANDIN_PID)
+            .string("hi")
+            .0;
+        lobby.call(from, 5, &invite).and_then(|result| result.ok())
+    }
+
+    fn invites_standin_lobby() -> (
+        Matchmaking,
+        Arc<RecordingAccounts>,
+        Arc<std::sync::Mutex<RecordedTunnel>>,
+    ) {
+        let accounts = Arc::new(RecordingAccounts::default());
+        let (tunnel, state) = RecordingTunnel::new();
+        let mut lobby = Matchmaking {
+            accounts: Some(Arc::clone(&accounts) as Arc<dyn crate::accounts::Accounts>),
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Default::default()
+        };
+        lobby.set_standin_pool(Some(8));
+        lobby.set_standin_invites(true);
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.set_name(1000, "HOST".into());
+        lobby.register_stations(1001, vec!["prudp:/address=10.0.0.2;port=2".into()]);
+        lobby.set_name(1001, "GUEST".into());
+        lobby.gatherings.insert(1, gathering(1, 0, 2, &[1000]));
+        (lobby, accounts, state)
+    }
+
+    #[test]
+    fn the_virtual_standin_friend_is_listed_and_kept_when_removed() {
+        let (mut lobby, _accounts, _state) = invites_standin_lobby();
+        let listed = parse_friends(&lobby.friends_of(1000, 1));
+        assert!(
+            listed
+                .iter()
+                .any(|(pid, name, relationship, details, status)| {
+                    *pid == VIRTUAL_STANDIN_PID
+                        && name == VIRTUAL_STANDIN_NAME
+                        && *relationship == 1
+                        && *details == 0
+                        && status == "Online"
+                }),
+            "stand-in friend entry in {listed:?}"
+        );
+        assert!(!parse_friends(&lobby.friends_of(1000, 2))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+        assert!(lobby.accept_friend(1000, VIRTUAL_STANDIN_PID));
+
+        // Removing the friend only dismisses its lobby stand-ins; the
+        // virtual entry stays listed for every player.
+        lobby.remove_virtual_friend(1000);
+        assert!(parse_friends(&lobby.friends_of(1000, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+        assert!(parse_friends(&lobby.friends_of(1001, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+
+        // The feature stays off without the opt-in.
+        lobby.set_standin_invites(false);
+        assert!(!parse_friends(&lobby.friends_of(1000, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+    }
+
+    #[test]
+    fn fake_stations_are_never_listed_as_friends() {
+        let (mut lobby, _accounts, _state) = invites_standin_lobby();
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        let listed = parse_friends(&lobby.friends_of(1000, 1));
+        assert!(
+            listed
+                .iter()
+                .all(|(pid, name, ..)| *pid != 6000 && name != "ARMSTRONG"),
+            "fake station in friends list: {listed:?}"
+        );
+        assert!(parse_friends(&lobby.friends_of(1001, 1))
+            .iter()
+            .all(|(pid, name, ..)| *pid != 6000 && name != "ARMSTRONG"));
+        assert!(parse_friends(&lobby.friends_of(1000, 2))
+            .iter()
+            .all(|(pid, name, ..)| *pid != 6000 && name != "ARMSTRONG"));
+        assert!(!lobby.accept_friend(1000, 6000));
+        assert!(lobby.friendships.is_empty());
+    }
+
+    #[test]
+    fn standin_display_names_resolve_to_their_station_pids() {
+        let (mut lobby, _accounts, _state) = invites_standin_lobby();
+        assert_eq!(lobby.standin_pid_by_name("ARMSTRONG"), None);
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.standin_pid_by_name("ARMSTRONG"), Some(6000));
+        assert_eq!(lobby.standin_pid_by_name("armstrong"), Some(6000));
+        assert_eq!(lobby.standin_pid_by_name("SMITH"), Some(6001));
+        assert_eq!(lobby.standin_pid_by_name("HOST"), None);
+        assert_eq!(lobby.standin_pid_by_name("Stand-in"), None);
+    }
+
+    #[test]
+    fn adding_a_lobby_standin_as_a_friend_ejects_that_exact_standin_only_for_the_host() {
+        let (mut lobby, _accounts, _state) = invites_standin_lobby();
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.join(1001, 1, ""), Ok(()));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 6001, 1001]);
+        lobby.take_notices();
+
+        // The host can pick either stand-in by its published name and eject
+        // just that one.
+        let first = lobby.standin_pid_by_name("SMITH").unwrap();
+        assert_eq!(first, 6001);
+        assert!(!lobby.dismiss_standin(1001, first));
+        assert!(lobby.gatherings[&1].participants.contains(&6001));
+        assert!(lobby.dismiss_standin(1000, first));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 1001]);
+        assert!(lobby.stations.contains_key(&6000));
+        assert!(!lobby.stations.contains_key(&6001));
+        assert!(lobby.take_notices().iter().any(|notice| notice.to == 1000
+            && notice.kind == NOTIFY_LEAVE
+            && notice.source == 6001));
+
+        // The other stand-in stays until picked too; the virtual friend
+        // stays listed and no block is recorded.
+        assert!(parse_friends(&lobby.friends_of(1000, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+        assert!(lobby.blocks.is_empty());
+        let second = lobby.standin_pid_by_name("ARMSTRONG").unwrap();
+        assert_eq!(second, 6000);
+        assert!(lobby.dismiss_standin(1000, second));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+        assert!(!lobby.dismiss_standin(1000, second));
+
+        // Public lobbies are not affected by the player-row action.
+        lobby
+            .gatherings
+            .insert(2, gathering(2, 0, 1, &[1000, 1001]));
+        lobby
+            .gatherings
+            .get_mut(&2)
+            .unwrap()
+            .participants
+            .push(6000);
+        lobby
+            .stations
+            .insert(6000, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        lobby.names.insert(6000, "ARMSTRONG".into());
+        assert!(!lobby.dismiss_standin(1000, 6000));
+        assert!(lobby.gatherings[&2].participants.contains(&6000));
+    }
+
+    #[test]
+    fn a_private_invite_of_the_standin_friend_adds_one_standin_each_time() {
+        let (mut lobby, _accounts, state) = invites_standin_lobby();
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000]);
+        assert_eq!(lobby.names[&6000], "ARMSTRONG");
+        assert_eq!(lobby.stations[&6000], lobby.stations[&1000]);
+        assert!(lobby.invitations.is_empty());
+        assert_eq!(lobby.standin_added_by.get(&6000), Some(&1000));
+        let notices = lobby.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            (
+                notices[0].to,
+                notices[0].source,
+                notices[0].kind,
+                notices[0].parameters,
+                notices[0].text.as_str()
+            ),
+            (1000, 6000, NOTIFY_JOIN, [1, 6000], "ARMSTRONG")
+        );
+        assert!(
+            state.lock().unwrap().forgotten.contains(&6000),
+            "stale session forgotten"
+        );
+        assert!(state.lock().unwrap().paired.contains(&vec![6000]));
+
+        // A second invite adds another pooled stand-in, not a duplicate.
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 6001]);
+        assert_eq!(lobby.names[&6001], "SMITH");
+        assert_eq!(lobby.take_notices().len(), 1);
+        assert!(state.lock().unwrap().paired.contains(&vec![6000, 6001]));
+
+        // Refreshing and real players coming and going keep them in the
+        // private lobby.
+        lobby.refresh_standin(1);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 6001]);
+        assert_eq!(lobby.join(1001, 1, ""), Ok(()));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 6001, 1001]);
+        assert!(lobby.leave(1001, 1));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 6001]);
+
+        // Removing the host's virtual friend ejects just the last stand-in
+        // (SMITH); a second removal ejects the other (ARMSTRONG). Stations
+        // and names drop as the pool frees, and the virtual friend stays
+        // listed.
+        lobby.remove_virtual_friend(1000);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000]);
+        assert!(lobby.stations.contains_key(&6000));
+        assert!(!lobby.stations.contains_key(&6001));
+        assert!(!lobby.names.contains_key(&6001));
+        assert_eq!(lobby.standin_added_by.get(&6000), Some(&1000));
+        assert!(lobby.take_notices().iter().any(|notice| notice.to == 1000
+            && notice.kind == NOTIFY_LEAVE
+            && notice.source == 6001));
+        assert!(parse_friends(&lobby.friends_of(1000, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+
+        lobby.remove_virtual_friend(1000);
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert!(!lobby.stations.contains_key(&6000));
+        assert!(!lobby.names.contains_key(&6000));
+        assert!(lobby.standin_added_by.is_empty());
+        assert!(lobby.take_notices().iter().any(|notice| notice.to == 1000
+            && notice.kind == NOTIFY_LEAVE
+            && notice.source == 6000));
+        assert!(parse_friends(&lobby.friends_of(1000, 1))
+            .iter()
+            .any(|(pid, ..)| *pid == VIRTUAL_STANDIN_PID));
+
+        // Once the host opens another private lobby, the freed stand-in is
+        // reusable.
+        lobby.gatherings.insert(2, gathering(2, 0, 2, &[1000]));
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 2), Some(vec![1]));
+        assert_eq!(lobby.gatherings[&2].participants, [1000, 6000]);
+    }
+
+    #[test]
+    fn only_the_lobby_host_removes_one_standin_when_removing_the_friend() {
+        let (mut lobby, _accounts, _state) = invites_standin_lobby();
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.join(1001, 1, ""), Ok(()));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 1001]);
+        lobby.take_notices();
+
+        // A guest's Remove Friend changes no lobby.
+        lobby.remove_virtual_friend(1001);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000, 1001]);
+        assert!(lobby.stations.contains_key(&6000));
+        assert!(!lobby
+            .take_notices()
+            .iter()
+            .any(|notice| notice.source == 6000));
+
+        // The host's Remove Friend ejects the stand-in.
+        lobby.remove_virtual_friend(1000);
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+        assert!(!lobby.stations.contains_key(&6000));
+        assert!(lobby
+            .take_notices()
+            .iter()
+            .any(|notice| notice.source == 6000 && notice.kind == NOTIFY_LEAVE));
+    }
+
+    #[test]
+    fn inviting_the_standin_friend_outside_a_private_lobby_is_refused() {
+        let (mut lobby, accounts, state) = invites_standin_lobby();
+        // Public lobby: out of scope, no allocation or join.
+        lobby.gatherings.insert(1, gathering(1, 0, 1, &[1000]));
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![0]));
+        assert_eq!(lobby.gatherings[&1].participants, [1000]);
+        assert!(lobby.standins.is_empty());
+        assert!(accounts.0.lock().unwrap().is_empty());
+
+        // Full private lobby: refused rather than displacing anyone.
+        let mut full = gathering(2, 0, 2, &[1000, 1001]);
+        full.max = 2;
+        lobby.gatherings.insert(2, full);
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 2), Some(vec![0]));
+        assert_eq!(lobby.gatherings[&2].participants, [1000, 1001]);
+        assert!(lobby.standins.is_empty());
+
+        // Feature off: refused; beyond the cap: refused.
+        lobby.gatherings.insert(3, gathering(3, 0, 2, &[1000]));
+        lobby.set_standin_invites(false);
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 3), Some(vec![0]));
+        lobby.set_standin_invites(true);
+        lobby.standin_limit = Some(1);
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 3), Some(vec![1]));
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 3), Some(vec![0]));
+        assert_eq!(lobby.gatherings[&3].participants, [1000, 6000]);
+        assert!(state.lock().unwrap().forgotten.contains(&6000));
+    }
+
+    #[test]
+    fn a_real_player_displaces_an_invited_standin_and_closing_frees_it() {
+        let (mut lobby, _accounts, state) = invites_standin_lobby();
+        lobby.gatherings.get_mut(&1).unwrap().max = 2;
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 6000]);
+        lobby.take_notices();
+
+        lobby.join(1001, 1, "").unwrap();
+        assert_eq!(lobby.gatherings[&1].participants, [1000, 1001]);
+        assert!(!lobby.stations.contains_key(&6000));
+        assert!(!lobby.names.contains_key(&6000));
+        assert!(lobby.standin_added_by.is_empty());
+        let notices = lobby.take_notices();
+        assert!(notices
+            .iter()
+            .any(|notice| notice.to == 1000 && notice.kind == NOTIFY_LEAVE));
+        assert!(!notices
+            .iter()
+            .any(|notice| notice.to == 1001 && notice.kind == NOTIFY_LEAVE));
+
+        // A fresh invited stand-in goes away when the lobby is closed.
+        lobby.gatherings.get_mut(&1).unwrap().max = 8;
+        assert_eq!(invite_standin_call(&mut lobby, 1000, 1), Some(vec![1]));
+        assert!(lobby.gatherings[&1].participants.contains(&6000));
+        let closed = lobby.call(1000, 2, &1u32.to_le_bytes());
+        assert_eq!(closed, Some(Ok(vec![1])));
+        assert!(!lobby.gatherings.contains_key(&1));
+        assert!(!lobby.stations.contains_key(&6000));
+        assert!(!lobby.names.contains_key(&6000));
+        assert!(lobby.standin_added_by.is_empty());
+        assert!(state.lock().unwrap().forgotten.contains(&6000));
     }
 }

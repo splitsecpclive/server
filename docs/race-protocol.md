@@ -1002,6 +1002,49 @@ slot management"). A solo host with two stand-ins ran to the grid on
 join to race start") lists the block and pairing rules that run needed
 and the unknowns that remain.
 
+### Virtual Stand-in friend (private lobby invite)
+
+**Live-tested with the retail game (2026-12-17).** With
+`SPLITSECPC_STANDIN_INVITES=1` (plus `SPLITSECPC_STANDIN_PEER=1` and a race
+tunnel) the server adds one virtual entry to `GetDetailedList` (`0x14/10`,
+relationship type 1, not pending type 2): PID `0x00FFFFFE`, name `Stand-in`,
+status `Online`. It is not an account or station, and is not added to
+`stations`/`names`; `GetPID("Stand-in")` (`0x0a/4`) resolves to it and
+`GetStatus` (`0x19/18`) answers `Online`. Fake stations (pool stand-ins and
+seat warmers) are excluded from `GetDetailedList` for both relationship types
+and `AcceptFriendship` (`0x14/3`) refuses them, so only real signed-in
+players and the virtual entry appear in friends lists. Because they are not
+friends, selecting a stand-in in the lobby player list offers "Add to
+Friends" (`0x14/1`) instead of Remove Friend: `GetPID(<published stand-in
+name>)` resolves ARMSTRONG/SMITH/etc. to that stand-in's station PID (its
+account name is `Stand-in N`), and `AddFriend`/`RemoveFriend` on that PID
+ejects that exact stand-in if (and only if) the caller hosts the private
+lobby containing it; non-hosts and public lobbies change nothing, no block
+or friendship is stored, and the virtual friend stays listed. Inviting the
+virtual entry with `InviteParticipants` (`0x15/5`) has the server act as its
+accepting client: only for a private `ATVGameSession` lobby with room and one
+free or newly allocated pooled stand-in, it appends that stand-in (the normal
+pool account/AI surname, e.g. `ARMSTRONG`) and sends the same `NOTIFY_JOIN`
+notification and probe flow public top-ups use, returning success; public
+lobbies and refusals answer false. Each invite adds one stand-in; the game
+then syncs with the stand-in station over the race tunnel as with any pooled
+stand-in. Removing the entry with `0x14/7` (ClearRelationship) leaves the virtual entry
+listed (nothing is written to `blocks` or `server_state`, and the reply stays
+the game's error) and, only when the private lobby's host does it, ejects
+that lobby's most recently added stand-in (one per removal; a guest's removal
+changes no lobby); inviting it again afterwards works without re-adding it. The game's add-friend-by-nickname flow on `Stand-in` sends
+`GetPID` + `GetStatus`, then `0x14/1` and an invitation, which also works
+while it is already listed. Settings/flags are not saved; restart restores
+the pool and stand-in lanes, and private-lobby stand-ins are then treated as
+added by their lobby owner. `SPLITSECPC_STANDIN_INVITES=1` with
+`SPLITSECPC_STANDIN_AI` off still uses the default non-AI stand-in race
+behaviour (park and quit the race at load). Live run: friends list showed
+only `Stand-in` while an invited `ARMSTRONG` was in the private lobby; the
+host started and raced on Downtown A with it; Remove Friend ejected it from
+the lobby while `Stand-in` stayed listed; another invite added a stand-in
+again. A 20-char test display name `ARMSTRONG (Stand-in)` rendered as
+`ARMSTRONG (Stand` (16 chars) in both the lobby row and the race HUD.
+
 ## Watching in the race tunnel
 
 The race tunnel forwards race data as it is. Because it is not encrypted,

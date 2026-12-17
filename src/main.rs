@@ -113,6 +113,11 @@ Environment:
   SPLITSECPC_STANDIN_AI
                        clear the stand-in slot's human byte so the host
                        remaps it onto an AI driver (experiment)
+  SPLITSECPC_STANDIN_INVITES
+                       add a virtual Stand-in friend that accepts
+                       private-lobby invites by adding a pooled stand-in;
+                       fake stations are not listed as friends
+                       (needs SPLITSECPC_STANDIN_PEER and a race tunnel)
   SPLITSECPC_SEAT_WARMER
                        pre-host public lobbies with server-chosen maps
                        using fake host stations; by default one for each
