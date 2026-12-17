@@ -202,12 +202,25 @@ functions above.
    objects only after seeing the guest's slot create, both sides reach lobby
    state, and after the 4 s grace the fake host disconnects and the lobby is
    removed with `NOTIFY_GONE`. The guest stays alive and creates a fresh
-   public lobby (it becomes owner/host) ~8 s after the leave; the normal
-   stand-in top-up then joins that new lobby. The server re-arms another
-   pre-hosted lobby immediately after the old one is removed (and if it is
-   closed some other way), so a public lobby always stays open; with no fixed
-   track configured it chooses the first track of the mode that has no built
-   road map (`road_maps`) yet. A long-running ThinkPad game
+   public lobby (it becomes owner/host) ~8 s after the leave. The former
+   host AI keeps its account/PID and static display name: its station is
+   retired and re-enabled as a normal guest stand-in at the front of the
+   pool. The server waits up to 20 s for the guest's own lobby
+   (`seat_warmer_rejoin`); when the guest registers a public lobby it skips
+   the 12 s top-up delay, so the guest's join immediately gets the converted
+   former seat-warmer AI plus one other AI (normal 3-participant top-up,
+   AIs leaving as three real players fill the lobby). A private guest lobby
+   or an expired wait lets a fresh pre-hosted lobby be armed for that mode,
+   but only when no real public lobby of that mode is open; a failed
+   creation retries after 5 s. By default one seat warmer runs per game
+   mode (race, elimination, survival); with no fixed track each chooses the
+   first track of its mode with no built road map (`road_maps`) yet and not
+   already hosted by another seat warmer (race/elimination 0-10, survival
+   11-14; fallback 4 or 11). Changing a player's car in the lobby needs no
+   stand-in rename or player-setup rebuild: the static published name and
+   slot handles stay, and only class-25 dataset 2 is resent (the mirrored
+   host car, or the re-picked AI driver's car with `SPLITSECPC_STANDIN_AI=1`),
+   frozen at peer state 7. A long-running ThinkPad game
    that was stuck in quickmatch earlier stalled for 35 s/20 s instead; a
    fresh game launch completed the whole exchange in under a second. The
    wire layouts and the reliable-retransmission fix are in

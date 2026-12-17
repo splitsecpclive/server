@@ -108,12 +108,13 @@ Environment:
                        clear the stand-in slot's human byte so the host
                        remaps it onto an AI driver (experiment)
   SPLITSECPC_SEAT_WARMER
-                       pre-host one public lobby with a server-chosen map
-                       using a fake host station; it leaves after a real
-                       guest has synced and stayed, and a new one is armed
-                       so a public lobby stays open (needs the race tunnel)
+                       pre-host public lobbies with server-chosen maps
+                       using fake host stations; by default one for each
+                       game mode, re-armed when a mode has no real public
+                       lobby open (needs the race tunnel)
   SPLITSECPC_SEAT_WARMER_MODE
-                       race (default), elimination or survival
+                       all (default: race, elimination and survival), or
+                       one of race, elimination, survival
   SPLITSECPC_SEAT_WARMER_TRACK
                        fixed track id 0-14; unset prefers a track with no
                        built road map yet (fallback 4, or 11 for survival)

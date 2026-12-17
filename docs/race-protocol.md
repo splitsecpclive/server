@@ -844,26 +844,43 @@ test):
 After the guest has sent its slot and stayed `grace` (default 4 s), the
 server sends it a PRUDP DISCONNECT from the fake host and removes the lobby
 with a `NOTIFY_GONE` notification (`kind 109000`, `[1, 0]` observed live), so
-the guest game creates its own lobby/host as when a real host leaves. When
-`SPLITSECPC_SEAT_WARMER` is on, the server then arms a fresh pre-hosted lobby
-immediately (and whenever the seat-warmer lobby is otherwise missing,
-retrying a failed creation after 5 s), so a public lobby stays open. With no
-fixed `SPLITSECPC_SEAT_WARMER_TRACK`, the next lobby picks the first track of
-the configured mode whose `road_maps` row does not exist yet (no built track
-data; race/elimination 0-10, survival 11-14), falling back to 4 (or 11 for
-survival) once every track has data; a fixed track overrides the choice.
+the guest game creates its own lobby/host as when a real host leaves. The
+former host AI is not discarded: its station is retired and immediately
+re-enabled as a normal guest stand-in under the same account/PID and static
+pool display name. The server then waits up to 20 s for the guest's own
+lobby: when the guest registers a public lobby it skips the 12 s
+`standin_delay` for that lobby, so once the guest joins the new lobby the
+converted former seat-warmer AI is added first plus another AI stand-in (three
+participants at once). They leave as real players join, with none once three
+real players are in. If the guest registers a non-public lobby or no public
+lobby appears within the wait, a fresh pre-hosted lobby for that mode may be
+armed again, but only when no real public lobby of that mode is open. With
+`SPLITSECPC_SEAT_WARMER` on the server runs one seat warmer per game mode by
+default (`race`, `elimination`, `survival`; `SPLITSECPC_SEAT_WARMER_MODE`
+restricts it to one), arms missing seat-warmer lobbies only when no real
+public lobby of that mode is open (retrying a failed creation after 5 s), and
+with no fixed `SPLITSECPC_SEAT_WARMER_TRACK` picks the first track of its
+mode whose `road_maps` row does not exist yet and which no active seat warmer
+already hosts (race/elimination 0-10, survival 11-14), falling back to 4 (or
+11 for survival) once every track has data; a fixed track overrides the
+choice when valid for the mode. Changing a real player's car in the lobby
+needs no stand-in name or player-setup update: the name stays the static
+published pool name, the slot and handles stay, and the stand-in resends only
+its class-25 dataset 2 (the followed host car, or the re-picked AI driver's
+car with `SPLITSECPC_STANDIN_AI=1`), frozen at peer state 7.
 
 **Verified live against the retail game** (ThinkPad guest, local server,
 2026-12-16/17): the guest joined, requested all 21 IDGenerators, created its
 own objects and slot, synced in ~0.2 s, stayed through the 4 s grace; the
 seat-warmer retired and the guest created its own public lobby ~8 s later,
-which then got the normal stand-in top-up and auto-started a match. Watch:
-the retail guest needed a freshly launched game in these tests (a
+which then got the normal delayed stand-in top-up and auto-started a match.
+Watch: the retail guest needed a freshly launched game in these tests (a
 long-running ThinkPad instance processed the same bursts in 35 s/20 s jumps
 and left the quickmatch lobby); this is a game-side stall, not a host wire
-change. Re-arming after handoff and the track preference are unit-tested;
-the profile has only been live-tested with one real guest, and the
-second-guest `ERROR_SESSION_FULL` path is unit-tested.
+change. The conversion/rejoin no-delay top-up, multi-mode and track
+preference are unit-tested; the profile has only been live-tested with one
+real guest before this flow, and the second-guest `ERROR_SESSION_FULL` path
+is unit-tested.
 
 The AI pool's surnames are reserved account names (`accounts::valid_name`:
 all 92 in `data/ai-drivers.tsv`, plus `AI` and `Stand-in`/`Stand-in N`;

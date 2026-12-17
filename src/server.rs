@@ -1679,48 +1679,30 @@ pub fn tunnels_token() -> io::Result<String> {
         })
 }
 
-/// The optional pre-hosted public "seat warmer" lobby
-/// (`SPLITSECPC_SEAT_WARMER=1`), with mode/track/difficulty/grace settings.
-fn seat_warmer_config() -> Option<crate::matchmaking::SeatWarmerSettings> {
+/// The optional pre-hosted public "seat warmer" lobbies
+/// (`SPLITSECPC_SEAT_WARMER=1`), one per game mode by default (race,
+/// elimination, survival), with track/difficulty/grace settings.
+fn seat_warmer_configs() -> Vec<crate::matchmaking::SeatWarmerSettings> {
     if !switched_on("SPLITSECPC_SEAT_WARMER") {
-        return None;
+        return Vec::new();
     }
-    let mode = match std::env::var("SPLITSECPC_SEAT_WARMER_MODE")
+    let mode = std::env::var("SPLITSECPC_SEAT_WARMER_MODE")
         .ok()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("race") | Some("0") => 0u8,
-        Some("elimination") | Some("3") => 3,
-        Some("survival") | Some("7") => 7,
+        .map(|value| value.trim().to_ascii_lowercase());
+    let modes: Vec<u8> = match mode.as_deref() {
+        None | Some("") | Some("all") => vec![0, 3, 7],
+        Some("race") | Some("0") => vec![0],
+        Some("elimination") | Some("3") => vec![3],
+        Some("survival") | Some("7") => vec![7],
         Some(other) => {
-            log_warn!("SPLITSECPC_SEAT_WARMER_MODE={other:?} is not race/elimination/survival; using race");
-            0
+            log_warn!("SPLITSECPC_SEAT_WARMER_MODE={other:?} is not race/elimination/survival/all; using race");
+            vec![0]
         }
     };
-    let default_track = if mode == 7 { 11 } else { 4 };
-    let track = match std::env::var("SPLITSECPC_SEAT_WARMER_TRACK")
+    let track_value = std::env::var("SPLITSECPC_SEAT_WARMER_TRACK")
         .ok()
         .map(|value| value.trim().to_string())
-    {
-        Some(value) if !value.is_empty() => value
-            .parse::<u8>()
-            .ok()
-            .filter(|track| {
-                if mode == 7 {
-                    (11..=14).contains(track)
-                } else {
-                    *track <= 10
-                }
-            })
-            .or_else(|| {
-                log_warn!("SPLITSECPC_SEAT_WARMER_TRACK={value:?} is not a valid track for this mode; choosing automatically");
-                None
-            }),
-        // Unset: prefer tracks without road-map data, falling back to the
-        // mode's default once every track has data.
-        _ => None,
-    };
+        .filter(|value| !value.is_empty());
     let difficulty = std::env::var("SPLITSECPC_SEAT_WARMER_DIFFICULTY")
         .ok()
         .and_then(|value| value.trim().parse::<u8>().ok())
@@ -1731,17 +1713,41 @@ fn seat_warmer_config() -> Option<crate::matchmaking::SeatWarmerSettings> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(4));
-    log_info!(
-        "Seat warmer: pre-hosted public lobby enabled (mode {mode}, track {}, difficulty {difficulty}, grace {} s)",
-        track.map_or_else(|| format!("auto (preferring maps without track data; fallback {default_track})"), |track| track.to_string()),
-        grace.as_secs()
-    );
-    Some(crate::matchmaking::SeatWarmerSettings {
-        mode,
-        track,
-        difficulty,
-        grace,
-    })
+    let mut configs = Vec::with_capacity(modes.len());
+    for &mode in &modes {
+        let default_track = if mode == 7 { 11 } else { 4 };
+        let track = match track_value.as_deref() {
+            Some(value) => value
+                .parse::<u8>()
+                .ok()
+                .filter(|track| {
+                    if mode == 7 {
+                        (11..=14).contains(track)
+                    } else {
+                        *track <= 10
+                    }
+                })
+                .or_else(|| {
+                    log_warn!("SPLITSECPC_SEAT_WARMER_TRACK={value:?} is not a valid track for mode {mode}; choosing automatically");
+                    None
+                }),
+            // Unset: prefer tracks without road-map data, falling back to the
+            // mode's default once every track has data.
+            None => None,
+        };
+        log_info!(
+            "Seat warmer: pre-hosted public lobby enabled for mode {mode} (track {}, difficulty {difficulty}, grace {} s)",
+            track.map_or_else(|| format!("auto (preferring maps without track data; fallback {default_track})"), |track| track.to_string()),
+            grace.as_secs()
+        );
+        configs.push(crate::matchmaking::SeatWarmerSettings {
+            mode,
+            track,
+            difficulty,
+            grace,
+        });
+    }
+    configs
 }
 
 /// Runs the authentication server on `listen` and the secure server one port up.
@@ -1944,7 +1950,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         }
     }
 
-    if let Some(seat_warmer) = seat_warmer_config() {
+    for seat_warmer in seat_warmer_configs() {
         config
             .matchmaking
             .lock()
@@ -2020,7 +2026,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     Ok(())
 }
 
-const STATE_VERSION: u8 = 7; // 7: the seat-warmer public lobby state
+const STATE_VERSION: u8 = 8; // 8: multiple seat warmers (one per mode)
 
 /// What is kept in the database between two runs.
 struct SavedState {

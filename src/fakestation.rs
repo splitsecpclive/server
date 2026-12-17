@@ -5367,6 +5367,59 @@ mod tests {
     }
 
     #[test]
+    fn a_lobby_car_change_updates_the_standin_car_but_not_its_name() {
+        // A real player changing their car in the lobby sends its class-25
+        // dataset 2 again. The stand-in follows the car with its own
+        // dataset-2 update (same slot/handles and the same server-published
+        // name); nothing about its name or player setup changes.
+        let mut fake = FakeStation::new(1007, "ARMSTRONG");
+        fake.want_peer(1000, None, String::new());
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.creates_sent = true;
+            peer.peer_state = 4;
+        }
+        let car_update = |model: &str| {
+            let mut vehicle = vec![2, 0, 0, 0];
+            vehicle.extend_from_slice(model.as_bytes());
+            vehicle.push(0);
+            vehicle.resize(36, 0);
+            let mut message = vec![0x02];
+            message.extend_from_slice(&((CLASS_PLAYER_SETUP << 22) | (1 << 8) | 1).to_le_bytes());
+            message.push(2);
+            message.extend_from_slice(&vehicle);
+            message
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        fake.on_update(1000, &car_update("Supercar_07"), now, &mut out);
+        assert!(!out.is_empty(), "the stand-in resends its car dataset");
+        assert_eq!(
+            model_string(fake.peers[&1000].vehicle_sent.as_deref().unwrap()).as_deref(),
+            Some("Supercar_07")
+        );
+        out.clear();
+        fake.on_update(1000, &car_update("Musclecar_01"), now, &mut out);
+        assert!(!out.is_empty());
+        assert_eq!(
+            model_string(fake.peers[&1000].vehicle_sent.as_deref().unwrap()).as_deref(),
+            Some("Musclecar_01")
+        );
+        assert_eq!(fake.name, "ARMSTRONG", "the name never changes");
+        // Inside the start window (peer state 7+) the car is frozen.
+        out.clear();
+        fake.peers.get_mut(&1000).unwrap().peer_state = 7;
+        fake.on_update(1000, &car_update("Supercar_09"), now, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            model_string(fake.peers[&1000].vehicle_sent.as_deref().unwrap()).as_deref(),
+            Some("Musclecar_01")
+        );
+        assert_eq!(fake.name, "ARMSTRONG");
+    }
+
+    #[test]
     fn ai_pick_without_any_car_model_does_not_recurse() {
         // Seed+difficulty known but no peer car model captured yet
         // (the host's join bundle order): ai_pick must give up, and
