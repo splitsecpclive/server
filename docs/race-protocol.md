@@ -776,17 +776,30 @@ listing), it must, per real station:
   In the default mode the stand-in quits the race at load (step 7 of
   the gather above / `start_race`). In AI mode it stays in the race
   like a real player: at peer state 9 it keeps its slot, car and
-  game-mode objects, and its periodic car updates publish the room
-  host's own car state (class-29 dataset 1, handle from the host's
-  local=1 slot update) replayed with the stand-in's own car handle and
-  clock: lagged 600 ms + 600 ms per station slot so two stand-ins trail
-  the host at different offsets, holding the oldest sample until the
-  lag elapses. The car's class-25 vehicle data remains the picked AI
-  driver's car, frozen at peer state 7; only the driven state follows
-  the host. Live 2026-12-17 (ThinkPad host idle, solo host + two
-  stand-ins): the host loaded to 9, both stand-ins stayed (`racing in
-  AI mode`) and sent host-following car updates under their own handles
-  for the running race; the lagged replay is covered by the unit test
+  game-mode objects and publishes its own class-29 dataset-1 car
+  updates under its own car handle and clock. Its car model stays the
+  picked AI driver's, frozen at peer state 7. When the track has a
+  compiled recorded driving profile (`road_drive_profiles`, built from
+  our road maps and replays by `splitsecpclive drive rebuild`), the
+  stand-in drives its own car with the closed-loop model in
+  `docs/standin-driving.md` (`src/standin_drive.rs`): the track comes
+  from the host's class-24 GameSetup message (`<difficulty nibble>
+  <mode> <track>`), the profile supplies per-sector geometry and
+  recorded speed percentiles (by car model), and each update packs
+  consistent position, velocity, yaw rate, orientation and steering.
+  Without a profile (not migrated/built, unreadable, or restored
+  mid-race before GameSetup) it falls back to replaying the room
+  host's own car state (handle from the host's local=1 slot update)
+  with the stand-in's own handle and clock, lagged 600 ms + 600 ms per
+  station slot so two stand-ins trail the host at different offsets
+  and holding the oldest sample until the lag elapses. Live 2026-12-17
+  (ThinkPad host idle, solo host + two stand-ins): the host loaded to
+  9, both stand-ins stayed (`racing in AI mode`) and sent
+  host-following car updates under their own handles for the running
+  race (moving-host follow also observed on PC); the recorded-profile
+  path is unit-tested only (`closed_loop_drive_stays_on_the_road_and_sends_plausible_states`,
+  `a_recorded_profile_drives_the_standin_without_host_following`) and
+  has not been live-tested yet. The lagged replay is covered by
   `ai_car_follows_the_hosts_state_with_its_own_clock`.
   Its name is a static surname from
   the full AI pool (pool order, one per stand-in,

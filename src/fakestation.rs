@@ -33,8 +33,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::accounts::Accounts;
 use crate::classes::*;
 use crate::prudp::{checksum_with, FLAG_ACK, FLAG_NEED_ACK, FLAG_RELIABLE};
 use crate::rmc::Reader;
@@ -532,6 +534,11 @@ struct Peer {
     /// locally (`crate::aidrivers`), logged at the AI handover.
     room_seed: u32,
     difficulty: Option<u8>,
+    /// Track id from the host's GameSetup message (stream byte 2). Used to
+    /// look up the recorded driving profile at race load; not persisted, so a
+    /// restored mid-race station falls back to host-follow until the next
+    /// GameSetup.
+    track: Option<u8>,
     /// Race setup, the owner's part (match 268): the host creates our
     /// game-mode and car objects for our slot, and the owner then
     /// creates its own copies, publishes them in its PlayerDOHandles
@@ -687,6 +694,7 @@ impl Peer {
             room_slots: [0; 8],
             room_seed: 0,
             difficulty: None,
+            track: None,
             slot_finalized: false,
             host_slot_objects: false,
             slot_objects_at: None,
@@ -800,10 +808,22 @@ pub struct FakeStation {
     /// with an AI driver: the host ignores them because it latches
     /// `mStartedAsHumanPlayer` when it copies the slot, while a real
     /// guest applies them and aborts 8 -> 12 at load in combined
-    /// lobbies, so those flips were removed. The experiment currently
-    /// only selects the car and skips parked updates toward the room
-    /// host; making the host's AI actually drive the slot is still open.
+    /// lobbies, so those flips were removed. In AI mode the stand-in
+    /// stays in the race at peer state 9; with a recorded profile in
+    /// `accounts.drive_profile(track)` it drives its own closed-loop car
+    /// (`crate::standin_drive`), and without one it falls back to
+    /// replaying the room host's car state lagged behind it.
     ai_slot: bool,
+    /// Accounts store used only to read a track's recorded drive profile.
+    /// Not part of the saved state; reattached by `RaceTunnel`.
+    accounts: Option<Arc<dyn Accounts>>,
+    /// Closed-loop driver built at race load from the recorded profile, if
+    /// one exists. When set it replaces the host-follow fallback.
+    drive: Option<crate::standin_drive::StandinDrive>,
+    /// Last wall time the closed-loop driver was advanced.
+    drive_last: Option<Instant>,
+    /// Whether the profile lookup was attempted for this race.
+    drive_checked: bool,
     /// Recent car states received from the room host's own player car
     /// while a race runs (arrival time and its 23-byte car-state
     /// stream). In AI mode the stand-in's own car replays these a
@@ -855,6 +875,10 @@ impl FakeStation {
             room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
+            accounts: None,
+            drive: None,
+            drive_last: None,
+            drive_checked: false,
             follow_history: VecDeque::new(),
             start_delay: std::env::var("SPLITSECPC_STANDIN_START_DELAY_SECS")
                 .ok()
@@ -878,6 +902,12 @@ impl FakeStation {
 
     pub fn is_seat_warmer(&self) -> bool {
         self.seat_warmer.is_some()
+    }
+
+    /// Attach the accounts store used to look up recorded drive profiles
+    /// (not serialized; `RaceTunnel` reattaches it after a restore).
+    pub fn set_accounts(&mut self, accounts: Option<Arc<dyn Accounts>>) {
+        self.accounts = accounts;
     }
 
     pub fn seat_warmer_ready(&self) -> bool {
@@ -1124,6 +1154,9 @@ impl FakeStation {
         self.id_block_frozen = false;
         self.room_host_pid = None;
         self.follow_history.clear();
+        self.drive = None;
+        self.drive_last = None;
+        self.drive_checked = false;
         // A new gathering has a new host process (and a new clock
         // epoch): forget the adopted clock with the peers.
         self.clock_base = None;
@@ -2561,7 +2594,12 @@ impl FakeStation {
             // race's AI seed for the first race (`aidrivers`).
             if subtype == 2 && message.len() > 27 {
                 match class {
-                    CLASS_GAME_SETUP => peer.difficulty = Some(message[27] >> 4),
+                    CLASS_GAME_SETUP => {
+                        peer.difficulty = Some(message[27] >> 4);
+                        if message.len() > 29 {
+                            peer.track = Some(message[29]);
+                        }
+                    }
                     CLASS_ROOM_STATE if peer.room_seed == 0 => {
                         peer.room_seed = u32_at(message, 27).unwrap_or(0);
                     }
@@ -3823,6 +3861,9 @@ impl FakeStation {
                         // from 9): forget the last attempt's trigger
                         // state. `own_car` stays: it marks a rematch.
                         self.follow_history.clear();
+                        self.drive = None;
+                        self.drive_last = None;
+                        self.drive_checked = false;
                         let peer = self.peers.get_mut(&pid).expect("peer");
                         peer.slot_finalized = false;
                         peer.host_slot_objects = false;
@@ -3941,9 +3982,14 @@ impl FakeStation {
             }
             CLASS_GAME_SETUP => {
                 // Game setup: difficulty in the high nibble of the
-                // stream's first byte (`<difficulty << 4 | flag>`).
+                // stream's first byte (`<difficulty << 4 | flag>`),
+                // track in the third (`<mode> <track>`).
+                let peer = self.peers.get_mut(&pid).expect("peer");
                 if let Some(byte) = stream.first() {
-                    self.peers.get_mut(&pid).expect("peer").difficulty = Some(byte >> 4);
+                    peer.difficulty = Some(byte >> 4);
+                }
+                if let Some(track) = stream.get(2) {
+                    peer.track = Some(*track);
                 }
             }
             CLASS_ROOM_STATE => {
@@ -4581,13 +4627,86 @@ impl FakeStation {
         Some(chosen)
     }
 
-    /// Send the followed car state to every established peer session
+    /// The track the current race runs on, from any peer's captured setup.
+    fn race_track(&self) -> Option<i16> {
+        self.race_host_pid()
+            .and_then(|pid| self.peers.get(&pid))
+            .and_then(|peer| peer.track)
+            .or_else(|| self.peers.values().find_map(|peer| peer.track))
+            .map(i16::from)
+    }
+
+    /// If this race has a compiled recorded profile in the accounts store,
+    /// start the closed-loop driver once. Missing profiles silently keep the
+    /// existing host-follow fallback; lookup errors are logged and also fall
+    /// back.
+    fn maybe_start_drive(&mut self, now: Instant) {
+        if self.drive.is_some() || self.drive_checked {
+            return;
+        }
+        let Some(accounts) = self.accounts.clone() else {
+            return;
+        };
+        let Some(track) = self.race_track() else {
+            return;
+        };
+        // One lookup per race, including misses: a missing, unreadable or
+        // invalid profile keeps the host-follow fallback until the next setup.
+        self.drive_checked = true;
+        let json = match accounts.drive_profile(track) {
+            Ok(Some(json)) => json,
+            Ok(None) => return,
+            Err(error) => {
+                log_warn!("Stand-in: reading drive profile track {track} failed: {error}");
+                return;
+            }
+        };
+        let profile: crate::standin_drive::DriveProfile = match serde_json::from_str(&json) {
+            Ok(profile) => profile,
+            Err(error) => {
+                log_warn!("Stand-in: drive profile track {track} is invalid: {error}");
+                return;
+            }
+        };
+        if profile.version != crate::standin_drive::PROFILE_VERSION || profile.track != track {
+            log_warn!(
+                "Stand-in: drive profile track {track} is version {} for track {}; ignoring",
+                profile.version,
+                profile.track
+            );
+            return;
+        }
+        let car_model = self
+            .ai_driver()
+            .map(|driver| driver.car.to_string())
+            .unwrap_or_else(|| "Musclecar_01".to_string());
+        let slot = self
+            .race_host_pid()
+            .map(|pid| self.station_of(pid).saturating_sub(2) as usize)
+            .unwrap_or(0)
+            .min(4);
+        let Some(drive) =
+            crate::standin_drive::StandinDrive::new(&profile, &car_model, slot, self.pid)
+        else {
+            return;
+        };
+        log_info!(
+            "Stand-in: driving track {track} from recorded profile as {car_model} ({} sectors from {} replays)",
+            profile.sectors.len(),
+            profile.matches
+        );
+        self.drive = Some(drive);
+        self.drive_last = Some(now);
+    }
+
+    /// Send the stand-in's car state to every established peer session
     /// while the room host is racing. Called when a host car update
     /// arrives and as a tick fallback.
     fn send_ai_car_updates(&mut self, now: Instant, out: &mut Vec<Out>) {
         if !self.ai_slot || !self.host_is_racing() {
             return;
         }
+        self.maybe_start_drive(now);
         let targets: Vec<u32> = self.order.clone();
         for pid in targets {
             let send = self
@@ -4604,8 +4723,29 @@ impl FakeStation {
     }
 
     fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) -> bool {
+        if self.ai_slot && self.host_is_racing() {
+            self.maybe_start_drive(now);
+        }
+        let clock = self.clock_for(pid, now);
         let ai_state = if self.ai_slot {
-            Some(self.ai_car_state(pid, now))
+            let driven = match self.drive.as_mut() {
+                Some(drive) => {
+                    let dt = self
+                        .drive_last
+                        .map(|at| now.saturating_duration_since(at).as_secs_f32())
+                        .unwrap_or(0.0);
+                    self.drive_last = Some(now);
+                    if dt > 0.0 {
+                        drive.advance(dt);
+                    }
+                    Some(drive.state((clock & 0x7FFF) as u16))
+                }
+                None => None,
+            };
+            match driven {
+                Some(state) => Some(Some(state)),
+                None => Some(self.ai_car_state(pid, now)),
+            }
         } else {
             None
         };
@@ -4617,7 +4757,7 @@ impl FakeStation {
             let state = match ai_state {
                 Some(Some(state)) => state.to_vec(),
                 Some(None) => return false,
-                None => Self::parked_state(peer, self.clock_for(pid, now)),
+                None => Self::parked_state(&self.peers[&pid], clock),
             };
             (peer.own_car, state)
         };
@@ -6849,5 +6989,134 @@ mod tests {
         assert_eq!(dest, 1000);
         let (parsed, _) = parse_packet(&datagram).expect("disconnect packet");
         assert_eq!(parsed.kind, DISCONNECT);
+    }
+
+    struct ProfileAccounts(String);
+
+    impl crate::accounts::Accounts for ProfileAccounts {
+        fn by_name(&self, _name: &str) -> Result<Option<crate::accounts::Account>, String> {
+            Ok(None)
+        }
+
+        fn by_pid(&self, _pid: u32) -> Result<Option<crate::accounts::Account>, String> {
+            Ok(None)
+        }
+
+        fn drive_profile(&self, track: i16) -> Result<Option<String>, String> {
+            Ok((track == 4).then(|| self.0.clone()))
+        }
+    }
+
+    fn recorded_test_profile() -> String {
+        let speed = crate::standin_drive::SpeedProfile {
+            samples: 10,
+            p25: 18.0,
+            p50: 20.0,
+            p85: 22.0,
+            p95: 24.0,
+        };
+        let sector =
+            |node: u16, x: f32, next: u16, heading: [f32; 2]| crate::standin_drive::DriveSector {
+                node,
+                origin: [x, 0.0, 0.0],
+                center: [x, 0.0, 0.0],
+                heading,
+                half_width: 8.0,
+                successors: vec![next],
+                overall: speed.clone(),
+                models: std::collections::BTreeMap::from([(
+                    "Supercar_01".to_string(),
+                    speed.clone(),
+                )]),
+            };
+        serde_json::to_string(&crate::standin_drive::DriveProfile {
+            version: crate::standin_drive::PROFILE_VERSION,
+            track: 4,
+            matches: 1,
+            sectors: vec![
+                sector(1, 0.0, 2, [1.0, 0.0]),
+                sector(2, 100.0, 1, [-1.0, 0.0]),
+            ],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_recorded_profile_drives_the_standin_without_host_following() {
+        let now = Instant::now();
+        let mut fake = FakeStation::new(1024, "ARMSTRONG");
+        fake.ai_slot = true;
+        fake.set_accounts(Some(Arc::new(ProfileAccounts(recorded_test_profile()))));
+        fake.want_peer(1000, None, String::new());
+        fake.want_peer(1005, None, String::new());
+        fake.room_host_pid = Some(1000);
+        for pid in [1000, 1005] {
+            let peer = fake.peers.get_mut(&pid).expect("peer");
+            peer.my_station = (CLASS_STATION << 22) | 2;
+            peer.creates_sent = true;
+            peer.peer_state = 8;
+            peer.clock_base = Some((1000, now));
+            peer.my_id = 1;
+            peer.peer_sig = [1; 4];
+            peer.own_car = if pid == 1000 {
+                0x0740_0201
+            } else {
+                0x0740_0202
+            };
+        }
+        {
+            let host = fake.peers.get_mut(&1000).expect("host");
+            host.peer_state = 9;
+            host.peer_car = 0x0740_0101;
+            host.room_seed = 330;
+            host.difficulty = Some(0);
+            host.track = Some(4);
+            host.host_vehicle_segment = Some(b"\x02\x00\x00\x00Supercar_01\0".to_vec());
+        }
+        let mut out = Vec::new();
+        fake.send_ai_car_updates(now, &mut out);
+        assert!(
+            fake.drive.is_some(),
+            "recorded profile selected the closed-loop driver"
+        );
+        assert!(out.len() >= 2, "sent to both sessions");
+        let extract_states = |outs: &[Out]| -> Vec<[u8; 23]> {
+            let mut states = Vec::new();
+            for (_, datagram) in outs {
+                let Some((parsed, _)) = parse_packet(datagram) else {
+                    continue;
+                };
+                let Some(messages) = netz_messages(&parsed.payload) else {
+                    continue;
+                };
+                for message in messages {
+                    if message.len() == 29
+                        && message[0] == 0x02
+                        && message[5] == 1
+                        && (u32_at(&message, 1).unwrap_or(0) >> 22) == CLASS_PLAYER_UPDATER
+                    {
+                        states.push(message[6..].try_into().unwrap());
+                    }
+                }
+            }
+            states
+        };
+        let first = extract_states(&out);
+        assert_eq!(first.len(), 2);
+        let first_node = u16::from_le_bytes([first[0][21], first[0][22]]);
+        assert!(matches!(first_node, 1 | 2), "node {first_node}");
+        let motion = u64::from_le_bytes(first[0][6..14].try_into().unwrap());
+        assert_ne!(motion & 0x3FFF_FFFF, 0, "the closed-loop car is moving");
+        // Half a second later the car has advanced without any host update.
+        let later = now + Duration::from_millis(500);
+        let mut next = Vec::new();
+        fake.send_ai_car_updates(later, &mut next);
+        let second = extract_states(&next);
+        assert_eq!(second.len(), 2);
+        assert_ne!(
+            &first[0][..18],
+            &second[0][..18],
+            "the closed-loop pose advances on the tick fallback"
+        );
     }
 }

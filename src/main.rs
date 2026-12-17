@@ -20,6 +20,7 @@ mod replay;
 mod roads;
 mod sealed;
 mod server;
+mod standin_drive;
 mod stats;
 mod trace;
 mod tunnel;
@@ -70,6 +71,11 @@ const USAGE: &str = "Usage:
                                           them as roads update does
   splitsecpclive roads build <track> <file.race|file.csv>...
                                           a map from files alone, as JSON
+  splitsecpclive drive rebuild <track|all>
+                                          compile track driving profiles for
+                                          AI stand-ins from stored replays
+                                          (needs the database and
+                                          SPLITSECPC_REPLAY_DIR)
 
 Addresses are host:port. The secure server uses the next port up.
 
@@ -455,6 +461,36 @@ fn roads_rebuild(track: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn drive_rebuild(target: &str) -> io::Result<()> {
+    let dir = std::env::var("SPLITSECPC_REPLAY_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| io::Error::other("SPLITSECPC_REPLAY_DIR is not set"))?;
+    let database = accounts::Database::connect(&database_url()).map_err(io::Error::other)?;
+    let tracks: Vec<i16> = if target == "all" {
+        (0..=14).collect()
+    } else {
+        vec![target
+            .parse()
+            .map_err(|_| io::Error::other("the track is a number, 0 to 14, or all"))?]
+    };
+    for track in tracks {
+        match standin_drive::rebuild(&database, track, std::path::Path::new(&dir))
+            .map_err(io::Error::other)?
+        {
+            Some(profile) => println!(
+                "Track {track}: drive profile from {} replays, {} sectors.",
+                profile.matches,
+                profile.sectors.len()
+            ),
+            None => {
+                println!("Track {track}: no drive profile (no road map or full-lap recording).")
+            }
+        }
+    }
+    Ok(())
+}
+
 fn roads_build(track: &str, files: &[&str]) -> io::Result<()> {
     let track: i16 = track
         .parse()
@@ -502,6 +538,7 @@ fn main() -> ExitCode {
         ["roads", "update"] => roads_update(),
         ["matches", "tracks"] => matches_tracks(),
         ["roads", "rebuild", track] => roads_rebuild(track),
+        ["drive", "rebuild", target] => drive_rebuild(target),
         ["roads", "build", track, ref files @ ..] if !files.is_empty() => roads_build(track, files),
         ["replay", file, cell] => {
             replay_csv(file, Some(cell.parse().unwrap_or(replay::DEFAULT_CELL)))

@@ -278,7 +278,7 @@ fn bundle_cars(payload: &[u8], out: &mut Vec<CarSample>) {
 /// The game's 10-bit float from the car state's motion field: sign, four
 /// exponent bits (bias 7) and five mantissa bits; exponent 15 with mantissa 30
 /// is infinity, 31 not a number.
-fn tiny_float(bits: u16) -> f32 {
+pub(crate) fn tiny_float(bits: u16) -> f32 {
     let mantissa = f32::from(bits & 0x1f);
     let exponent = i32::from((bits >> 5) & 0xf);
     let sign = if bits & 0x200 != 0 { -1.0 } else { 1.0 };
@@ -291,7 +291,7 @@ fn tiny_float(bits: u16) -> f32 {
 }
 
 /// A half-precision float from the car state, as a normal `f32`.
-fn half_to_f32(bits: u16) -> f32 {
+pub(crate) fn half_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exponent = i32::from((bits >> 10) & 0x1f);
     let fraction = u32::from(bits & 0x03ff);
@@ -391,6 +391,50 @@ fn message_info(message: &[u8], info: &mut MatchInfo) {
     }
     if info.car.is_none() {
         info.car = car_name(message);
+    }
+}
+
+/// Every car model carried by class-25 dataset-2 messages in one datagram.
+/// The recording knows which sender (machine) sent it, so the model belongs to
+/// that machine's own player car; AI cars have no player-setup message and
+/// take their model from the game's driver pick instead.
+pub fn car_models(datagram: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = datagram;
+    while let Some((packet, after)) = split_packet(rest) {
+        rest = after;
+        if let Some(payload) = packet {
+            bundle_models(payload, &mut out);
+        }
+    }
+    out
+}
+
+fn bundle_models(payload: &[u8], out: &mut Vec<String>) {
+    let mut data = payload;
+    let Some(size) = number(&mut data) else {
+        return;
+    };
+    if size as usize + 5 != payload.len() || take(&mut data, 1) != Some(&[0x0f]) {
+        return;
+    }
+    loop {
+        let message = match number(&mut data) {
+            Some(0) | None => return,
+            Some(length) => match take(&mut data, length as usize) {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        if message.len() >= 6
+            && message[0] == 0x02
+            && u32_at(message, 1) >> 22 == crate::classes::CLASS_PLAYER_SETUP
+            && message[5] == 2
+        {
+            if let Some(name) = car_name(&message[6..]) {
+                out.push(name);
+            }
+        }
     }
 }
 
@@ -867,6 +911,23 @@ mod tests {
             match_info(&packet(&bundle(&[&pontiac]))).setup,
             Some((7, 14))
         );
+    }
+
+    #[test]
+    fn reads_car_models_from_class25_dataset_two() {
+        let mut car = vec![0x02];
+        car.extend_from_slice(&((crate::classes::CLASS_PLAYER_SETUP << 22) | 0x101).to_le_bytes());
+        car.push(2);
+        car.extend_from_slice(&[2, 0, 0, 0]);
+        car.extend_from_slice(b"Supercar_04\0");
+        car.resize(car.len() + 16, 0);
+        let datagram = packet(&bundle(&[&car]));
+        assert_eq!(car_models(&datagram), vec!["Supercar_04".to_string()]);
+        // Dataset 1 (player data) can contain a model string but is not the
+        // vehicle assignment; older captures have none in it anyway.
+        let mut player = car.clone();
+        player[5] = 1;
+        assert!(car_models(&packet(&bundle(&[&player]))).is_empty());
     }
 
     #[test]

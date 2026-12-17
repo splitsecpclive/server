@@ -84,6 +84,10 @@ pub struct Replay {
     pub frames: Vec<Frame>,
     pub events: Vec<Event>,
     pub cars: Vec<Car>,
+    /// Each sender's own player car model (class-25 dataset 2), as recorded.
+    /// AI cars have no player-setup message, so only the human player's car
+    /// carries its model here; see `standin_drive` for the per-model profile.
+    pub models: std::collections::HashMap<u32, String>,
 }
 
 /// The game's half-float positions wrap inside a cell. This is the size used
@@ -206,6 +210,8 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
     // The room state's slots (car-number order) and each slot's car.
     let mut room: Option<[u32; 8]> = None;
     let mut slot_cars: HashMap<u32, (u32, bool)> = HashMap::new();
+    // Each sender's own car model, from its class-25 dataset 2.
+    let mut models: HashMap<u32, String> = HashMap::new();
     while data.len() >= 10 {
         let time_ms = take_u32(&mut data)?;
         let sender = take_u32(&mut data)?;
@@ -215,6 +221,9 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         }
         let (datagram, tail) = data.split_at(length);
         data = tail;
+        for model in raceprotocol::car_models(datagram) {
+            models.entry(sender).or_insert(model);
+        }
         for (event, key) in raceprotocol::race_events(datagram) {
             // Only the machine that runs a car sends its power plays, wrecks
             // and resets (verified 2026-12-07 against both senders); takedowns
@@ -280,6 +289,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
                     frames,
                     events,
                     cars,
+                    models,
                 });
             }
         }
@@ -293,6 +303,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
         frames,
         events,
         cars,
+        models,
     })
 }
 

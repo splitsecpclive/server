@@ -313,6 +313,22 @@ pub trait Accounts: Send + Sync {
     fn untracked_replays(&self) -> Result<Vec<(Uuid, String)>, String> {
         Ok(Vec::new())
     }
+
+    /// The latest recorded replays for a track, with their private file names.
+    /// At most `limit` rows, newest first.
+    fn track_replays(&self, _track: i16, _limit: i64) -> Result<Vec<(Uuid, String)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Stores a track's compiled drive profile JSON (see `standin_drive`).
+    fn drive_profile_save(&self, _track: i16, _profile: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A track's last compiled drive profile JSON, if any.
+    fn drive_profile(&self, _track: i16) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// The names the game may create accounts under: 1 to 16 of a safe subset,
@@ -1171,6 +1187,45 @@ impl Accounts for Database {
                 &[],
             )
             .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn track_replays(&self, track: i16, limit: i64) -> Result<Vec<(Uuid, String)>, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query(
+                "SELECT id, replay_file FROM matches
+                 WHERE ended_at IS NOT NULL AND track = $1 AND replay_file IS NOT NULL
+                 ORDER BY ended_at DESC, id DESC LIMIT $2",
+                &[&track, &limit.clamp(1, 256)],
+            )
+            .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn drive_profile_save(&self, track: i16, profile: &str) -> Result<(), String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "INSERT INTO road_drive_profiles (track, profile) VALUES ($1, $2)
+                 ON CONFLICT (track) DO UPDATE SET profile = excluded.profile, built_at = now()",
+                &[&track, &profile],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn drive_profile(&self, track: i16) -> Result<Option<String>, String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .query_opt(
+                "SELECT profile FROM road_drive_profiles WHERE track = $1",
+                &[&track],
+            )
+            .map(|row| row.map(|row| row.get(0)))
             .map_err(|e| e.to_string())
     }
 

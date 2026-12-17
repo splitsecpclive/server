@@ -204,6 +204,7 @@ struct ActiveMatch {
     room: Option<[u32; 8]>,
     slot_cars: HashMap<u32, (u32, bool)>,
     cars_cache: Vec<crate::replay::Car>,
+    models: HashMap<u32, String>,
 }
 
 /// A private, append-only file of the datagrams a race carried.
@@ -611,6 +612,9 @@ impl Table {
                         updates.push(MatchUpdate::Car(match_id, sender, car));
                     }
                 }
+                for model in crate::raceprotocol::car_models(datagram) {
+                    active.models.entry(sender).or_insert(model);
+                }
                 let mut replay_broken = false;
                 if let Some(replay) = &mut active.replay {
                     replay_broken = replay
@@ -780,6 +784,7 @@ impl Table {
                                 frames: active.frames_buf.clone(),
                                 events: active.events_buf.clone(),
                                 cars: active.cars_cache.clone(),
+                                models: active.models.clone(),
                             };
                             crate::roads::live_after_frames(
                                 Arc::clone(accounts),
@@ -1006,6 +1011,7 @@ impl Table {
                 room: None,
                 slot_cars: Default::default(),
                 cars_cache: Vec::new(),
+                models: Default::default(),
             },
         );
         self.live.begin(
@@ -1081,16 +1087,20 @@ impl RaceTunnel {
 
     /// The accounts store, for recording matches and their replay files.
     pub fn set_accounts(&mut self, accounts: Arc<dyn Accounts>) {
-        self.table.lock().expect("tunnel lock").accounts = Some(accounts);
+        let mut table = self.table.lock().expect("tunnel lock");
+        table.accounts = Some(Arc::clone(&accounts));
+        for fake in table.fakes.values_mut() {
+            fake.set_accounts(Some(Arc::clone(&accounts)));
+        }
     }
 
     /// Answers ports to and from `pid` with the stand-in station instead of
     /// forwarding them (`SPLITSECPC_STANDIN_PEER`).
     pub fn enable_fake_station(&mut self, pid: u32, name: &str) {
         let mut table = self.table.lock().expect("tunnel lock");
-        table
-            .fakes
-            .insert(pid, crate::fakestation::FakeStation::new(pid, name));
+        let mut fake = crate::fakestation::FakeStation::new(pid, name);
+        fake.set_accounts(table.accounts.clone());
+        table.fakes.insert(pid, fake);
         log_info!("Race tunnel: stand-in station PID {pid} ({name}) answering its ports");
     }
 
@@ -1220,6 +1230,7 @@ impl RaceTunnel {
                 room: None,
                 slot_cars: Default::default(),
                 cars_cache: Vec::new(),
+                models: Default::default(),
             },
         );
         table.live.begin(
@@ -1444,9 +1455,10 @@ impl RaceTunnel {
         }
         for _ in 0..r.u32()? {
             let saved = r.buffer()?;
-            let fake = crate::fakestation::FakeStation::restore(saved)?;
+            let mut fake = crate::fakestation::FakeStation::restore(saved)?;
             let pid = fake.pid();
             let mut table = self.table.lock().expect("tunnel lock");
+            fake.set_accounts(table.accounts.clone());
             table.fakes.insert(pid, fake);
         }
         Some(())

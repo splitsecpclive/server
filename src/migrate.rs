@@ -41,6 +41,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0008_road_sender_calibration",
         include_str!("../migrations/0008_road_sender_calibration.sql"),
     ),
+    (
+        "0009_road_drive_profiles",
+        include_str!("../migrations/0009_road_drive_profiles.sql"),
+    ),
 ];
 
 /// The lock both a deploy hook and a manual run take, so that two of them
@@ -207,5 +211,13 @@ mod tests {
                 "{table}"
             );
         }
+    }
+
+    #[test]
+    fn the_drive_profile_table_is_created() {
+        let migration = MIGRATIONS[8].1;
+        assert!(migration.contains("CREATE TABLE road_drive_profiles"));
+        assert!(migration.contains("track smallint PRIMARY KEY"));
+        assert!(migration.contains("profile text NOT NULL"));
     }
 }

@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::accounts::Accounts;
 use crate::raceprotocol::RaceEvent;
@@ -440,7 +440,7 @@ pub fn anchor(track: i16) -> Option<(u16, [f32; 3])> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoadNode {
     pub node: u16,
     /// Positions recorded on this node.
@@ -460,7 +460,7 @@ pub struct RoadNode {
     pub measured: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoadMap {
     pub track: i16,
     pub matches: u32,
@@ -474,7 +474,7 @@ pub struct RoadMap {
     pub report: Report,
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Report {
     pub pairs_seen: usize,
     pub pairs_kept: usize,
@@ -1339,6 +1339,11 @@ pub fn update(accounts: &dyn Accounts, replay_dir: &Path) -> Result<Vec<i16>, St
     }
     for &track in &tracks {
         rebuild(accounts, track)?;
+        // A road map is useful for drawing even without a drive profile; the
+        // profile is best-effort until recorded speed data exists.
+        if let Err(error) = crate::standin_drive::rebuild(accounts, track, replay_dir) {
+            log_warn!("Drive profile: track {track}: {error}");
+        }
     }
     Ok(tracks)
 }
@@ -1489,6 +1494,7 @@ pub fn read_csv(text: &str) -> Result<Replay, String> {
         frames,
         events: Vec::new(),
         cars: Vec::new(),
+        models: HashMap::new(),
     })
 }
 
@@ -1551,6 +1557,7 @@ mod tests {
             frames,
             events: Vec::new(),
             cars: Vec::new(),
+            models: HashMap::new(),
         }
     }
 
@@ -1576,6 +1583,7 @@ mod tests {
             frames,
             events: Vec::new(),
             cars: Vec::new(),
+            models: HashMap::new(),
         }
     }
 
