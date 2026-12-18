@@ -125,9 +125,14 @@ host's slot/gather lifecycle messages required by the race protocol.
   every track whose road map was rebuilt. A server with a missing profile
   table or empty profile row logs and keeps using the old path.
 - Runtime: `SPLITSECPC_STANDIN_AI=1` (off by default; requires peer stand-ins)
-  makes a stand-in stay in the race at peer state 9; once every human racer is
-  back in lobby state 2, it parks its car and leaves the race for the lobby
-  too. The variable is read by
+  makes a stand-in stay in the race at peer state 9; once every human racer
+  has finished (peer states 10/11) or is back in lobby state 2, it parks its
+  car and leaves the race for the lobby too. Leaving at the host's finish
+  state 10 (before its results state 11, ~64 ms later in captures) is what
+  keeps rematches clean: if the stand-ins are still racing when the host
+  leaves the race, the host abandons its local slot and creates a new slot
+  handle at lobby state 2, and the stale old slot is filled with an AI car in
+  the next race (seen live 2026-12-18). The variable is read by
   `FakeStation::new`, which runs in whichever process owns the tunnel: with
   the separate tunnels process (`SPLITSECPC_TUNNELS`), set it on the tunnels
   process too. A restored station follows the current setting rather than the

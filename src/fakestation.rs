@@ -3836,7 +3836,8 @@ impl FakeStation {
                         peer.pending_slot_upd.clear();
                         if !ai_slot {
                             // AI stand-ins clean these up together once
-                            // every human peer is back in the lobby.
+                            // every human peer has finished or is back in
+                            // the lobby (see `maybe_leave_ai_race`).
                             peer.own_gamemode = 0;
                             peer.host_copy_handles.clear();
                         }
@@ -4340,9 +4341,16 @@ impl FakeStation {
         }
     }
 
-    /// Once every human peer sharing our sessions has left the race and is
-    /// back in lobby state 2, the AI stand-in leaves the race for the lobby
-    /// too: park the car, delete the race objects and reset the slot.
+    /// Once every human peer sharing our sessions has finished the race
+    /// (peer states 10/11) or is back in lobby state 2, the AI stand-in
+    /// leaves the race for the lobby too: park the car, delete the race
+    /// objects and reset the slot. Leaving at the host's finish state (10,
+    /// ~64 ms before its results state 11) matters for rematches: the host
+    /// decides at the race-end transition whether to reset its own race
+    /// objects and reuse its slot, or to abandon them and create a new local
+    /// slot at state 2. If the stand-ins are still racing at that point, the
+    /// host takes the second path and the abandoned slot is filled by an AI
+    /// car in the next race (seen live 2026-12-18).
     fn maybe_leave_ai_race(&mut self, now: Instant, out: &mut Vec<Out>) {
         if !self.ai_slot {
             return;
@@ -4357,12 +4365,14 @@ impl FakeStation {
             return;
         }
         let raced = targets.iter().any(|pid| self.peers[pid].racing);
-        let all_lobby = targets.iter().all(|pid| self.peers[pid].peer_state == 2);
-        if !(raced && all_lobby) {
+        let all_done = targets
+            .iter()
+            .all(|pid| matches!(self.peers[pid].peer_state, 2 | 10 | 11));
+        if !(raced && all_done) {
             return;
         }
         log_info!(
-            "Stand-in: leaving the race for the lobby (all {} human peer(s) in the lobby) on {} session(s)",
+            "Stand-in: leaving the race for the lobby (all {} human peer(s) finished or in the lobby) on {} session(s)",
             targets.len(),
             targets.len()
         );
@@ -5979,7 +5989,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_leaves_the_race_for_the_lobby_once_all_humans_are_back() {
+    fn ai_leaves_the_race_for_the_lobby_once_all_humans_have_finished() {
         let now = Instant::now();
         let mut fake = FakeStation::new(1024, "ARMSTRONG");
         fake.ai_slot = true;
@@ -6008,8 +6018,8 @@ mod tests {
         }
         assert!(fake.peers[&1000].racing && fake.peers[&1005].racing);
 
-        // The host returns to the lobby while the guest is still racing:
-        // the stand-in stays in the race for that guest.
+        // The host finishes and returns to the lobby while the guest is
+        // still racing: the stand-in stays in the race for that guest.
         for value in [10, 11, 2] {
             out.clear();
             let message = state(&fake, value);
@@ -6018,16 +6028,20 @@ mod tests {
         assert_eq!(fake.peers[&1000].peer_state, 2);
         assert_ne!(fake.peers[&1000].own_gamemode, 0);
         assert!(!fake.peers[&1000].host_copy_handles.is_empty());
+        assert!(fake.peers[&1000].racing);
 
-        // The guest also returns: now every human is in the lobby, so the
-        // stand-in leaves the race too while keeping its session and car
-        // handle for a rematch.
+        // The guest finishes too: now every human has finished, so the
+        // stand-in leaves at state 10 (before the host's results state 11
+        // and lobby cleanup) while keeping its session and car handle for a
+        // rematch.
         for value in [10, 11, 2] {
             out.clear();
             let message = state(&fake, value);
             fake.on_update(1005, &message, now, &mut out);
+            if value == 10 {
+                assert!(!out.is_empty(), "leaves as soon as the last human finishes");
+            }
         }
-        assert!(!out.is_empty());
         for pid in [1000, 1005] {
             let peer = &fake.peers[&pid];
             assert_eq!(peer.peer_state, 2);
