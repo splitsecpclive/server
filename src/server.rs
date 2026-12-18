@@ -1,7 +1,7 @@
 //! The authentication server and the secure server. Formats other than what the
 //! README lists as verified follow other Quazal games and are assumptions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +74,10 @@ pub fn race_tunnel_port() -> u16 {
 pub(crate) const MAX_FRAGMENT: usize = 900;
 pub(crate) const RESEND_AFTER: Duration = Duration::from_millis(1500);
 pub(crate) const RESEND_TRIES: u8 = 8;
+/// Stand-in `NAT` 2 probe requests are spaced this far apart instead of
+/// going out together: two in one tick can leave the first target unprobed
+/// (seen with two stand-ins in a lobby).
+const STANDIN_PROBE_GAP: Duration = Duration::from_millis(400);
 /// Silence after which a client is pinged, and again as long as it lasts.
 const PING_AFTER: Duration = Duration::from_secs(10);
 /// Silence after which a client is dropped. The game can be quiet for long
@@ -277,6 +281,11 @@ pub struct Server {
     calls: u32,
     /// When to answer the polls of games still silent since a restore.
     pub answer_polls_at: Option<Instant>,
+    /// Stand-in NAT probe requests waiting for their turn: (player to ask,
+    /// stand-in PID, URL), sent at most one per `tick`.
+    pending_standin_probes: VecDeque<(u32, u32, String)>,
+    /// When the last stand-in probe request went out.
+    last_standin_probe: Option<Instant>,
 }
 
 fn unix_time() -> u32 {
@@ -341,6 +350,8 @@ impl Server {
             limits: Limits::default(),
             calls: 0,
             answer_polls_at: None,
+            pending_standin_probes: VecDeque::new(),
+            last_standin_probe: None,
         }
     }
 
@@ -751,16 +762,31 @@ impl Server {
                     .stations_for(notice.to, notice.source)
                     .and_then(|urls| urls.into_iter().next());
                 if let Some(url) = url {
-                    log_info!(
-                        "Probe: asking PID {} to probe the stand-in PID {}",
-                        notice.to,
-                        notice.source
-                    );
-                    let own = Writer::default().string(&url).0;
-                    self.call_client(notice.to, PROTOCOL_NAT, 2, &own);
+                    self.pending_standin_probes
+                        .push_back((notice.to, notice.source, url));
                 }
             }
         }
+        self.send_pending_standin_probes(Instant::now());
+    }
+
+    /// Sends queued stand-in NAT probe requests one at a time, spaced by
+    /// `STANDIN_PROBE_GAP`: two requests sent together can leave the first
+    /// stand-in unprobed (and behind a relay, without a working session).
+    fn send_pending_standin_probes(&mut self, now: Instant) {
+        if self
+            .last_standin_probe
+            .is_some_and(|last| now.saturating_duration_since(last) < STANDIN_PROBE_GAP)
+        {
+            return;
+        }
+        let Some((to, source, url)) = self.pending_standin_probes.pop_front() else {
+            return;
+        };
+        self.last_standin_probe = Some(now);
+        log_info!("Probe: asking PID {to} to probe the stand-in PID {source}");
+        let own = Writer::default().string(&url).0;
+        self.call_client(to, PROTOCOL_NAT, 2, &own);
     }
 
     /// Resends what was not acknowledged, pings silent clients and drops dead
@@ -2741,5 +2767,27 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(accepted, [1]);
+    }
+
+    #[test]
+    fn stand_in_nat_probe_requests_are_spaced_apart() {
+        let mut server = Server::new(Service::Secure, config());
+        server.pending_standin_probes.push_back((
+            1000,
+            1024,
+            "prudp:/address=127.0.0.1;port=1".into(),
+        ));
+        server.pending_standin_probes.push_back((
+            1000,
+            1025,
+            "prudp:/address=127.0.0.1;port=2".into(),
+        ));
+        let now = Instant::now();
+        server.send_pending_standin_probes(now);
+        assert_eq!(server.pending_standin_probes.len(), 1, "one at a time");
+        server.send_pending_standin_probes(now + Duration::from_millis(100));
+        assert_eq!(server.pending_standin_probes.len(), 1, "still too soon");
+        server.send_pending_standin_probes(now + STANDIN_PROBE_GAP);
+        assert!(server.pending_standin_probes.is_empty());
     }
 }

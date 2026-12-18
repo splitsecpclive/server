@@ -880,13 +880,15 @@ After the guest has sent its slot and stayed `grace` (default 4 s), the
 server sends it a PRUDP DISCONNECT from the fake host and removes the lobby
 with a `NOTIFY_GONE` notification (`kind 109000`, `[1, 0]` observed live), so
 the guest game creates its own lobby/host as when a real host leaves. The
-former host AI is not discarded: its station is retired and immediately
-re-enabled as a normal guest stand-in under the same account/PID and static
-pool display name. The server then waits up to 20 s for the guest's own
-lobby: when the guest registers a public lobby it skips the 12 s
-`standin_delay` for that lobby, so once the guest joins the new lobby the
-converted former seat-warmer AI is added first plus another AI stand-in (three
-participants at once). They leave as real players join, with none once three
+former host's station is retired completely rather than reused in the guest's
+next lobby (the guest game still has that PID cached and does not probe a new
+station URL for it, so behind a relay that stand-in's tunnel port never learns
+the guest's address; every other stand-in would still sync). The server then
+waits up to 20 s for the guest's own lobby: when the guest registers a public
+lobby it skips the 12 s `standin_delay` for that lobby, so once the guest
+joins the new lobby two fresh AI stand-ins are added at once (three
+participants) and the server spaces their `NAT` 2 probe requests 400 ms apart
+so both are probed. They leave as real players join, with none once three
 real players are in. If the guest registers a non-public lobby or no public
 lobby appears within the wait, a fresh pre-hosted lobby for that mode may be
 armed again, but only when no real public lobby of that mode is open. With

@@ -278,11 +278,9 @@ pub struct Matchmaking {
     /// its map still needs the most data and rotate to another track.
     /// Transient: not saved.
     seat_warmer_track_check: BTreeMap<u8, Instant>,
-    /// After a handoff, the guest whose new public lobby should receive the
-    /// rejoining AI stand-ins at once, and how long to wait for it.
+    /// After a handoff, the guest whose new public lobby should receive
+    /// fresh stand-ins at once, and how long to wait for it.
     seat_warmer_rejoin: BTreeMap<u8, SeatWarmerRejoin>,
-    /// Transient: the seat-warmer PID being converted to a guest stand-in.
-    seat_warmer_converting: Option<u32>,
     /// Next account/display index for a new stand-in station, kept across
     /// retirements so names and accounts are never reused for another pid.
     next_standin: usize,
@@ -717,8 +715,8 @@ impl Matchmaking {
 
     /// Called from the secure server's tick: arms missing seat-warmer lobbies
     /// (when no real public lobby of that mode exists) and hands a ready one
-    /// over to its guest, converting the fake host into a guest stand-in that
-    /// rejoins the guest's new lobby as soon as it appears.
+    /// over to its guest, retiring the fake host and warming the guest's own
+    /// lobby with fresh stand-ins once it appears.
     pub fn tick_seat_warmer(&mut self) {
         let now = Instant::now();
         self.seat_warmer_rejoin
@@ -793,16 +791,18 @@ impl Matchmaking {
                         until: now + SEAT_WARMER_REJOIN_WAIT,
                     },
                 );
-                self.seat_warmer_converting = Some(seat.pid);
             }
             self.remove(seat.gathering);
-            self.seat_warmer_converting = None;
         }
     }
 
     /// Removes the seat-warmer station's identity and retires its fake host.
-    /// On a handoff the same station is converted at once into a normal guest
-    /// stand-in so it can rejoin its guest's new lobby.
+    /// The station is not reused in the guest's next lobby: the guest game
+    /// still has its PID cached from the pre-hosted lobby and never probes
+    /// the new station URL, so only a fresh stand-in PID syncs behind a
+    /// relay (the former host's tunnel port never learns the guest's
+    /// address). Fresh stand-ins are allocated for the guest's lobby
+    /// instead.
     fn cleanup_seat_warmer(&mut self, pid: u32) {
         let mode = self
             .seat_warmers
@@ -811,37 +811,12 @@ impl Matchmaking {
         if let Some(mode) = mode {
             self.seat_warmers.remove(&mode);
         }
-        let converting = self.seat_warmer_converting == Some(pid);
-        let name = self
-            .standins
-            .iter()
-            .find(|standin| standin.pid == pid)
-            .map(|standin| standin.name.clone())
-            .or_else(|| self.names.get(&pid).cloned());
         if let Some(tunnel) = &mut self.race_tunnel {
             tunnel.retire_seat_warmer(pid);
-            if converting {
-                if let Some(name) = &name {
-                    tunnel.enable_fake_station(pid, name);
-                }
-            }
         }
-        if converting {
-            // Keep its identity and move it to the front of the pool so the
-            // guest's new lobby gets it back first, next to another AI.
-            if let Some(index) = self.standins.iter().position(|standin| standin.pid == pid) {
-                let standin = self.standins.remove(index);
-                self.standins.insert(0, standin);
-            }
-            log_info!(
-                "Public lobby: seat warmer PID {pid} rejoining as guest stand-in {}",
-                name.as_deref().unwrap_or("")
-            );
-        } else {
-            self.standins.retain(|standin| standin.pid != pid);
-            self.stations.remove(&pid);
-            self.names.remove(&pid);
-        }
+        self.standins.retain(|standin| standin.pid != pid);
+        self.stations.remove(&pid);
+        self.names.remove(&pid);
     }
 
     /// Runs any delayed stand-in top-ups whose time has come.
@@ -2611,7 +2586,7 @@ impl Matchmaking {
                     self.seat_warmer_rejoin.remove(&mode);
                     if public {
                         log_info!(
-                            "Public lobby: seat-warmer guest PID {pid} created lobby {}; adding the rejoining stand-ins at once",
+                            "Public lobby: seat-warmer guest PID {pid} created lobby {}; adding fresh stand-ins at once",
                             self.last_id
                         );
                     } else {
@@ -3144,32 +3119,34 @@ mod tests {
 
         // A new guest joins and stays; once the tunnel reports the seat
         // warmer ready, the lobby is removed, its guest is told it is gone,
-        // and the fake host is converted into a guest stand-in for the
-        // guest's own new lobby.
+        // and the fake host's identity is retired rather than reused in the
+        // guest's next lobby.
         assert_eq!(lobby.join(1003, id, "").unwrap(), ());
         tunnel_state.lock().unwrap().ready = Some(seat.0);
         lobby.tick_seat_warmer();
         assert!(!lobby.gatherings.contains_key(&id));
         assert!(!lobby.seat_warmers.contains_key(&0));
         assert!(!lobby.is_seat_warmer(seat.0));
-        assert!(lobby.is_standin(seat.0), "kept as a guest stand-in");
-        assert_eq!(lobby.standins[0].pid, seat.0, "moved to the front");
+        assert!(!lobby.is_standin(seat.0), "not reused in the guest lobby");
+        assert!(lobby.standins.is_empty());
+        assert!(!lobby.names.contains_key(&seat.0));
+        assert!(!lobby.stations.contains_key(&seat.0));
         assert!(lobby.take_notices().iter().any(|notice| {
             notice.to == 1003 && notice.kind == NOTIFY_GONE && notice.source == seat.0
         }));
         let retired = tunnel_state.lock().unwrap().retired.clone();
         assert!(retired.contains(&seat.0));
         assert!(
-            tunnel_state.lock().unwrap().peers.contains(&seat.0),
-            "enabled again as a normal guest stand-in"
+            !tunnel_state.lock().unwrap().peers.contains(&seat.0),
+            "the retired seat warmer is not re-enabled"
         );
         // No fresh seat-warmer lobby is armed while waiting for the guest.
         lobby.tick_seat_warmer();
         assert!(lobby.seat_warmers.is_empty());
         assert!(lobby.public_lobbies().is_empty());
 
-        // The guest creates its own public lobby: ARMSTRONG and another AI
-        // join immediately (no 12 s top-up delay).
+        // The guest creates its own public lobby: two fresh AI stand-ins
+        // join immediately (no 12 s top-up delay), not the former host.
         let register = gathering(0, 0, 1, &[]).write(Writer::default()).0;
         let answer = lobby.call(1003, 1, &register).unwrap().unwrap();
         let new_id = u32::from_le_bytes(answer[..4].try_into().unwrap());
@@ -3178,25 +3155,27 @@ mod tests {
         let participants = lobby.gatherings[&new_id].participants.clone();
         assert_eq!(participants.len(), 3);
         assert_eq!(participants[0], 1003, "guest host first");
-        assert_eq!(participants[1], seat.0, "ARMSTRONG rejoined");
-        let other = participants[2];
-        assert!(lobby.is_standin(other));
-        assert_eq!(lobby.names[&seat.0], "ARMSTRONG");
-        assert_eq!(lobby.names[&other], "SMITH");
+        let (first, second) = (participants[1], participants[2]);
+        assert!(lobby.is_standin(first) && lobby.is_standin(second));
+        assert_ne!(first, seat.0);
+        assert_ne!(second, seat.0);
+        assert_eq!(lobby.names[&first], "SMITH");
+        assert_eq!(lobby.names[&second], "KNOWLER");
         assert!(lobby.standin_due.is_empty(), "no delayed top-up needed");
         // The stand-ins leave as real players fill the lobby (one goes when
-        // a second real player joins, the other at the third), while the
-        // converted AI stays in the stand-in pool for another lobby.
+        // a second real player joins, the other at the third), and remain in
+        // the stand-in pool for another lobby.
         for real in [1004, 1005] {
             lobby.register_stations(real, vec![format!("prudp:/address=10.0.0.{real};port=1")]);
         }
         lobby.join(1004, new_id, "").unwrap();
-        assert_eq!(lobby.gatherings[&new_id].participants, [1003, seat.0, 1004]);
+        assert_eq!(lobby.gatherings[&new_id].participants, [1003, first, 1004]);
         lobby.join(1005, new_id, "").unwrap();
         assert_eq!(lobby.gatherings[&new_id].participants, [1003, 1004, 1005]);
         assert!(
-            lobby.standins.iter().any(|standin| standin.pid == seat.0),
-            "the former seat warmer remains a pool stand-in"
+            lobby.standins.iter().any(|standin| standin.pid == first)
+                && lobby.standins.iter().any(|standin| standin.pid == second),
+            "the fresh stand-ins stay in the pool"
         );
         // The real public lobby keeps a fresh seat-warmer lobby from arming.
         lobby.tick_seat_warmer();

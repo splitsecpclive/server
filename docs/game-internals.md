@@ -204,13 +204,16 @@ functions above.
    state, and after the 4 s grace the fake host disconnects and the lobby is
    removed with `NOTIFY_GONE`. The guest stays alive and creates a fresh
    public lobby (it becomes owner/host) ~8 s after the leave. The former
-   host AI keeps its account/PID and static display name: its station is
-   retired and re-enabled as a normal guest stand-in at the front of the
-   pool. The server waits up to 20 s for the guest's own lobby
-   (`seat_warmer_rejoin`); when the guest registers a public lobby it skips
-   the 12 s top-up delay, so the guest's join immediately gets the converted
-   former seat-warmer AI plus one other AI (normal 3-participant top-up,
-   AIs leaving as three real players fill the lobby). A private guest lobby
+   host's station is retired completely (its account/PID is not reused as a
+   stand-in for the guest's next lobby: the guest game caches that PID from
+   the pre-hosted lobby and never sends the NAT probe for its new station
+   URL, so behind a relay its tunnel port never learns the guest's address
+   and only one stand-in would sync). The server waits up to 20 s for the
+   guest's own lobby (`seat_warmer_rejoin`); when the guest registers a
+   public lobby it skips the 12 s top-up delay and allocates two fresh AI
+   stand-ins (normal 3-participant top-up, AIs leaving as three real players
+   fill the lobby); the server also spaces its `NAT` 2 probe requests 400 ms
+   apart so both stand-ins get probed. A private guest lobby
    or an expired wait lets a fresh pre-hosted lobby be armed for that mode,
    but only when no real public lobby of that mode is open; a failed
    creation retries after 5 s. By default one seat warmer runs per game
