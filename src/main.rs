@@ -97,6 +97,9 @@ Environment:
                        peer with; needs SPLITSECPC_RACE_TUNNEL (default: off)
   SPLITSECPC_PEER_PASSWORD
                        their shared login password (default: password)
+  SPLITSECPC_PEER_ALLOWLIST
+                       comma-separated account names that may trigger
+                       peering; unset or empty allows every local account
   SPLITSECPC_RACE_TUNNEL_PORT
                        first race tunnel port (default: 31200)
   SPLITSECPC_STANDIN   enable a fake third player in public lobbies

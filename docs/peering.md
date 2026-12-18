@@ -11,8 +11,27 @@ against live Revised (`live.splitsecond.dev:31120`), Back on Air's local
 SPLITSECPC_PEERS=revised=live.splitsecond.dev:31120,boa=host:port   # [label=]host:port, at most 8; unset = standalone
 SPLITSECPC_PEER_PASSWORD=password             # the default password (Revised's literal one)
 SPLITSECPC_PEER_PASSWORD_BOA=...              # one peer's own, by its label (upper case, other characters as _)
+SPLITSECPC_PEER_ALLOWLIST=WentTheFox          # optional: only these account names may trigger peering
 SPLITSECPC_RACE_TUNNEL=<ip>                   # required, or peering stays off
 ```
+
+### Peer allowlist
+
+`SPLITSECPC_PEER_ALLOWLIST` is a comma-separated list of local account names
+(matched case-insensitively; unset or empty leaves every local account able to
+trigger peering, as before). With it set:
+
+- Only an allowlisted signed-in account gets a shadow on a peer and can bring
+  the observer online. When no allowlisted account is signed in, peering is
+  completely idle (no peer sockets), even if stand-ins are enabled.
+- A local public lobby is mirrored only if one of its local participants is
+  allowlisted. That lobby is then mirrored whole, with temporary shadows for
+  its other local participants; when the allowlisted player leaves, those
+  temporary shadows and the mirror go, and no unrelated lobby is ever shown.
+- Joins into a peer's lobby are forwarded only for a peer lobby holding an
+  allowlisted local player; other local players' joins are ignored.
+- A non-allowlisted player who is not in a lobby with an allowlisted player
+  has no shadow on any peer and does not appear there.
 
 A peer is a `PeerSpec` (`src/peer.rs`): a stable label (logs, the database key of its players,
 its password variable; defaults to the host part of the address), its address and its

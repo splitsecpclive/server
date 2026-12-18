@@ -1942,6 +1942,9 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             log_warn!("SPLITSECPC_PEERS needs SPLITSECPC_RACE_TUNNEL; peering is off");
         } else {
             log_info!("Peering with {} server(s)", peers.peers.len());
+            if let Some(allowlist) = &peers.allowlist {
+                log_info!("Peering allowlist: {allowlist} (only these accounts trigger peering)");
+            }
             notifications = true;
             peering = true;
             let handle = peer::start(

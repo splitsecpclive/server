@@ -71,9 +71,51 @@ pub struct PeerSpec {
     pub password: String,
 }
 
+/// Account names allowed to trigger peering (`SPLITSECPC_PEER_ALLOWLIST`).
+/// Matching is case-insensitive, as account names are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowlist {
+    names: std::collections::BTreeSet<String>,
+}
+
+impl Allowlist {
+    /// Comma-separated account names; empty entries are ignored. `None`
+    /// when there is no name at all, which leaves peering unrestricted.
+    pub fn parse(list: &str) -> Option<Self> {
+        let names: std::collections::BTreeSet<String> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        (!names.is_empty()).then_some(Self { names })
+    }
+
+    pub fn allows(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.names.contains(&name)
+    }
+}
+
+impl std::fmt::Display for Allowlist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = self.names.iter();
+        if let Some(name) = names.next() {
+            f.write_str(name)?;
+            for name in names {
+                write!(f, ", {name}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub peers: Vec<PeerSpec>,
+    /// Only these account names take part in peering; `None` allows every
+    /// local account, as before.
+    pub allowlist: Option<Allowlist>,
 }
 
 /// `SPLITSECPC_PEER_PASSWORD_<LABEL>`: the label upper-cased, anything but
@@ -101,7 +143,11 @@ impl PeerConfig {
         let list = std::env::var("SPLITSECPC_PEERS").ok()?;
         let default =
             std::env::var("SPLITSECPC_PEER_PASSWORD").unwrap_or_else(|_| "password".to_string());
-        Self::parse(&list, &default, |name| std::env::var(name).ok())
+        let mut config = Self::parse(&list, &default, |name| std::env::var(name).ok())?;
+        config.allowlist = std::env::var("SPLITSECPC_PEER_ALLOWLIST")
+            .ok()
+            .and_then(|names| Allowlist::parse(&names));
+        Some(config)
     }
 
     pub fn parse(
@@ -135,7 +181,10 @@ impl PeerConfig {
                 password,
             });
         }
-        (!peers.is_empty()).then_some(Self { peers })
+        (!peers.is_empty()).then_some(Self {
+            peers,
+            allowlist: None,
+        })
     }
 }
 
@@ -405,9 +454,18 @@ impl Manager {
     }
 
     /// Whether the peers are kept connected: while a real player is here, or
-    /// always when this server hosts stand-in stations of its own.
+    /// always when this server hosts stand-in stations of its own. With an
+    /// allowlist, only an allowlisted player (or a lobby holding one) can
+    /// bring the peers online; stand-ins alone do not.
     fn active(&self) -> bool {
-        self.hosting || !self.shadows.is_empty()
+        !self.shadows.is_empty() || (self.hosting && self.config.allowlist.is_none())
+    }
+
+    fn allows(&self, name: &str) -> bool {
+        self.config
+            .allowlist
+            .as_ref()
+            .is_none_or(|allowlist| allowlist.allows(name))
     }
 
     fn label(&self, peer: usize) -> &str {
@@ -448,7 +506,11 @@ impl Manager {
 
     fn intent(&mut self, intent: Intent) {
         match intent {
-            Intent::Present(player) => self.shadow(player, false),
+            Intent::Present(player) => {
+                if self.allows(&player.name) {
+                    self.shadow(player, false);
+                }
+            }
             Intent::Gone { pid } => {
                 // Tell the peers the player quit before the session closes:
                 // a dropped connection alone leaves them listed until the
@@ -985,13 +1047,37 @@ impl Manager {
         found
     }
 
+    /// Drops from `want` what the allowlist excludes: public lobbies without
+    /// an allowlisted participant, and joins to peer lobbies without one.
+    /// A lobby that does hold an allowlisted player is kept whole, with all
+    /// its local participants, so the peered lobby is complete.
+    fn restrict_snapshot(&self, want: &mut Snapshot) {
+        let Some(allowlist) = &self.config.allowlist else {
+            return;
+        };
+        want.lobbies.retain(|lobby| {
+            lobby
+                .participants
+                .iter()
+                .any(|player| allowlist.allows(&player.name))
+        });
+        let peered: HashSet<u32> = want
+            .joins
+            .iter()
+            .filter(|(player, _)| allowlist.allows(&player.name))
+            .map(|(_, gid)| *gid)
+            .collect();
+        want.joins.retain(|(_, gid)| peered.contains(gid));
+    }
+
     /// Brings the peers in line with `want`: our public lobbies shown there,
     /// their players in them, and our players inside theirs.
     fn reconcile(&mut self) {
         if !self.active() {
             return;
         }
-        let want = self.want.clone();
+        let mut want = self.want.clone();
+        self.restrict_snapshot(&mut want);
         // Stand-ins and the like have no sign-in of their own: they are
         // present exactly while a mirrored lobby holds them.
         let mut needed: HashSet<u32> = HashSet::new();
@@ -1480,6 +1566,106 @@ mod tests {
     }
 
     #[test]
+    fn the_allowlist_is_case_insensitive_and_optional() {
+        assert_eq!(Allowlist::parse(""), None);
+        assert_eq!(Allowlist::parse(" , "), None);
+        let allowlist = Allowlist::parse(" WentTheFox, Other ").unwrap();
+        assert!(allowlist.allows("wentthefox"));
+        assert!(allowlist.allows("OTHER"));
+        assert!(!allowlist.allows("Stranger"));
+        assert_eq!(allowlist.to_string(), "other, wentthefox");
+    }
+
+    fn test_player(pid: u32, name: &str) -> LocalPlayer {
+        LocalPlayer {
+            pid,
+            name: name.into(),
+            urls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_allowlist_keeps_only_lobbies_with_an_allowlisted_player() {
+        let (events, _) = channel();
+        let mut config = parse("peer=127.0.0.1:1").unwrap();
+        config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
+        let manager = Manager::new(config, None, false, events);
+        // Without an allowlist nothing changes.
+        let mut unrestricted = Snapshot {
+            lobbies: vec![LocalLobby {
+                gid: 1,
+                gathering: Gathering {
+                    kind: "ATVGameSession".into(),
+                    id: 1,
+                    owner: 1000,
+                    host: 1000,
+                    min: 2,
+                    max: 8,
+                    settings: [1, 0, 0, 0],
+                    description: "other".into(),
+                    tail: Vec::new(),
+                    participants: vec![1000],
+                },
+                participants: vec![test_player(1000, "Other")],
+            }],
+            joins: vec![(test_player(1000, "Other"), synthetic_gid(0, 9))],
+        };
+        Manager::new(parse("peer=127.0.0.1:1").unwrap(), None, false, channel().0)
+            .restrict_snapshot(&mut unrestricted);
+        assert_eq!(unrestricted.lobbies.len(), 1);
+        assert_eq!(unrestricted.joins.len(), 1);
+
+        let mut snapshot = Snapshot {
+            lobbies: vec![
+                LocalLobby {
+                    gid: 1,
+                    gathering: unrestricted.lobbies[0].gathering.clone(),
+                    participants: vec![test_player(1000, "Other")],
+                },
+                LocalLobby {
+                    gid: 2,
+                    gathering: Gathering {
+                        id: 2,
+                        owner: 1001,
+                        host: 1001,
+                        description: "peered".into(),
+                        participants: vec![1001, 1002],
+                        ..unrestricted.lobbies[0].gathering.clone()
+                    },
+                    participants: vec![test_player(1001, "Other"), test_player(1002, "wentthefox")],
+                },
+            ],
+            joins: vec![
+                (test_player(1000, "Other"), synthetic_gid(0, 9)),
+                (test_player(1001, "Other"), synthetic_gid(0, 10)),
+                (test_player(1002, "WentTheFox"), synthetic_gid(0, 10)),
+            ],
+        };
+        manager.restrict_snapshot(&mut snapshot);
+        assert_eq!(
+            snapshot
+                .lobbies
+                .iter()
+                .map(|lobby| lobby.gid)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        // The whole lobby is kept, both its allowlisted player and the
+        // other local player in it.
+        let participants: Vec<_> = snapshot.lobbies[0]
+            .participants
+            .iter()
+            .map(|player| player.name.as_str())
+            .collect();
+        assert_eq!(participants, ["Other", "wentthefox"]);
+        assert_eq!(snapshot.joins.len(), 2);
+        assert!(snapshot
+            .joins
+            .iter()
+            .all(|(_, gid)| *gid == synthetic_gid(0, 10)));
+    }
+
+    #[test]
     fn synthetic_ids_do_not_collide_with_local_ones() {
         assert!(!is_peer_pid(1000));
         assert!(!is_peer_pid(0x00FF_FFFF));
@@ -1559,6 +1745,124 @@ mod tests {
             assert!(Instant::now() < until, "the shadow stayed on the peer");
             remote.pump(Duration::from_millis(50)).unwrap();
         }
+        remote.disconnect();
+    }
+
+    #[test]
+    fn only_allowlisted_accounts_and_their_lobbies_trigger_peering() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        let peer = loopback(Arc::new(Anyone::default()));
+        let mut remote =
+            PeerClient::sign_in(&peer.auth, "Remote Bob", "password", Some(&[])).unwrap();
+        let mut config = parse(&peer.auth).unwrap();
+        config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
+        // Stand-in hosting alone must not bring peering online with an
+        // allowlist, and a non-allowlisted sign-in does nothing either.
+        let handle = start(config, None, true);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(handle.events.try_recv().is_err());
+        handle
+            .intents
+            .send(Intent::Present(LocalPlayer {
+                pid: 1000,
+                name: "Other".into(),
+                urls: Vec::new(),
+            }))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(handle.events.try_recv().is_err());
+
+        // The allowlisted account brings the observer and its shadow online.
+        handle
+            .intents
+            .send(Intent::Present(LocalPlayer {
+                pid: 1001,
+                name: "WentTheFox".into(),
+                urls: Vec::new(),
+            }))
+            .unwrap();
+        let players = wait_for(&handle.events, |event| match event {
+            Event::Presence { peer: 0, players } if !players.is_empty() => Some(players.clone()),
+            _ => None,
+        });
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "Remote Bob");
+
+        // One lobby without an allowlisted player, one holding WentTheFox
+        // (owned by Other): only the latter is mirrored, whole.
+        let template = Gathering {
+            kind: "ATVGameSession".into(),
+            id: 0,
+            owner: 0,
+            host: 0,
+            min: 2,
+            max: 8,
+            settings: [1, 0, 0, 0],
+            description: String::new(),
+            tail: {
+                let mut tail = vec![0u8; 40];
+                tail[0] = 1;
+                tail
+            },
+            participants: Vec::new(),
+        };
+        let lobby = |gid, owner, description: &str, participants: Vec<LocalPlayer>| LocalLobby {
+            gid,
+            gathering: Gathering {
+                id: gid,
+                owner,
+                host: owner,
+                description: description.into(),
+                participants: participants.iter().map(|p| p.pid).collect(),
+                ..template.clone()
+            },
+            participants,
+        };
+        handle
+            .intents
+            .send(Intent::Snapshot(Snapshot {
+                lobbies: vec![
+                    lobby(10, 1000, "not peered", vec![test_player(1000, "Stranger")]),
+                    lobby(
+                        11,
+                        1002,
+                        "peered here",
+                        vec![test_player(1002, "Other"), test_player(1001, "WentTheFox")],
+                    ),
+                ],
+                joins: Vec::new(),
+            }))
+            .unwrap();
+        eventually("the allowlisted lobby is shown on the peer", || {
+            peer.config
+                .matchmaking
+                .lock()
+                .unwrap()
+                .snapshot()
+                .lobbies
+                .iter()
+                .any(|lobby| lobby.description == "peered here")
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(peer
+            .config
+            .matchmaking
+            .lock()
+            .unwrap()
+            .snapshot()
+            .lobbies
+            .iter()
+            .all(|lobby| lobby.description != "not peered"));
+        let friends = remote
+            .call(PROTOCOL_FRIENDS, 10, &Writer::default().u8(1).u8(0).0)
+            .unwrap();
+        let names: Vec<_> = read_friends(&friends)
+            .unwrap()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert!(names.iter().any(|name| name == "Other"));
+        assert!(!names.iter().any(|name| name == "Stranger"));
         remote.disconnect();
     }
 
