@@ -5485,7 +5485,10 @@ impl FakeStation {
         let pid = r.u32()?;
         let name = r.string()?;
         let mut fake = FakeStation::new(pid, &name);
-        fake.ai_slot = r.u8()? != 0;
+        // The saved flag is kept in the state layout, but the current
+        // SPLITSECPC_STANDIN_AI setting (already read by `new`) wins, so
+        // changing it applies to restored stand-ins too.
+        let _saved_ai_slot = r.u8()?;
         fake.start_delay = Duration::from_millis(u64::from(r.u32()?));
         fake.created = get_age(&mut r, now)?;
         fake.host_pid = get_opt_u32(&mut r)?;
@@ -6160,6 +6163,7 @@ mod tests {
         // polling and the stand-in answered nothing).
         let now = Instant::now();
         let mut fake = FakeStation::new(1024, "Stand-in");
+        fake.ai_slot = !crate::server::switched_on("SPLITSECPC_STANDIN_AI");
         fake.want_peer(
             1039,
             Some("10.0.0.5:9103".parse().unwrap()),
@@ -6226,6 +6230,10 @@ mod tests {
         let restored = FakeStation::restore(&saved).expect("restores");
         assert_eq!(restored.pid, 1024);
         assert_eq!(restored.name, "Stand-in");
+        assert_eq!(
+            restored.ai_slot,
+            crate::server::switched_on("SPLITSECPC_STANDIN_AI")
+        );
         assert_eq!(restored.host_pid, Some(1039));
         assert_eq!(restored.room_host_pid, Some(1039));
         assert_eq!(restored.id_block_votes.get(&2), Some(&21));

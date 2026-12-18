@@ -124,7 +124,11 @@ host's slot/gather lifecycle messages required by the race protocol.
   every track whose road map was rebuilt. A server with a missing profile
   table or empty profile row logs and keeps using the old path.
 - Runtime: `SPLITSECPC_STANDIN_AI=1` (off by default; requires peer stand-ins)
-  makes a stand-in stay in the race at peer state 9. At race load it looks up
+  makes a stand-in stay in the race at peer state 9. The variable is read by
+  `FakeStation::new`, which runs in whichever process owns the tunnel: with
+  the separate tunnels process (`SPLITSECPC_TUNNELS`), set it on the tunnels
+  process too. A restored station follows the current setting rather than the
+  saved one. At race load it looks up
   `accounts.drive_profile(track)`; if present it drives with `StandinDrive`.
   Otherwise it falls back to the existing lagged host-follow replay
   (`follow_history`). `track` is read from the host's class-24 GameSetup
