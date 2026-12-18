@@ -366,8 +366,10 @@ struct RoadNodeGeometry {
 }
 
 /// Rebuild one track's drive profile from its stored road map and latest
-/// recorded replays, and save it. Returns `Ok(None)` when there is no map or
-/// no full-lap recording to learn from yet.
+/// recorded replays, and save it. Every readable replay contributes the
+/// speed samples it has, even a partial lap or a car without a recorded
+/// model; the map supplies the route geometry. Returns `Ok(None)` when there
+/// is no map or no usable replay to learn from yet.
 pub fn rebuild(
     accounts: &dyn Accounts,
     track: i16,
@@ -387,8 +389,7 @@ pub fn rebuild(
         }
         let path = replay_dir.join(&file);
         match crate::replay::read(&path) {
-            Ok(replay) if crate::roads::has_full_lap(&replay) => replays.push(replay),
-            Ok(_) => {}
+            Ok(replay) => replays.push(replay),
             Err(error) => {
                 log_warn!("Drive profile: track {track} match {id}: {error}");
             }

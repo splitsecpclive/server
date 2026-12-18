@@ -35,7 +35,8 @@ from two things the server already has:
 - the track's road map (`src/roads.rs`): solved node origins, measured road
   width/edges (`a` and `b`), and pruned directed links;
 - up to the latest 32 recorded replays for that track (`matches.replay_file`);
-  only races where a car completed a full lap contribute.
+  every readable replay contributes its speed samples, partial laps included,
+  and cars without a recorded model still feed the overall sector speeds.
 
 Replays now also expose each sender's own player car model: the replay reader
 collects class-25 dataset-2 messages (`raceprotocol::car_models`) into
@@ -124,7 +125,9 @@ host's slot/gather lifecycle messages required by the race protocol.
   every track whose road map was rebuilt. A server with a missing profile
   table or empty profile row logs and keeps using the old path.
 - Runtime: `SPLITSECPC_STANDIN_AI=1` (off by default; requires peer stand-ins)
-  makes a stand-in stay in the race at peer state 9. The variable is read by
+  makes a stand-in stay in the race at peer state 9; once every human racer is
+  back in lobby state 2, it parks its car and leaves the race for the lobby
+  too. The variable is read by
   `FakeStation::new`, which runs in whichever process owns the tunnel: with
   the separate tunnels process (`SPLITSECPC_TUNNELS`), set it on the tunnels
   process too. A restored station follows the current setting rather than the
@@ -169,7 +172,9 @@ host's slot/gather lifecycle messages required by the race protocol.
   valid where both routes close the lap, but dynamic section opening/closing
   from power-play events is future work.
 - Per-model profiles only contain models real players drove in the recordings;
-  missing models use the rating-scaled overall profile.
+  missing models use the rating-scaled overall profile, so any car still drives
+  the track. Without a profile for the track, the stand-in follows the room
+  host's line at a small per-station lag.
 - Replays captured before this change still contain class-25 messages (the
   reader now extracts them), so existing recordings can be compiled without
   re-recording, as long as the player's car model message is in the `.race`
