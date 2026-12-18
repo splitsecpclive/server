@@ -75,6 +75,13 @@ chunks are accepted by the game, so any chunking that reassembles is fine.
 Reliable packets the peer does not acknowledge are resent with the same
 sequence (**Likely**, from the PRUDP design; no loss was captured in the
 tunnel). The server's client connections resend after 1.5 s, eight times.
+Reliable order is strict: ACK each received sequence individually, buffer
+sequences ahead of a missing one, and never skip past the gap. An older
+retransmission is ACKed and dropped. Skipping ahead when a UDP fragment
+was lost or reordered emitted the tail as a standalone NetZ payload and
+dropped the retransmitted head as old; live 2026-12-18 a public lobby's
+host join burst left one stand-in at `SYNCING` for minutes, the host
+never getting its lobby objects acknowledged in order.
 
 ## NetZ packets
 
@@ -867,8 +874,10 @@ test):
   requests for a target already answered are ignored (bitmask in the fake's
   peer state); answers are flushed as one bundle per inbound bundle. A
   reliable sequence older than `reliable_in_next` is ACKed but never
-  re-delivered: the old resync code pulled `reliable_in_next` backwards and
-  replayed bundles forever.
+  re-delivered (the old resync code pulled `reliable_in_next` backwards and
+  replayed bundles forever), and sequences ahead of `reliable_in_next` wait
+  in `ahead` until the missing one is retransmitted (no skipping ahead; see
+  reliable order above).
 - **Host player objects** (sent only after the guest's own objects, as in the
   capture): classes 19 and 22 carry elapsed/stamp fields (37-byte and
   13-byte streams), class 25 is 35-byte host player data + byte 1 + the

@@ -458,7 +458,10 @@ struct Peer {
     unreliable_out: u16,
     ping_out: u16,
     unacked: HashMap<u16, Unacked>,
-    ahead: HashMap<u16, Parsed>,
+    /// Reliable sequences waiting for an earlier one: `Some(packet)` is a
+    /// DATA fragment, `None` a sequence consumed by CONNECT (which has a
+    /// reliable number but no NetZ payload). Drained strictly in order.
+    ahead: HashMap<u16, Option<Parsed>>,
     reliable_in_next: u16,
     fragments: Vec<u8>,
     frag_unreliable: Vec<u8>,
@@ -1347,7 +1350,7 @@ impl FakeStation {
                         peer.peer_connected = true;
                         peer.peer_id = packet.session;
                         peer.peer_sig = packet.conn_sig;
-                        peer.available(reliable_next_after(packet.sequence));
+                        peer.available(packet.sequence);
                         if packet.payload.len() >= 12 {
                             let a = u32_at(&packet.payload, 4).unwrap_or(0);
                             let b = u32_at(&packet.payload, 8).unwrap_or(0);
@@ -1372,6 +1375,10 @@ impl FakeStation {
                         &[],
                     );
                     out.push((pid, reply));
+                    let payloads = drain_reliable(self.peers.get_mut(&pid).expect("peer"));
+                    for payload in payloads {
+                        self.on_netz(pid, payload, now, out);
+                    }
                     self.after_connect(pid, now, out);
                 }
             }
@@ -1464,40 +1471,22 @@ impl FakeStation {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if reliable {
                 // Old retransmissions (already delivered) must not re-enter
-                // `ahead`: they would pull `reliable_in_next` back and make
-                // the same reliable bundle replay forever.
+                // `ahead` or pull `reliable_in_next` back (the old resync
+                // delivered the same bundle forever). They are ACKed above
+                // and dropped here. A packet ahead of a still missing one is
+                // buffered, not delivered: the game resends the missing
+                // sequence (individual ACKs, see `docs/race-protocol.md`)
+                // and only in-order delivery keeps fragmented bundles and
+                // the host's join burst intact. Jumping to the lowest
+                // buffered sequence after one lost/reordered UDP packet
+                // skipped the missing fragment for good and left the host
+                // waiting with the stand-in stuck at SYNCING (live
+                // 2026-12-18, lobby 14).
                 let ahead_of = packet.sequence.wrapping_sub(peer.reliable_in_next) as i16;
                 if ahead_of >= 0 {
-                    peer.ahead.insert(packet.sequence, packet);
+                    peer.ahead.insert(packet.sequence, Some(packet));
                 }
-                let mut ready = Vec::new();
-                // Resync tolerance: if the expected sequence was skipped
-                // (a CONNECT consumed one, or an early packet was missed),
-                // jump to the lowest buffered sequence.
-                if !peer.ahead.contains_key(&peer.reliable_in_next) {
-                    if let Some(&lowest) = peer
-                        .ahead
-                        .keys()
-                        .min_by_key(|&&s| s.wrapping_sub(peer.reliable_in_next))
-                    {
-                        let gap = lowest.wrapping_sub(peer.reliable_in_next);
-                        if gap > 0 && gap < 32768 {
-                            peer.reliable_in_next = lowest;
-                        }
-                    }
-                }
-                while let Some(next) = peer.ahead.remove(&peer.reliable_in_next) {
-                    peer.reliable_in_next = peer.reliable_in_next.wrapping_add(1);
-                    if next.fragment != 0 {
-                        peer.fragments.extend_from_slice(&next.payload);
-                    } else if !peer.fragments.is_empty() {
-                        peer.fragments.extend_from_slice(&next.payload);
-                        ready.push(std::mem::take(&mut peer.fragments));
-                    } else {
-                        ready.push(next.payload);
-                    }
-                }
-                ready
+                drain_reliable(peer)
             } else if packet.fragment != 0 {
                 peer.frag_unreliable.extend_from_slice(&packet.payload);
                 Vec::new()
@@ -5010,16 +4999,42 @@ impl FakeStation {
     }
 }
 
-/// The reliable sequence after a CONNECT (CONNECT occupies one).
-fn reliable_next_after(sequence: u16) -> u16 {
-    sequence.wrapping_add(1)
+/// Take every reliable sequence that is now ready, in order: CONNECT
+/// markers (`None`) consume their number silently, DATA fragments are
+/// reassembled until the last one (`fragment == 0`) yields a payload.
+/// Never skips a missing sequence.
+fn drain_reliable(peer: &mut Peer) -> Vec<Vec<u8>> {
+    let mut ready = Vec::new();
+    while let Some(next) = peer.ahead.remove(&peer.reliable_in_next) {
+        peer.reliable_in_next = peer.reliable_in_next.wrapping_add(1);
+        let Some(next) = next else {
+            continue;
+        };
+        if next.fragment != 0 {
+            peer.fragments.extend_from_slice(&next.payload);
+        } else if !peer.fragments.is_empty() {
+            peer.fragments.extend_from_slice(&next.payload);
+            ready.push(std::mem::take(&mut peer.fragments));
+        } else {
+            ready.push(next.payload);
+        }
+    }
+    ready
 }
 
 impl Peer {
-    fn available(&mut self, next: u16) {
-        // Keep the in-order cursor at least past the CONNECT we just took.
-        if self.reliable_in_next == 1 {
-            self.reliable_in_next = next;
+    fn available(&mut self, sequence: u16) {
+        // CONNECT occupies a reliable sequence too, but carries no NetZ
+        // payload (docs: CONNECT is sequence 1 of the reliable space, and
+        // when our own announce/0x15 was numbered before it, the peer's
+        // CONNECT is the next sequence rather than 1). Put it in the same
+        // in-order buffer as DATA so it consumes its number even when it
+        // arrives before or after the surrounding DATA, never moving the
+        // cursor past a still missing packet. Old retransmissions are
+        // ignored once already consumed.
+        let ahead = sequence.wrapping_sub(self.reliable_in_next) as i16;
+        if ahead >= 0 {
+            self.ahead.insert(sequence, None);
         }
     }
 }
@@ -6002,6 +6017,140 @@ mod tests {
             fake.handle(0x00C0_0003, CLASS_PLAYER_SETUP),
             (CLASS_PLAYER_SETUP << 22) | (2 << 8) | 1
         );
+    }
+
+    #[test]
+    fn out_of_order_reliable_fragments_wait_for_the_missing_one() {
+        // A lost or reordered UDP fragment (live 2026-12-18: a host join
+        // burst left a stand-in stuck at SYNCING until a retry minutes
+        // later) must wait for the missing reliable sequence. The game
+        // resends it and acknowledges each sequence individually; skipping
+        // ahead delivered the tail as a standalone NetZ payload and
+        // dropped the retransmitted head as old.
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        let addr: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        fake.want_peer(1000, Some(addr), String::new());
+        let now = Instant::now();
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_sig = [5, 6, 7, 8];
+            peer.my_connected = true;
+            peer.peer_connected = true;
+            peer.peer_syn = true;
+            peer.peer_id = 9;
+            peer.reliable_in_next = 4;
+        }
+        // Answering 0x15 makes the fake send its JOIN_REQUEST, observable
+        // only after the whole reliable NetZ bundle is restored.
+        let full = bundle(&[vec![0x15, 1, 0, 0, 0, 0, 0]]);
+        let frag1 = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            7,
+            [1, 2, 3, 4],
+            4,
+            [0; 4],
+            1,
+            &full[..5],
+        );
+        let frag2 = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            7,
+            [1, 2, 3, 4],
+            5,
+            [0; 4],
+            0,
+            &full[5..],
+        );
+        let out = fake.on_datagram(1000, addr, &frag2, now);
+        assert_eq!(fake.peers[&1000].reliable_in_next, 4);
+        assert!(fake.peers[&1000].ahead.contains_key(&5));
+        assert!(
+            out.iter().all(|(_, packet)| {
+                parse_packet(packet).is_some_and(|(p, _)| p.kind == DATA && p.flags & FLAG_ACK != 0)
+            }),
+            "only the seen packet is acknowledged, nothing is delivered yet"
+        );
+        let out = fake.on_datagram(1000, addr, &frag1, now);
+        assert_eq!(fake.peers[&1000].reliable_in_next, 6);
+        assert!(fake.peers[&1000].ahead.is_empty());
+        assert!(
+            out.iter().any(|(_, packet)| {
+                parse_packet(packet).is_some_and(|(p, _)| {
+                    p.kind == DATA && p.flags & FLAG_RELIABLE != 0 && p.flags & FLAG_ACK == 0
+                })
+            }),
+            "the missing first fragment restores the bundle and its reply"
+        );
+    }
+
+    #[test]
+    fn reordered_connect_does_not_skip_the_data_before_it() {
+        // CONNECT consumes a reliable sequence, but it is not DATA. If the
+        // DATA numbered before it arrives first (or the CONNECT arrives
+        // before its preceding DATA), it must still be consumed in order:
+        // moving `reliable_in_next` straight past CONNECT skipped the
+        // missing DATA as old and left the host waiting.
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        let addr: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        fake.want_peer(1000, Some(addr), String::new());
+        let now = Instant::now();
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.my_connected = true;
+        }
+        let full = bundle(&[vec![0x15, 1, 0, 0, 0, 0, 0]]);
+        let data = encode_packet(
+            DATA,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            7,
+            [1, 2, 3, 4],
+            2,
+            [0; 4],
+            0,
+            &full,
+        );
+        let connect = encode_packet(
+            CONNECT,
+            FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+            7,
+            [1, 2, 3, 4],
+            1,
+            [5, 6, 7, 8],
+            0,
+            &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        // DATA sequence 2 arrives before CONNECT sequence 1.
+        let out = fake.on_datagram(1000, addr, &data, now);
+        assert_eq!(fake.peers[&1000].reliable_in_next, 1);
+        assert!(fake.peers[&1000].ahead.contains_key(&2));
+        assert!(
+            out.iter().all(|(_, packet)| {
+                parse_packet(packet).is_some_and(|(p, _)| p.kind == DATA && p.flags & FLAG_ACK != 0)
+            }),
+            "nothing is delivered before CONNECT consumes sequence 1"
+        );
+        // CONNECT fills the gap and releases the held 0x15 reply.
+        let out = fake.on_datagram(1000, addr, &connect, now);
+        assert_eq!(fake.peers[&1000].reliable_in_next, 3);
+        assert!(fake.peers[&1000].ahead.is_empty());
+        assert!(
+            out.iter().any(|(_, packet)| {
+                parse_packet(packet).is_some_and(|(p, _)| {
+                    p.kind == DATA && p.flags & FLAG_RELIABLE != 0 && p.flags & FLAG_ACK == 0
+                })
+            }),
+            "the held DATA is delivered once CONNECT arrives"
+        );
+        // A retransmitted CONNECT must not move the cursor backwards or
+        // consume the next data sequence.
+        fake.on_datagram(1000, addr, &connect, now);
+        assert_eq!(fake.peers[&1000].reliable_in_next, 3);
     }
 
     #[test]
