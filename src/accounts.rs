@@ -173,7 +173,7 @@ pub fn generate_password() -> String {
         .map(|[byte]| usize::from(byte))
         .filter(|&byte| byte < limit)
         .map(|byte| char::from(ALPHABET[byte % ALPHABET.len()]))
-        .take(12)
+        .take(MAX_PASSWORD)
         .collect()
 }
 
@@ -1917,7 +1917,7 @@ mod tests {
     #[test]
     fn passwords_fit_the_game() {
         let password = generate_password();
-        assert_eq!(password.len(), 12);
+        assert_eq!(password.len(), MAX_PASSWORD);
         assert!(password.len() <= MAX_PASSWORD);
         assert!(password.bytes().all(|b| ALPHABET.contains(&b)));
         assert_ne!(password, generate_password());
