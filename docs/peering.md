@@ -44,13 +44,14 @@ With `SPLITSECPC_STANDIN`/`SPLITSECPC_STANDIN_PEER` and an allowlist, the
 unregistered observer stays signed in while nobody local is signed in, using
 only small read-only queries:
 
-- No allowlisted player seen online on the peer: one friends-list call at most
-  once a minute (the observer's normal 10 s pings keep the session alive). It
-  publishes nothing, allocates no synthetic players and shows no lobbies.
-- An allowlisted player is online there: the same friends-list call, one
-  `FindByType` public-lobby list and at most two `GetParticipantsURLs` calls
-  per 10 s cycle (plus the matched lobby's participant list when its owner or
-  host is allowlisted). Nothing is joined or written.
+- No allowlisted player seen online on the peer: one friends-list call and one
+  `FindByType` public-lobby list at most once a minute (the observer's normal
+  10 s pings keep the session alive). It publishes nothing, allocates no
+  synthetic players and shows no lobbies.
+- An allowlisted player is online there: the same two small calls and at most
+  two `GetParticipantsURLs` calls per 10 s cycle (plus the matched lobby's
+  participant list when its owner or host is allowlisted). Nothing is joined
+  or written.
 - A public lobby holds an allowlisted player: that lobby alone is published,
   our stand-ins join it through their shadows (and can then race through the
   tunnel) like a local lobby. Full polling resumes only while those shadows
@@ -58,6 +59,13 @@ only small read-only queries:
 
 The watch is passive: it never changes anything on the peer until a lobby is
 matched and a stand-in shadow joins it.
+
+Each poll also keeps live per-peer numbers: remote players seen online
+(friends list and public lobbies, excluding our own shadows) and public
+lobbies seen. With peering enabled the game server's statistics API includes
+them as `peers` on `GET /api/v1/statistics` and `GET /api/v1/statistics/now`
+(absent while peering is off), and the website shows them as "Other community
+servers" on the homepage and statistics page.
 
 A peer is a `PeerSpec` (`src/peer.rs`): a stable label (logs, the database key of its players,
 its password variable; defaults to the host part of the address), its address and its

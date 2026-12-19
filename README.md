@@ -7,7 +7,7 @@
 
 This is an unofficial community project, not affiliated with or endorsed by Disney or Black Rock Studio.
 
-The website's public `/statistics` page shows players and lobbies at the moment and daily totals for 30 days, without names. Game accounts linked to one website account count as one player. The game server records them (`src/stats.rs`). The operator's own accounts can be left out of the daily totals by adding their website user ID to `stats_ignored_users`, or a game account's PID to `stats_ignored_pids` (the live numbers still include them).
+The website's public `/statistics` page shows players and lobbies at the moment and daily totals for 30 days, without names; with peering enabled the homepage and statistics page also show the observer's live player and public-lobby counts for the other community servers. Game accounts linked to one website account count as one player. The game server records them (`src/stats.rs`). The operator's own accounts can be left out of the daily totals by adding their website user ID to `stats_ignored_users`, or a game account's PID to `stats_ignored_pids` (the live numbers still include them).
 
 Website accounts can turn on two-factor sign-in with an authenticator app (`/security`), with recovery codes; it does not apply to signing in to the game. The authenticator secret is encrypted with `APP_KEY`, so changing that key breaks it.
 

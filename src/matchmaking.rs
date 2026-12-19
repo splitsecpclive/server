@@ -9,7 +9,7 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
@@ -263,6 +263,9 @@ pub struct Matchmaking {
     peer_players: HashMap<u32, PeerPlayer>,
     /// The key of the last mirror snapshot sent to the manager.
     peer_sent: Vec<u8>,
+    /// Live per-peer observer numbers, shared with the peering manager;
+    /// only present when peering is enabled.
+    peer_stats: Arc<Mutex<Vec<peer::PeerStats>>>,
     /// Peer public lobbies that hold an allowlisted player, as last reported
     /// by the peering manager; stand-ins are only added to these.
     allowed_peer_lobbies: HashSet<u32>,
@@ -1152,6 +1155,18 @@ impl Matchmaking {
     /// Peering is on: starts the manager that shadows players on the peers.
     pub fn set_peering(&mut self, handle: peer::Handle) {
         self.peering = Some(handle);
+    }
+
+    /// Shares the manager's live per-peer numbers with the API. Call only
+    /// when peering is enabled.
+    pub fn set_peer_stats(&mut self, stats: Arc<Mutex<Vec<peer::PeerStats>>>) {
+        self.peer_stats = stats;
+    }
+
+    /// The live per-peer numbers, only while peering is enabled.
+    pub fn peer_stats(&self) -> Option<Vec<peer::PeerStats>> {
+        self.peering.as_ref()?;
+        Some(self.peer_stats.lock().expect("peer stats lock").clone())
     }
 
     /// Tells the peering manager a real player is signed in. A player

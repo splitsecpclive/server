@@ -101,7 +101,7 @@ Endpoints (implemented in `src/api.rs`):
 | `GET /api/v1/blocks?user_id=ID` | blocks made by the user's accounts |
 | `POST /api/v1/blocks/unblock` `{user_id, pid, blocked_pid}` | lift a block; takes effect at once |
 | `GET /api/v1/statistics` | `server_now` and the last 30 days, for the public page |
-| `GET /api/v1/statistics/now` | only the current numbers, for the page's live updates |
+| `GET /api/v1/statistics/now` | only the current numbers, for the page's live updates; includes `peers` (other community servers' live numbers) only while peering is enabled |
 | `GET /api/v1/matches?limit=N&offset=M` | ended matches, newest first, skipping `M` (at most 100 a page), with host, mode, map, players and cars; `total` counts them all, for paging |
 | `GET /api/v1/matches/{id}/replay` | decoded car frames for the viewer: time, sender, car, position, steering and place; no packets, addresses or station URLs |
 | `GET /api/v1/matches/live` | public matches under way, with host, mode, map and players, for the history page's live section (private matches are watchable by link, listed nowhere) |

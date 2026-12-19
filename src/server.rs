@@ -1949,11 +1949,13 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
             }
             notifications = true;
             peering = true;
-            let handle = peer::start(
+            let handle = peer::start_with_stats(
                 peers,
                 Some(Arc::clone(&accounts) as Arc<dyn Accounts>),
                 hosting,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
             );
+            matchmaking.set_peer_stats(Arc::clone(&handle.stats));
             matchmaking.set_peering(handle);
         }
     }

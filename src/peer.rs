@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::accounts::Accounts;
@@ -279,6 +279,17 @@ pub struct RemoteParticipant {
     pub urls: Vec<String>,
 }
 
+/// Live numbers for one peer, refreshed from the observer's read-only polls.
+/// `players` is the remote accounts seen online (friends list and public
+/// lobbies, excluding our own shadows), `lobbies` the public lobbies seen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerStats {
+    pub label: String,
+    pub online: bool,
+    pub players: u32,
+    pub lobbies: u32,
+}
+
 /// A lobby on a peer, in our terms: synthetic IDs throughout.
 #[derive(Debug, Clone)]
 pub struct RemoteLobby {
@@ -317,6 +328,7 @@ pub enum Event {
 pub struct Handle {
     pub intents: Sender<Intent>,
     pub events: Receiver<Event>,
+    pub stats: Arc<Mutex<Vec<PeerStats>>>,
 }
 
 /// A synthetic lobby ID: a stride per peer, then the peer's own ID.
@@ -348,15 +360,30 @@ const RECONCILE_EVERY: Duration = Duration::from_secs(1);
 /// `Present`, unless `hosting` is set: a server with stand-in stations of
 /// its own keeps its observer online so it can place them in the peers'
 /// public lobbies (the stand-ins are players hosted here).
+#[cfg(test)]
 pub fn start(config: PeerConfig, accounts: Option<Arc<dyn Accounts>>, hosting: bool) -> Handle {
+    start_with_stats(config, accounts, hosting, Arc::new(Mutex::new(Vec::new())))
+}
+
+/// Starts the manager, filling the given live per-peer stats for the API.
+pub fn start_with_stats(
+    config: PeerConfig,
+    accounts: Option<Arc<dyn Accounts>>,
+    hosting: bool,
+    stats: Arc<Mutex<Vec<PeerStats>>>,
+) -> Handle {
     let (intents, intents_in) = channel();
     let (events_out, events) = channel();
-    let manager = Manager::new(config, accounts, hosting, events_out);
+    let manager = Manager::new(config, accounts, hosting, events_out, Arc::clone(&stats));
     std::thread::Builder::new()
         .name("peering".into())
         .spawn(move || manager.run(intents_in))
         .expect("could not start the peering thread");
-    Handle { intents, events }
+    Handle {
+        intents,
+        events,
+        stats,
+    }
 }
 
 /// A local player's sessions on the peers.
@@ -396,6 +423,7 @@ struct Mirror {
 struct Manager {
     config: PeerConfig,
     accounts: Option<Arc<dyn Accounts>>,
+    stats: Arc<Mutex<Vec<PeerStats>>>,
     /// Stand-in stations of ours exist: stay connected to the peers even
     /// with no real player here, to top their public lobbies up.
     hosting: bool,
@@ -440,12 +468,25 @@ impl Manager {
         accounts: Option<Arc<dyn Accounts>>,
         hosting: bool,
         events: Sender<Event>,
+        stats: Arc<Mutex<Vec<PeerStats>>>,
     ) -> Self {
         let peers = config.peers.len();
+        let initial: Vec<PeerStats> = config
+            .peers
+            .iter()
+            .map(|peer| PeerStats {
+                label: peer.label.clone(),
+                ..PeerStats::default()
+            })
+            .collect();
+        if let Ok(mut stats) = stats.lock() {
+            *stats = initial;
+        }
         let (connected_tx, connected_rx) = channel();
         Manager {
             config,
             accounts,
+            stats,
             hosting,
             events,
             shadows: BTreeMap::new(),
@@ -485,6 +526,23 @@ impl Manager {
     /// local shadow of an allowlisted account, only stand-in hosting.
     fn watching(&self) -> bool {
         self.hosting && self.config.allowlist.is_some() && self.shadows.is_empty()
+    }
+
+    /// Publishes one peer's current numbers for the API/website.
+    fn set_stats(&self, peer: usize, online: bool, players: usize, lobbies: usize) {
+        let mut all = self.stats.lock().expect("peer stats lock");
+        let Some(stat) = all.get_mut(peer) else {
+            return;
+        };
+        let next = PeerStats {
+            label: stat.label.clone(),
+            online,
+            players: players.min(u32::MAX as usize) as u32,
+            lobbies: lobbies.min(u32::MAX as usize) as u32,
+        };
+        if *stat != next {
+            *stat = next;
+        }
     }
 
     fn allows(&self, name: &str) -> bool {
@@ -634,6 +692,13 @@ impl Manager {
         }
         self.published_guests.clear();
         self.allowed_peer_lobbies.clear();
+        if let Ok(mut stats) = self.stats.lock() {
+            for stat in stats.iter_mut() {
+                stat.online = false;
+                stat.players = 0;
+                stat.lobbies = 0;
+            }
+        }
     }
 
     fn tick(&mut self, now: Instant) {
@@ -971,6 +1036,7 @@ impl Manager {
             }
         }
         players.sort_by_key(|p| p.pid);
+        let player_count = players.len();
         if players != self.published[peer] {
             self.published[peer] = players.clone();
             let _ = self.events.send(Event::Presence { peer, players });
@@ -1027,6 +1093,7 @@ impl Manager {
         self.allowed_peer_lobbies
             .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
         self.allowed_peer_lobbies.extend(allowed_here);
+        self.set_stats(peer, true, player_count, lobbies.len());
         let key: Vec<u8> = lobbies
             .iter()
             .fold(Writer::default(), |w, lobby| {
@@ -1109,49 +1176,78 @@ impl Manager {
             .filter(|(_, name)| allowlist.allows(name))
             .map(|(&pid, _)| pid)
             .collect();
+        let observer_pid = self.observers[peer]
+            .client
+            .as_ref()
+            .map(|client| client.pid);
+        let own = self.own_remote_pids(peer);
+        let mut seen_pids: HashSet<u32> = names
+            .keys()
+            .copied()
+            .filter(|pid| !own.contains(pid) && Some(*pid) != observer_pid)
+            .collect();
+        // The public lobby list is also the peer's live lobby count; it is
+        // one small read-only query in the same once-a-minute watch cycle.
+        let gathered = self.observers[peer]
+            .client
+            .as_mut()
+            .and_then(|observer| {
+                observer
+                    .call_within(
+                        PROTOCOL_MATCHMAKING,
+                        17,
+                        &Writer::default()
+                            .string(LOBBY_KIND)
+                            .u32(0)
+                            .u32(MAX_LOBBIES)
+                            .0,
+                        POLL_TIMEOUT,
+                    )
+                    .ok()
+            })
+            .and_then(|data| read_gatherings(&data));
+        let Some(gatherings) = gathered else {
+            log_warn!(
+                "Peering: asking {} for its lobbies failed",
+                self.label(peer)
+            );
+            self.poll_failures[peer] += 1;
+            let base = if allowed_pids.is_empty() {
+                WATCH_IDLE_EVERY
+            } else {
+                WATCH_ACTIVE_EVERY
+            };
+            let delay = (base * 2u32.saturating_pow(self.poll_failures[peer].saturating_sub(1)))
+                .min(POLL_BACKOFF_MAX);
+            self.next_poll[peer] = now + delay;
+            return;
+        };
+        let public: Vec<Gathering> = gatherings
+            .into_iter()
+            .filter(|gathering| gathering.is_public() == Some(true))
+            .collect();
+        let lobby_count = public.len();
+        for gathering in &public {
+            for pid in [gathering.owner, gathering.host] {
+                if !own.contains(&pid) && Some(pid) != observer_pid {
+                    seen_pids.insert(pid);
+                }
+            }
+        }
         let mut lobbies = Vec::new();
         let mut presence: Vec<RemotePlayer> = Vec::new();
         if !allowed_pids.is_empty() {
-            let gathered = self.observers[peer]
-                .client
-                .as_mut()
-                .and_then(|observer| {
-                    observer
-                        .call_within(
-                            PROTOCOL_MATCHMAKING,
-                            17,
-                            &Writer::default()
-                                .string(LOBBY_KIND)
-                                .u32(0)
-                                .u32(MAX_LOBBIES)
-                                .0,
-                            POLL_TIMEOUT,
-                        )
-                        .ok()
-                })
-                .and_then(|data| read_gatherings(&data));
-            let Some(gatherings) = gathered else {
-                log_warn!(
-                    "Peering: asking {} for its lobbies failed",
-                    self.label(peer)
-                );
-                self.poll_failures[peer] += 1;
-                let delay = (WATCH_ACTIVE_EVERY
-                    * 2u32.saturating_pow(self.poll_failures[peer].saturating_sub(1)))
-                .min(POLL_BACKOFF_MAX);
-                self.next_poll[peer] = now + delay;
-                return;
-            };
-            let public: Vec<Gathering> = gatherings
-                .into_iter()
-                .filter(|gathering| gathering.is_public() == Some(true))
-                .collect();
             let mut matched: Option<(Gathering, ListedParticipants)> = None;
             // An allowlisted owner or host needs no guest scan at all.
             for gathering in &public {
                 if allowed_pids.contains(&gathering.owner) || allowed_pids.contains(&gathering.host)
                 {
                     if let Some(listed) = self.watch_participants(peer, gathering.id) {
+                        for (pid, _) in &listed {
+                            if !own.contains(pid) && Some(*pid) != observer_pid {
+                                seen_pids.insert(*pid);
+                            }
+                        }
                         matched = Some((gathering.clone(), listed));
                         break;
                     }
@@ -1166,6 +1262,11 @@ impl Manager {
                     let Some(listed) = self.watch_participants(peer, gathering.id) else {
                         continue;
                     };
+                    for (pid, _) in &listed {
+                        if !own.contains(pid) && Some(*pid) != observer_pid {
+                            seen_pids.insert(*pid);
+                        }
+                    }
                     if listed.iter().any(|(pid, _)| allowed_pids.contains(pid)) {
                         matched = Some((gathering.clone(), listed));
                         break;
@@ -1223,6 +1324,7 @@ impl Manager {
                 });
             }
         }
+        self.set_stats(peer, true, seen_pids.len(), lobby_count);
         if presence != self.published[peer] {
             self.published[peer] = presence.clone();
             let _ = self.events.send(Event::Presence {
@@ -1292,6 +1394,7 @@ impl Manager {
             }
             self.allowed_peer_lobbies
                 .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
+            self.set_stats(peer, false, 0, 0);
         }
     }
 
@@ -1867,7 +1970,13 @@ mod tests {
         let (events, _) = channel();
         let mut config = parse("peer=127.0.0.1:1").unwrap();
         config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
-        let manager = Manager::new(config, None, false, events);
+        let manager = Manager::new(
+            config,
+            None,
+            false,
+            events,
+            Arc::new(Mutex::new(Vec::new())),
+        );
         // Without an allowlist nothing changes.
         let mut unrestricted = Snapshot {
             lobbies: vec![LocalLobby {
@@ -1888,8 +1997,14 @@ mod tests {
             }],
             joins: vec![(test_player(1000, "Other"), synthetic_gid(0, 9))],
         };
-        Manager::new(parse("peer=127.0.0.1:1").unwrap(), None, false, channel().0)
-            .restrict_snapshot(&mut unrestricted);
+        Manager::new(
+            parse("peer=127.0.0.1:1").unwrap(),
+            None,
+            false,
+            channel().0,
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .restrict_snapshot(&mut unrestricted);
         assert_eq!(unrestricted.lobbies.len(), 1);
         assert_eq!(unrestricted.joins.len(), 1);
 
@@ -1954,6 +2069,7 @@ mod tests {
             None,
             true,
             channel().0,
+            Arc::new(Mutex::new(Vec::new())),
         );
         let allowed_gid = synthetic_gid(0, 11);
         let denied_gid = synthetic_gid(0, 12);
@@ -2104,6 +2220,12 @@ mod tests {
             .participants
             .iter()
             .any(|participant| participant.urls.iter().any(|url| url.contains("10.1.1.1"))));
+        let stats = handle.stats.lock().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert!(stats[0].online);
+        assert_eq!(stats[0].players, 2);
+        assert_eq!(stats[0].lobbies, 2);
+        drop(stats);
         host.disconnect();
         other.disconnect();
     }

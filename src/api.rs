@@ -131,6 +131,14 @@ struct ModesView {
 }
 
 #[derive(Serialize)]
+struct PeerView {
+    label: String,
+    online: bool,
+    players: u32,
+    lobbies: u32,
+}
+
+#[derive(Serialize)]
 struct NowView {
     players: i32,
     lobbies: i32,
@@ -138,6 +146,25 @@ struct NowView {
     modes: ModesView,
     /// How many players the race tunnel can carry at once; 0 when unknown.
     capacity: usize,
+    /// Other community servers' live numbers from the peer observer, only
+    /// when peering is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peers: Option<Vec<PeerView>>,
+}
+
+/// The live per-peer numbers for the API, absent while peering is off.
+fn peer_views(matchmaking: &crate::matchmaking::Matchmaking) -> Option<Vec<PeerView>> {
+    matchmaking.peer_stats().map(|stats| {
+        stats
+            .into_iter()
+            .map(|peer| PeerView {
+                label: peer.label,
+                online: peer.online,
+                players: peer.players,
+                lobbies: peer.lobbies,
+            })
+            .collect()
+    })
 }
 
 fn mode_view(counts: ModeCounts) -> ModeView {
@@ -147,7 +174,7 @@ fn mode_view(counts: ModeCounts) -> ModeView {
     }
 }
 
-fn now_view(now: NowRow, capacity: usize) -> NowView {
+fn now_view(now: NowRow, capacity: usize, peers: Option<Vec<PeerView>>) -> NowView {
     NowView {
         players: now.players,
         lobbies: now.lobbies,
@@ -158,6 +185,7 @@ fn now_view(now: NowRow, capacity: usize) -> NowView {
             survival: mode_view(now.modes[2]),
         },
         capacity,
+        peers,
     }
 }
 
@@ -1055,32 +1083,38 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
             }
         }
         ("GET", ["api", "v1", "statistics"]) => match state.database.statistics() {
-            Ok((now, days)) => json(
-                200,
-                &StatisticsView {
-                    now: now.map(|now| now_view(now, state.config.capacity)),
-                    days: days
-                        .into_iter()
-                        .map(|day| DayView {
-                            day: day.day,
-                            players: day.players,
-                            peak_players: day.peak_players,
-                            sign_ins: day.sign_ins,
-                            lobbies: day.lobbies,
-                            new_accounts: day.new_accounts,
-                        })
-                        .collect(),
-                },
-            ),
+            Ok((now, days)) => {
+                let peers = peer_views(&state.config.matchmaking.lock().expect("matchmaking lock"));
+                json(
+                    200,
+                    &StatisticsView {
+                        now: now.map(|now| now_view(now, state.config.capacity, peers)),
+                        days: days
+                            .into_iter()
+                            .map(|day| DayView {
+                                day: day.day,
+                                players: day.players,
+                                peak_players: day.peak_players,
+                                sign_ins: day.sign_ins,
+                                lobbies: day.lobbies,
+                                new_accounts: day.new_accounts,
+                            })
+                            .collect(),
+                    },
+                )
+            }
             Err(message) => account_error(AccountError::Database(message)),
         },
         ("GET", ["api", "v1", "statistics", "now"]) => match state.database.statistics_now() {
-            Ok(now) => json(
-                200,
-                &serde_json::json!({
-                    "now": now.map(|now| now_view(now, state.config.capacity))
-                }),
-            ),
+            Ok(now) => {
+                let peers = peer_views(&state.config.matchmaking.lock().expect("matchmaking lock"));
+                json(
+                    200,
+                    &serde_json::json!({
+                        "now": now.map(|now| now_view(now, state.config.capacity, peers))
+                    }),
+                )
+            }
             Err(message) => account_error(AccountError::Database(message)),
         },
         _ => error(404, "not_found", "not found"),
@@ -1372,6 +1406,77 @@ mod tests {
         assert_eq!(replay_in(&dir, ""), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peer_stats_are_exposed_only_when_peering_is_enabled() {
+        use crate::matchmaking::Matchmaking;
+        use crate::peer::{Handle, PeerStats};
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+
+        let mut matchmaking = Matchmaking::default();
+        let stats = Arc::new(Mutex::new(vec![PeerStats {
+            label: "revised".into(),
+            online: true,
+            players: 3,
+            lobbies: 1,
+        }]));
+        matchmaking.set_peer_stats(Arc::clone(&stats));
+        assert!(matchmaking.peer_stats().is_none());
+
+        let (intents, _intents_in) = channel();
+        let (_events_out, events) = channel();
+        matchmaking.set_peering(Handle {
+            intents,
+            events,
+            stats,
+        });
+        let views = peer_views(&matchmaking).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].label, "revised");
+        assert!(views[0].online);
+        assert_eq!(views[0].players, 3);
+        assert_eq!(views[0].lobbies, 1);
+
+        let modes = || ModesView {
+            race: ModeView {
+                public: 0,
+                private: 0,
+            },
+            elimination: ModeView {
+                public: 0,
+                private: 0,
+            },
+            survival: ModeView {
+                public: 0,
+                private: 0,
+            },
+        };
+        let without = NowView {
+            players: 0,
+            lobbies: 0,
+            lobby_players: 0,
+            modes: modes(),
+            capacity: 0,
+            peers: None,
+        };
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(value.get("peers").is_none());
+
+        let with = NowView {
+            players: 0,
+            lobbies: 0,
+            lobby_players: 0,
+            modes: modes(),
+            capacity: 0,
+            peers: Some(views),
+        };
+        let value = serde_json::to_value(&with).unwrap();
+        assert_eq!(value["peers"][0]["label"], "revised");
+        assert_eq!(value["peers"][0]["players"], 3);
+        assert_eq!(value["peers"][0]["lobbies"], 1);
+        assert_eq!(value["peers"][0]["online"], true);
     }
 
     /// A live source with one canned snapshot, for the endpoint test.
