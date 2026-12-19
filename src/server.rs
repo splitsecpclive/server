@@ -1943,7 +1943,9 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
         } else {
             log_info!("Peering with {} server(s)", peers.peers.len());
             if let Some(allowlist) = &peers.allowlist {
-                log_info!("Peering allowlist: {allowlist} (only these accounts trigger peering)");
+                log_info!(
+                    "Peering allowlist: {allowlist} (only these accounts or lobbies holding them take part)"
+                );
             }
             notifications = true;
             peering = true;

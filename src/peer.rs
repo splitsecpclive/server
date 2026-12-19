@@ -49,6 +49,16 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A peer that answered nothing for this long loses its synthetic players.
 const PEER_EXPIRY: Duration = Duration::from_secs(30);
+/// A watching observer (stand-ins hosted, allowlist set, nobody signed in
+/// here) asks a peer's friends list at most this often until an allowlisted
+/// player is seen online: one small read-only query a minute.
+const WATCH_IDLE_EVERY: Duration = Duration::from_secs(60);
+/// While an allowlisted player is signed in on the peer, it checks the public
+/// lobby list this often (still two small read-only queries per cycle).
+const WATCH_ACTIVE_EVERY: Duration = Duration::from_secs(10);
+/// Most `GetParticipantsURLs` calls one watching cycle makes to find an
+/// allowlisted guest in a public lobby whose owner and host are not one.
+const WATCH_PARTICIPANT_LOOKUPS: usize = 2;
 /// Retries after a failed sign-in wait this long, doubling to the maximum.
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(120);
@@ -275,6 +285,9 @@ pub struct RemoteLobby {
     pub gid: u32,
     pub gathering: Gathering,
     pub participants: Vec<RemoteParticipant>,
+    /// Holds an allowlisted player (local shadow or peer player), so our
+    /// stand-ins may join it even when nobody allowlisted is signed in here.
+    pub allowed: bool,
 }
 
 /// What the manager found out.
@@ -322,7 +335,7 @@ pub fn split_gid(gid: u32) -> Option<(usize, u32)> {
 
 /// The name the observer signs in under on every peer. It does not register,
 /// so it is not a player anywhere.
-const OBSERVER: &str = "SplitSecPCLive";
+const OBSERVER: &str = "splitsecpclive";
 /// The one kind of lobby the game makes (peers answer every name with
 /// all their lobbies, verified on Revised).
 const LOBBY_KIND: &str = "ATVGameSession";
@@ -396,6 +409,11 @@ struct Manager {
     names: Vec<HashMap<u32, String>>,
     /// Per peer, the last lobby list sent, as bytes.
     published_lobbies: Vec<Vec<u8>>,
+    /// Local IDs of peer public lobbies holding an allowlisted player: our
+    /// stand-in shadows may join those even with nobody allowlisted here.
+    allowed_peer_lobbies: HashSet<u32>,
+    /// Per peer, where the bounded guest scan over public lobbies resumes.
+    watch_cursor: Vec<usize>,
     /// The last guests sent per (peer, local lobby).
     published_guests: HashMap<(usize, u32), Vec<RemoteParticipant>>,
     /// Per peer, when a poll last got an answer.
@@ -435,6 +453,8 @@ impl Manager {
             published: vec![Vec::new(); peers],
             names: vec![HashMap::new(); peers],
             published_lobbies: vec![Vec::new(); peers],
+            allowed_peer_lobbies: HashSet::new(),
+            watch_cursor: vec![0; peers],
             published_guests: HashMap::new(),
             answered: vec![None; peers],
             next_poll: vec![Instant::now(); peers],
@@ -454,11 +474,17 @@ impl Manager {
     }
 
     /// Whether the peers are kept connected: while a real player is here, or
-    /// always when this server hosts stand-in stations of its own. With an
-    /// allowlist, only an allowlisted player (or a lobby holding one) can
-    /// bring the peers online; stand-ins alone do not.
+    /// while this server hosts stand-in stations of its own. With an
+    /// allowlist and nobody signed in here, that is only the small read-only
+    /// observer watch for a peer public lobby holding an allowlisted player.
     fn active(&self) -> bool {
-        !self.shadows.is_empty() || (self.hosting && self.config.allowlist.is_none())
+        !self.shadows.is_empty() || self.hosting
+    }
+
+    /// Only watching a peer for an allowlisted player's public lobby: no
+    /// local shadow of an allowlisted account, only stand-in hosting.
+    fn watching(&self) -> bool {
+        self.hosting && self.config.allowlist.is_some() && self.shadows.is_empty()
     }
 
     fn allows(&self, name: &str) -> bool {
@@ -556,6 +582,9 @@ impl Manager {
         ) {
             old.hang_up();
         }
+        // A real shadow starts the full poll at once, not after a watching
+        // observer's slow interval.
+        self.next_poll.fill(Instant::now());
     }
 
     /// Sends a Leave to every peer lobby `pid`'s shadow joined, while its
@@ -601,8 +630,10 @@ impl Manager {
             self.answered[peer] = None;
             self.poll_failures[peer] = 0;
             self.next_poll[peer] = Instant::now();
+            self.watch_cursor[peer] = 0;
         }
         self.published_guests.clear();
+        self.allowed_peer_lobbies.clear();
     }
 
     fn tick(&mut self, now: Instant) {
@@ -616,8 +647,12 @@ impl Manager {
         if self.active() {
             for peer in 0..self.peers() {
                 if now >= self.next_poll[peer] {
-                    self.next_poll[peer] = now + PRESENCE_EVERY;
-                    self.poll(peer, now);
+                    if self.watching() {
+                        self.watch_poll(peer, now);
+                    } else {
+                        self.next_poll[peer] = now + PRESENCE_EVERY;
+                        self.poll(peer, now);
+                    }
                 }
             }
         }
@@ -649,6 +684,9 @@ impl Manager {
                     );
                     session.failures = 0;
                     session.client = Some(client);
+                    if pid.is_none() {
+                        self.next_poll[peer] = Instant::now();
+                    }
                 }
                 Err(error) => {
                     session.failures += 1;
@@ -939,6 +977,7 @@ impl Manager {
         }
 
         let mut lobbies = Vec::new();
+        let mut allowed_here: HashSet<u32> = HashSet::new();
         let mut guests: Vec<(u32, Vec<RemoteParticipant>)> = Vec::new();
         for ScannedLobby {
             gathering,
@@ -948,6 +987,13 @@ impl Manager {
         } in scanned
         {
             let remote_gid = gathering.id;
+            let allowed = self.config.allowlist.as_ref().is_none_or(|allowlist| {
+                std::iter::once(gathering.owner)
+                    .chain(std::iter::once(gathering.host))
+                    .chain(listed.iter().map(|(remote, _)| *remote))
+                    .filter_map(|remote| names.get(&remote))
+                    .any(|name| allowlist.allows(name))
+            });
             let participants = self.participants_from(peer, &listed, &own, &names);
             if let Some(local) = local {
                 guests.push((local, participants));
@@ -968,15 +1014,23 @@ impl Manager {
                 participants: Vec::new(),
                 ..gathering
             };
+            if allowed {
+                allowed_here.insert(gathering.id);
+            }
             lobbies.push(RemoteLobby {
                 gid: gathering.id,
                 gathering,
                 participants,
+                allowed,
             });
         }
+        self.allowed_peer_lobbies
+            .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
+        self.allowed_peer_lobbies.extend(allowed_here);
         let key: Vec<u8> = lobbies
             .iter()
             .fold(Writer::default(), |w, lobby| {
+                let w = w.u8(u8::from(lobby.allowed));
                 let w = lobby.gathering.write(w.u32(lobby.gid));
                 lobby.participants.iter().fold(w, |w, p| {
                     p.urls.iter().fold(w.u32(p.pid), |w, url| w.string(url))
@@ -999,6 +1053,224 @@ impl Manager {
         }
     }
 
+    /// One read-only update from a watching observer. With an allowlist
+    /// and nobody allowlisted signed in here, ask the peers list slowly;
+    /// while an allowlisted account is online, scan public lobbies with
+    /// small reads and publish only a lobby that holds one. Nothing else
+    /// is mirrored, joined or allocated from these polls.
+    fn watch_poll(&mut self, peer: usize, now: Instant) {
+        let Some(allowlist) = self.config.allowlist.clone() else {
+            return;
+        };
+        if self.observers[peer].client.is_none() {
+            self.expire(peer, now);
+            self.next_poll[peer] = now + PRESENCE_EVERY;
+            return;
+        }
+        let friends = self.observers[peer]
+            .client
+            .as_mut()
+            .expect("observer")
+            .call_within(
+                PROTOCOL_FRIENDS,
+                10,
+                &Writer::default().u8(FRIENDS[0]).u8(FRIENDS[1]).0,
+                POLL_TIMEOUT,
+            );
+        let found = match friends {
+            Ok(data) => read_friends(&data),
+            Err(error) => {
+                log_warn!(
+                    "Peering: asking {} for its players failed: {error}",
+                    self.label(peer)
+                );
+                self.poll_failures[peer] += 1;
+                let delay = (WATCH_IDLE_EVERY
+                    * 2u32.saturating_pow(self.poll_failures[peer].saturating_sub(1)))
+                .min(POLL_BACKOFF_MAX);
+                self.next_poll[peer] = now + delay;
+                self.expire(peer, now);
+                return;
+            }
+        };
+        let Some(friend_list) = found else {
+            log_warn!(
+                "Peering: {} sent a friends list that did not parse",
+                self.label(peer)
+            );
+            self.next_poll[peer] = now + WATCH_IDLE_EVERY;
+            return;
+        };
+        self.answered[peer] = Some(now);
+        self.poll_failures[peer] = 0;
+        let mut names: HashMap<u32, String> = friend_list.into_iter().collect();
+        let allowed_pids: HashSet<u32> = names
+            .iter()
+            .filter(|(_, name)| allowlist.allows(name))
+            .map(|(&pid, _)| pid)
+            .collect();
+        let mut lobbies = Vec::new();
+        let mut presence: Vec<RemotePlayer> = Vec::new();
+        if !allowed_pids.is_empty() {
+            let gathered = self.observers[peer]
+                .client
+                .as_mut()
+                .and_then(|observer| {
+                    observer
+                        .call_within(
+                            PROTOCOL_MATCHMAKING,
+                            17,
+                            &Writer::default()
+                                .string(LOBBY_KIND)
+                                .u32(0)
+                                .u32(MAX_LOBBIES)
+                                .0,
+                            POLL_TIMEOUT,
+                        )
+                        .ok()
+                })
+                .and_then(|data| read_gatherings(&data));
+            let Some(gatherings) = gathered else {
+                log_warn!(
+                    "Peering: asking {} for its lobbies failed",
+                    self.label(peer)
+                );
+                self.poll_failures[peer] += 1;
+                let delay = (WATCH_ACTIVE_EVERY
+                    * 2u32.saturating_pow(self.poll_failures[peer].saturating_sub(1)))
+                .min(POLL_BACKOFF_MAX);
+                self.next_poll[peer] = now + delay;
+                return;
+            };
+            let public: Vec<Gathering> = gatherings
+                .into_iter()
+                .filter(|gathering| gathering.is_public() == Some(true))
+                .collect();
+            let mut matched: Option<(Gathering, ListedParticipants)> = None;
+            // An allowlisted owner or host needs no guest scan at all.
+            for gathering in &public {
+                if allowed_pids.contains(&gathering.owner) || allowed_pids.contains(&gathering.host)
+                {
+                    if let Some(listed) = self.watch_participants(peer, gathering.id) {
+                        matched = Some((gathering.clone(), listed));
+                        break;
+                    }
+                }
+            }
+            if matched.is_none() && !public.is_empty() {
+                let total = public.len();
+                let start = self.watch_cursor[peer] % total;
+                for step in 0..total.min(WATCH_PARTICIPANT_LOOKUPS) {
+                    let at = (start + step) % total;
+                    let gathering = &public[at];
+                    let Some(listed) = self.watch_participants(peer, gathering.id) else {
+                        continue;
+                    };
+                    if listed.iter().any(|(pid, _)| allowed_pids.contains(pid)) {
+                        matched = Some((gathering.clone(), listed));
+                        break;
+                    }
+                }
+                self.watch_cursor[peer] = (start + WATCH_PARTICIPANT_LOOKUPS) % total;
+            }
+            if let Some((gathering, listed)) = matched {
+                let referenced: Vec<u32> = std::iter::once(gathering.owner)
+                    .chain(std::iter::once(gathering.host))
+                    .chain(listed.iter().map(|(remote, _)| *remote))
+                    .collect();
+                for &remote in &referenced {
+                    names
+                        .entry(remote)
+                        .or_insert_with(|| placeholder_name(remote));
+                }
+                let owner_name = names[&gathering.owner].clone();
+                let host_name = names[&gathering.host].clone();
+                let local_gid = synthetic_gid(peer, gathering.id);
+                let owner = self.synthetic(peer, &owner_name);
+                let host = self.synthetic(peer, &host_name);
+                let participants: Vec<RemoteParticipant> = listed
+                    .iter()
+                    .filter_map(|(remote, urls)| {
+                        let name = names.get(remote)?;
+                        Some(RemoteParticipant {
+                            pid: self.synthetic(peer, name),
+                            urls: urls.clone(),
+                        })
+                    })
+                    .collect();
+                for remote in referenced {
+                    let name = &names[&remote];
+                    let pid = self.synthetic(peer, name);
+                    if !presence.iter().any(|p| p.pid == pid) {
+                        presence.push(RemotePlayer {
+                            pid,
+                            name: name.clone(),
+                        });
+                    }
+                }
+                presence.sort_by_key(|p| p.pid);
+                lobbies.push(RemoteLobby {
+                    gid: local_gid,
+                    gathering: Gathering {
+                        id: local_gid,
+                        owner,
+                        host,
+                        participants: Vec::new(),
+                        ..gathering
+                    },
+                    participants,
+                    allowed: true,
+                });
+            }
+        }
+        if presence != self.published[peer] {
+            self.published[peer] = presence.clone();
+            let _ = self.events.send(Event::Presence {
+                peer,
+                players: presence,
+            });
+        }
+        self.allowed_peer_lobbies
+            .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
+        for lobby in &lobbies {
+            self.allowed_peer_lobbies.insert(lobby.gid);
+        }
+        let key: Vec<u8> = lobbies
+            .iter()
+            .fold(Writer::default(), |w, lobby| {
+                let w = w.u8(u8::from(lobby.allowed));
+                let w = lobby.gathering.write(w.u32(lobby.gid));
+                lobby.participants.iter().fold(w, |w, p| {
+                    p.urls.iter().fold(w.u32(p.pid), |w, url| w.string(url))
+                })
+            })
+            .0;
+        if key != self.published_lobbies[peer] {
+            self.published_lobbies[peer] = key;
+            let _ = self.events.send(Event::Lobbies { peer, lobbies });
+        }
+        self.next_poll[peer] = now
+            + if allowed_pids.is_empty() {
+                WATCH_IDLE_EVERY
+            } else {
+                WATCH_ACTIVE_EVERY
+            };
+    }
+
+    /// One small read-only participant query for a watching observer.
+    fn watch_participants(&mut self, peer: usize, remote_gid: u32) -> Option<ListedParticipants> {
+        let observer = self.observers[peer].client.as_mut()?;
+        let data = observer
+            .call_within(
+                PROTOCOL_MATCHMAKING,
+                16,
+                &Writer::default().u32(remote_gid).0,
+                POLL_TIMEOUT,
+            )
+            .ok()?;
+        Some(participant_urls(&data))
+    }
+
     /// A peer that stopped answering loses its synthetic players.
     fn expire(&mut self, peer: usize, now: Instant) {
         let stale = self.answered[peer].is_none_or(|at| now - at > PEER_EXPIRY);
@@ -1018,6 +1290,8 @@ impl Manager {
                     lobbies: Vec::new(),
                 });
             }
+            self.allowed_peer_lobbies
+                .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
         }
     }
 
@@ -1067,7 +1341,8 @@ impl Manager {
             .filter(|(player, _)| allowlist.allows(&player.name))
             .map(|(_, gid)| *gid)
             .collect();
-        want.joins.retain(|(_, gid)| peered.contains(gid));
+        want.joins
+            .retain(|(_, gid)| peered.contains(gid) || self.allowed_peer_lobbies.contains(gid));
     }
 
     /// Brings the peers in line with `want`: our public lobbies shown there,
@@ -1336,11 +1611,14 @@ fn url_pid(url: &str) -> Option<u32> {
         .and_then(|pid| pid.parse().ok())
 }
 
+/// One lobby's participant URLs, grouped by remote PID.
+type ListedParticipants = Vec<(u32, Vec<String>)>;
+
 /// One lobby found by an observer round, with the participants' URLs and
 /// whether it is one of ours or our own mirror.
 struct ScannedLobby {
     gathering: Gathering,
-    listed: Vec<(u32, Vec<String>)>,
+    listed: ListedParticipants,
     local: Option<u32>,
     mine: bool,
 }
@@ -1663,6 +1941,33 @@ mod tests {
             .joins
             .iter()
             .all(|(_, gid)| *gid == synthetic_gid(0, 10)));
+
+        // A stand-in joining a peer lobby that holds an allowlisted peer
+        // player is kept even though its own name is not allowlisted; one
+        // without an allowlisted player is dropped.
+        let mut manager = Manager::new(
+            {
+                let mut config = parse("peer=127.0.0.1:1").unwrap();
+                config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
+                config
+            },
+            None,
+            true,
+            channel().0,
+        );
+        let allowed_gid = synthetic_gid(0, 11);
+        let denied_gid = synthetic_gid(0, 12);
+        manager.allowed_peer_lobbies.insert(allowed_gid);
+        let mut peer_joins = Snapshot {
+            lobbies: Vec::new(),
+            joins: vec![
+                (test_player(2000, "ARMSTRONG"), allowed_gid),
+                (test_player(2000, "ARMSTRONG"), denied_gid),
+            ],
+        };
+        manager.restrict_snapshot(&mut peer_joins);
+        assert_eq!(peer_joins.joins.len(), 1);
+        assert_eq!(peer_joins.joins[0].1, allowed_gid);
     }
 
     #[test]
@@ -1731,8 +2036,9 @@ mod tests {
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].name, "Remote Bob");
         assert!(is_peer_pid(players[0].pid));
-        // The shadow is a player on the peer.
-        assert!(sees_ann(&mut remote));
+        // The shadow is a player on the peer (its sign-in can finish after
+        // the observer's first poll).
+        eventually("the shadow is on the peer", || sees_ann(&mut remote));
 
         handle.intents.send(Intent::Gone { pid: 1000 }).unwrap();
         wait_for(&handle.events, |event| match event {
@@ -1749,6 +2055,60 @@ mod tests {
     }
 
     #[test]
+    fn a_watching_observer_finds_an_allowlisted_players_public_lobby() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        use crate::server::PROTOCOL_MATCHMAKING as MM;
+        let peer = loopback(Arc::new(Anyone::default()));
+        let host_urls = vec!["prudp:/address=10.1.1.1;port=9103;sid=15;type=3".to_string()];
+        let mut host =
+            PeerClient::sign_in(&peer.auth, "WentTheFox", "password", Some(&host_urls)).unwrap();
+        let made = host
+            .call(MM, 1, &lobby_bytes("hosted on the peer"))
+            .unwrap();
+        let theirs = Reader(&made).u32().unwrap();
+        host.call(MM, 11, &Writer::default().u32(theirs).string("").0)
+            .unwrap();
+        // Another public lobby without an allowlisted player stays out.
+        let mut other =
+            PeerClient::sign_in(&peer.auth, "Stranger", "password", Some(&host_urls)).unwrap();
+        let made = other.call(MM, 1, &lobby_bytes("not peered")).unwrap();
+        let other_gid = Reader(&made).u32().unwrap();
+        other
+            .call(MM, 11, &Writer::default().u32(other_gid).string("").0)
+            .unwrap();
+
+        let mut config = parse(&peer.auth).unwrap();
+        config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
+        // No local sign-in: only hosting stand-ins and the quiet watch.
+        let handle = start(config, None, true);
+        let lobbies = wait_for(&handle.events, |event| match event {
+            Event::Lobbies { peer: 0, lobbies }
+                if lobbies
+                    .iter()
+                    .any(|lobby| lobby.gathering.description == "hosted on the peer") =>
+            {
+                Some(lobbies.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            lobbies
+                .iter()
+                .map(|lobby| lobby.gathering.description.as_str())
+                .collect::<Vec<_>>(),
+            ["hosted on the peer"]
+        );
+        assert!(lobbies[0].allowed);
+        assert_eq!(lobbies[0].gid, synthetic_gid(0, theirs));
+        assert!(lobbies[0]
+            .participants
+            .iter()
+            .any(|participant| participant.urls.iter().any(|url| url.contains("10.1.1.1"))));
+        host.disconnect();
+        other.disconnect();
+    }
+
+    #[test]
     fn only_allowlisted_accounts_and_their_lobbies_trigger_peering() {
         use crate::peerclient::testing::{loopback, Anyone};
         let peer = loopback(Arc::new(Anyone::default()));
@@ -1756,8 +2116,9 @@ mod tests {
             PeerClient::sign_in(&peer.auth, "Remote Bob", "password", Some(&[])).unwrap();
         let mut config = parse(&peer.auth).unwrap();
         config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
-        // Stand-in hosting alone must not bring peering online with an
-        // allowlist, and a non-allowlisted sign-in does nothing either.
+        // Stand-in hosting alone starts only the quiet watch: nothing is
+        // mirrored or allocated until an allowlisted player turns up, and a
+        // non-allowlisted local sign-in still does nothing.
         let handle = start(config, None, true);
         std::thread::sleep(Duration::from_millis(1500));
         assert!(handle.events.try_recv().is_err());

@@ -263,6 +263,9 @@ pub struct Matchmaking {
     peer_players: HashMap<u32, PeerPlayer>,
     /// The key of the last mirror snapshot sent to the manager.
     peer_sent: Vec<u8>,
+    /// Peer public lobbies that hold an allowlisted player, as last reported
+    /// by the peering manager; stand-ins are only added to these.
+    allowed_peer_lobbies: HashSet<u32>,
     /// Active seat-warmer host stations, one per game mode (0 race,
     /// 3 elimination, 7 survival), and the pre-hosted public lobby each owns
     /// until a real guest has synced and stayed long enough.
@@ -1297,6 +1300,10 @@ impl Matchmaking {
 
     /// Makes the synthetic lobbies of `peer` exactly `lobbies`.
     fn apply_lobbies(&mut self, peer: usize, lobbies: Vec<peer::RemoteLobby>) {
+        self.allowed_peer_lobbies
+            .retain(|gid| peer::split_gid(*gid).map(|(p, _)| p) != Some(peer));
+        self.allowed_peer_lobbies
+            .extend(lobbies.iter().filter(|l| l.allowed).map(|l| l.gid));
         let wanted: HashSet<u32> = lobbies.iter().map(|l| l.gid).collect();
         let stale: Vec<u32> = self
             .gatherings
@@ -1764,6 +1771,7 @@ impl Matchmaking {
                 self.remove_standin(id, false);
             }
         }
+        self.allowed_peer_lobbies.remove(&id);
         let Some(gathering) = self.gatherings.remove(&id) else {
             return;
         };
@@ -2090,6 +2098,11 @@ impl Matchmaking {
             // The pre-hosted seat-warmer lobby waits for a real guest; it is
             // not topped up with guest stand-ins (that could start a race
             // before the real guest takes host ownership).
+            return;
+        }
+        if is_peer_gid(id) && !self.allowed_peer_lobbies.contains(&id) {
+            // A peer public lobby without an allowlisted player is only
+            // listed here: no stand-ins are sent into it.
             return;
         }
         let standins: Vec<Standin> = self
@@ -3787,6 +3800,26 @@ mod tests {
         assert!(by_pid.contains_key(&1024));
         assert!(by_pid.contains_key(&1000));
         assert!(by_pid[&1000].starts_with("prudp:/address=192.0.2.77;port=9103;sid=15"));
+    }
+
+    #[test]
+    fn a_peer_public_lobby_is_only_topped_up_when_it_holds_an_allowlisted_player() {
+        let mut lobby = Matchmaking::default();
+        lobby.set_standin_peers(&[(1024, "ARMSTRONG".into())]);
+        let gid = crate::peer::synthetic_gid(0, 5);
+        let host = crate::peer::PEER_PID_BASE + 7;
+        lobby.register_stations(host, vec!["prudp:/address=10.0.0.1;port=1".into()]);
+        let mut gathering = gathering(gid, 0, 1, &[host]);
+        gathering.owner = host;
+        gathering.host = host;
+        lobby.gatherings.insert(gid, gathering);
+
+        lobby.refresh_standin(gid);
+        assert_eq!(lobby.gatherings[&gid].participants, [host]);
+
+        lobby.allowed_peer_lobbies.insert(gid);
+        lobby.refresh_standin(gid);
+        assert_eq!(lobby.gatherings[&gid].participants, [host, 1024]);
     }
 
     #[test]

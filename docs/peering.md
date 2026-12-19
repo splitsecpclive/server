@@ -21,17 +21,43 @@ SPLITSECPC_RACE_TUNNEL=<ip>                   # required, or peering stays off
 (matched case-insensitively; unset or empty leaves every local account able to
 trigger peering, as before). With it set:
 
-- Only an allowlisted signed-in account gets a shadow on a peer and can bring
-  the observer online. When no allowlisted account is signed in, peering is
-  completely idle (no peer sockets), even if stand-ins are enabled.
+- Only an allowlisted signed-in account gets a shadow on a peer and brings
+  the observer into its full poll. With no allowlisted account signed in,
+  peering is completely idle (no peer sockets) unless stand-in hosting is
+  enabled; a server hosting stand-ins keeps a read-only watching observer
+  online (see "Watching without a local player" below).
 - A local public lobby is mirrored only if one of its local participants is
   allowlisted. That lobby is then mirrored whole, with temporary shadows for
   its other local participants; when the allowlisted player leaves, those
   temporary shadows and the mirror go, and no unrelated lobby is ever shown.
 - Joins into a peer's lobby are forwarded only for a peer lobby holding an
-  allowlisted local player; other local players' joins are ignored.
+  allowlisted player, local or on the peer: a peer public lobby is topped up
+  with our stand-ins only when its owner, host or a participant is allowlisted
+  (or an allowlisted local player joined it). Other local players' joins are
+  ignored.
 - A non-allowlisted player who is not in a lobby with an allowlisted player
   has no shadow on any peer and does not appear there.
+
+#### Watching without a local player
+
+With `SPLITSECPC_STANDIN`/`SPLITSECPC_STANDIN_PEER` and an allowlist, the
+unregistered observer stays signed in while nobody local is signed in, using
+only small read-only queries:
+
+- No allowlisted player seen online on the peer: one friends-list call at most
+  once a minute (the observer's normal 10 s pings keep the session alive). It
+  publishes nothing, allocates no synthetic players and shows no lobbies.
+- An allowlisted player is online there: the same friends-list call, one
+  `FindByType` public-lobby list and at most two `GetParticipantsURLs` calls
+  per 10 s cycle (plus the matched lobby's participant list when its owner or
+  host is allowlisted). Nothing is joined or written.
+- A public lobby holds an allowlisted player: that lobby alone is published,
+  our stand-ins join it through their shadows (and can then race through the
+  tunnel) like a local lobby. Full polling resumes only while those shadows
+  exist, then drops back to the watch.
+
+The watch is passive: it never changes anything on the peer until a lobby is
+matched and a stand-in shadow joins it.
 
 A peer is a `PeerSpec` (`src/peer.rs`): a stable label (logs, the database key of its players,
 its password variable; defaults to the host part of the address), its address and its
@@ -51,7 +77,7 @@ characters, safe character set, not reserved), `back_on_air_name` gives it a
 deterministic valid form (`Al_F8FFA2`), so the same local player always maps to
 the same account there; a second `CreateAccount` for that form returns
 `ERR_USERNAME_EXISTS` if it already exists. The observer account is
-`SplitSecPCLive`, and secure `CONNECT` tries the wrapped payload first and
+`splitsecpclive`, and secure `CONNECT` tries the wrapped payload first and
 falls back to plain: Back on Air requires wrapped, Revised was only seen with
 plain, and ours accepts both.
 
@@ -84,13 +110,15 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   `CONNECT` → `Register`). Tested against our `Server` over loopback.
 - `src/peer.rs`: the manager thread. One shadow session per local player per peer, signed in
   under the player's exact name (mangled deterministically where the peer rejects it), plus
-  one unregistered observer per peer (`SplitSecPCLive`) that polls friends lists, public
-  lobbies and `GetParticipantsURLs` every 2 s; players without a usable name from the peer's
+  one unregistered observer per peer (`splitsecpclive`) that polls friends lists, public
+  lobbies and `GetParticipantsURLs` every 2 s in normal peering (or the read-only watch
+  above with an allowlist and no local player); players without a usable name from the peer's
   friends list are named `Player <pid>` from lobby owners/hosts/participants; synthetic PIDs
   from `0x2000_0000`, one stride of `0x0400_0000` per peer, one per (peer, lowercase name)
   for the whole run; own shadows are filtered out of what is published back. Replaying a
   local lobby also sends `Participate` for its shadow owner so the peer's participant list
-  includes the host. The idle rule holds: with nobody present there are no sockets (tested).
+  includes the host. The idle rule holds: with nobody present and stand-in hosting off
+  there are no sockets (tested).
 - `src/matchmaking.rs`: the registry of peer players (`peer_players`), `apply_peer_events`
   on the secure server's tick, `Present`/`Gone` hooks on `Register`/`player_gone`, restored
   sign-ins shadowed again after a restart, synthetic entries left out of the saved state,
@@ -140,7 +168,7 @@ Tested with our server peering to `rdvd_server.py` on loopback, non-tunnelled
 - The idle rule holds: before any local player signs in, no account is created
   on Back on Air and no peer traffic happens; after the last local player
   leaves, the observer and shadows sign out and polling stops.
-- Observer `SplitSecPCLive` and a local player's shadow (`LocalAnn`) are
+- Observer `splitsecpclive` and a local player's shadow (`LocalAnn`) are
   created automatically on Back on Air; an invalid local name (`Al`) becomes
   a deterministic valid account (`Al_F8FFA2`); own shadows are not echoed
   back as remote players.

@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn back_on_air_names_are_kept_or_deterministically_mangled() {
-        assert_eq!(back_on_air_name("SplitSecPCLive"), "SplitSecPCLive");
+        assert_eq!(back_on_air_name("splitsecpclive"), "splitsecpclive");
         assert!(back_on_air_valid_name("Fox"));
         for name in ["Al", "guest", "bad!name", "", " a", "x".repeat(40).as_str()] {
             let mangled = back_on_air_name(name);
