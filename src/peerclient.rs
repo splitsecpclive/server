@@ -21,6 +21,7 @@ use crate::server::{
     pack, unpack, MAX_FRAGMENT, MAX_MESSAGE, PROTOCOL_ACCOUNTS, PROTOCOL_AUTHENTICATION,
     PROTOCOL_SECURE, RESEND_AFTER, RESEND_TRIES, RESULT_OK,
 };
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 /// The ends our packets name, as in a real game's.
@@ -489,9 +490,133 @@ impl Link {
     }
 }
 
+/// Back on Air's peer relay: a virtual station registration that puts a
+/// session in the same pool as its patched games (see `src/tunnel.rs`).
+const RELAY_MAGIC: &[u8; 3] = b"SR\x02";
+const RELAY_HELLO: u8 = 1;
+const RELAY_WELCOME: u8 = 2;
+const RELAY_HELLO_LEN: usize = 48;
+const RELAY_WELCOME_LEN: usize = 39;
+const RELAY_EVERY: Duration = Duration::from_secs(20);
+
+/// An observer's registration with a Back on Air relay. It never carries game
+/// traffic: it only gives the observer a virtual address to register as its
+/// station, so the peer's lobby list includes the relay pool its patched
+/// clients use.
+struct RelayRegistration {
+    socket: UdpSocket,
+    server: SocketAddr,
+    vip: [u8; 4],
+    key: [u8; 16],
+    nonce: [u8; 8],
+    last_hello: Instant,
+    url: String,
+}
+
+impl RelayRegistration {
+    fn hello_bytes(
+        nonce: &[u8; 8],
+        vip: &[u8; 4],
+        proof: Option<&[u8; 16]>,
+    ) -> [u8; RELAY_HELLO_LEN] {
+        let mut hello = [0u8; RELAY_HELLO_LEN];
+        hello[..3].copy_from_slice(RELAY_MAGIC);
+        hello[3] = RELAY_HELLO;
+        hello[4..12].copy_from_slice(nonce);
+        hello[12..16].copy_from_slice(vip);
+        if let Some(key) = proof {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+            mac.update(&hello[..22]);
+            let tag = mac.finalize().into_bytes();
+            hello[22..30].copy_from_slice(&tag[..8]);
+        }
+        hello
+    }
+
+    fn parse_welcome(data: &[u8], nonce: &[u8; 8], vip: &[u8; 4]) -> Option<(u8, [u8; 16])> {
+        if data.len() != RELAY_WELCOME_LEN
+            || &data[..3] != RELAY_MAGIC
+            || data[3] != RELAY_WELCOME
+            || &data[4..12] != nonce
+            || &data[12..16] != vip
+        {
+            return None;
+        }
+        Some((data[16], data[17..33].try_into().ok()?))
+    }
+
+    fn start(address: &str) -> Result<Self, Error> {
+        let server = resolve(address)?;
+        let bind = if server.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind)?;
+        socket.set_nonblocking(true)?;
+        for _ in 0..4 {
+            let random = crypto::random::<4>();
+            let vip = [10, 254, random[0], 1 + (random[1] % 254)];
+            let nonce = crypto::random::<8>();
+            let hello = Self::hello_bytes(&nonce, &vip, None);
+            socket.send_to(&hello, server)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut buffer = [0u8; 256];
+            while Instant::now() < deadline {
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, from)) if from == server => {
+                        if let Some((status, key)) =
+                            Self::parse_welcome(&buffer[..length], &nonce, &vip)
+                        {
+                            if status == 0 {
+                                let url = format!(
+                                    "prudp:/address={}.{}.{}.{};port=9103;sid=15;type=3",
+                                    vip[0], vip[1], vip[2], vip[3]
+                                );
+                                return Ok(Self {
+                                    socket,
+                                    server,
+                                    vip,
+                                    key,
+                                    nonce,
+                                    last_hello: Instant::now(),
+                                    url,
+                                });
+                            }
+                            // A taken address (status 1): try another one.
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Err(Error::Timeout("relay"))
+    }
+
+    fn send_hello(&mut self) {
+        let hello = Self::hello_bytes(&self.nonce, &self.vip, Some(&self.key));
+        let _ = self.socket.send_to(&hello, self.server);
+        self.last_hello = Instant::now();
+    }
+
+    fn maintain(&mut self) {
+        if self.last_hello.elapsed() >= RELAY_EVERY {
+            self.send_hello();
+        }
+    }
+}
+
 /// One signed-in session on a peer server.
 pub struct PeerClient {
     link: Link,
+    /// The observer's Back on Air relay registration, if one was asked for.
+    relay: Option<RelayRegistration>,
     /// The PID the peer gave this name.
     pub pid: u32,
     /// What the peer says our station looks like to it, from `Register`.
@@ -761,6 +886,22 @@ impl PeerClient {
         password: &str,
         urls: Option<&[String]>,
     ) -> Result<Self, Error> {
+        Self::sign_in_with_relay(auth_address, name, password, urls, None)
+    }
+
+    /// Like [`PeerClient::sign_in`], with an optional Back on Air relay
+    /// address. When given (for the unregistered observer), the session
+    /// claims a virtual address from that relay and registers it as its
+    /// station, so the peer includes the relay pool its patched clients use
+    /// in `FindByType`. A relay that does not answer is logged and ignored:
+    /// the session still signs in normally.
+    pub fn sign_in_with_relay(
+        auth_address: &str,
+        name: &str,
+        password: &str,
+        urls: Option<&[String]>,
+        relay_address: Option<&str>,
+    ) -> Result<Self, Error> {
         let auth = resolve(auth_address)?;
         let (mut auth_link, _) = Link::connect(auth, &[])?;
         let login = login_or_create(&mut auth_link, auth, name, password);
@@ -779,6 +920,20 @@ impl PeerClient {
                 Err(Error::Timeout(_)) => Link::connect(secure, &raw)?,
                 Err(error) => return Err(error),
             };
+        let relay = match relay_address.filter(|_| urls.is_none()) {
+            Some(address) => match RelayRegistration::start(address) {
+                Ok(registration) => Some(registration),
+                Err(error) => {
+                    log_warn!("Peering: the relay at {address} did not answer ({error}); signing in without it");
+                    None
+                }
+            },
+            None => None,
+        };
+        let relay_urls = relay
+            .as_ref()
+            .map(|registration| vec![registration.url.clone()]);
+        let urls = urls.or(relay_urls.as_deref());
         let mut public_url = String::new();
         if let Some(urls) = urls {
             let mut parameters = Writer::default().u32(urls.len() as u32);
@@ -796,13 +951,21 @@ impl PeerClient {
         }
         Ok(PeerClient {
             link,
+            relay,
             pid,
             public_url,
         })
     }
 
     pub fn call(&mut self, protocol: u8, method: u32, parameters: &[u8]) -> Result<Vec<u8>, Error> {
-        self.link.call(protocol, method, parameters)
+        if let Some(relay) = &mut self.relay {
+            relay.maintain();
+        }
+        let result = self.link.call(protocol, method, parameters);
+        if let Some(relay) = &mut self.relay {
+            relay.maintain();
+        }
+        result
     }
 
     /// A call that gives up sooner than `call` does.
@@ -813,10 +976,20 @@ impl PeerClient {
         parameters: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, Error> {
-        self.link.call_within(protocol, method, parameters, timeout)
+        if let Some(relay) = &mut self.relay {
+            relay.maintain();
+        }
+        let result = self.link.call_within(protocol, method, parameters, timeout);
+        if let Some(relay) = &mut self.relay {
+            relay.maintain();
+        }
+        result
     }
 
     pub fn pump(&mut self, wait: Duration) -> Result<bool, Error> {
+        if let Some(relay) = &mut self.relay {
+            relay.maintain();
+        }
         self.link.pump(wait)
     }
 
@@ -1003,6 +1176,45 @@ mod tests {
             Some(("203.0.113.5".to_string(), 31121))
         );
         assert_eq!(url_endpoint("nonsense"), None);
+    }
+
+    #[test]
+    fn a_relay_registration_claims_a_virtual_address() {
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = relay.local_addr().unwrap().to_string();
+        let responder = std::thread::spawn(move || {
+            let mut buffer = [0u8; 64];
+            let (length, from) = relay.recv_from(&mut buffer).unwrap();
+            assert_eq!(length, RELAY_HELLO_LEN);
+            assert_eq!(&buffer[..4], b"SR\x02\x01");
+            let mut reply = vec![b'S', b'R', 2, RELAY_WELCOME];
+            reply.extend_from_slice(&buffer[4..16]);
+            reply.push(0);
+            reply.extend_from_slice(&[9u8; 16]);
+            reply.extend_from_slice(&[127, 0, 0, 1]);
+            reply.extend_from_slice(&[0x12, 0x34]);
+            assert_eq!(reply.len(), RELAY_WELCOME_LEN);
+            relay.send_to(&reply, from).unwrap();
+        });
+        let registration = RelayRegistration::start(&address).unwrap();
+        responder.join().unwrap();
+        assert!(registration.url.starts_with("prudp:/address=10.254."));
+        assert_eq!(registration.key, [9u8; 16]);
+        assert_eq!(
+            RelayRegistration::parse_welcome(
+                &[0u8; RELAY_WELCOME_LEN],
+                &registration.nonce,
+                &registration.vip
+            ),
+            None
+        );
+        // A proof is an HMAC over the first 22 bytes, only when a key is known.
+        let nonce = [1u8; 8];
+        let vip = [10, 254, 1, 2];
+        let plain = RelayRegistration::hello_bytes(&nonce, &vip, None);
+        assert_eq!(&plain[22..30], &[0u8; 8]);
+        let proved = RelayRegistration::hello_bytes(&nonce, &vip, Some(&[7u8; 16]));
+        assert_ne!(&proved[22..30], &[0u8; 8]);
     }
 
     #[test]

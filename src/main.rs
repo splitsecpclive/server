@@ -93,10 +93,17 @@ Environment:
                        server then leaves both tunnels to it (default: off)
   SPLITSECPC_TUNNELS_TOKEN
                        the token both sides share for that
-  SPLITSECPC_PEERS     comma-separated host:port of peer servers (Revised) to
-                       peer with; needs SPLITSECPC_RACE_TUNNEL (default: off)
+  SPLITSECPC_PEERS     comma-separated [label=]host:port of peer servers
+                       (Revised, Back on Air) to peer with; needs
+                       SPLITSECPC_RACE_TUNNEL (default: off)
   SPLITSECPC_PEER_PASSWORD
                        their shared login password (default: password)
+  SPLITSECPC_PEER_PASSWORD_<LABEL>
+                       one peer's own password
+  SPLITSECPC_PEER_RELAY_<LABEL>
+                       host:port of that peer's Back on Air relay, so the
+                       observer registers a virtual station and sees the
+                       relay pool its patched clients use
   SPLITSECPC_PEER_ALLOWLIST
                        comma-separated account names that may trigger
                        peering; unset or empty allows every local account

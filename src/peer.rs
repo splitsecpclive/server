@@ -79,6 +79,10 @@ pub struct PeerSpec {
     pub address: String,
     /// What shadows and the poller sign in with on this peer.
     pub password: String,
+    /// `host:port` of a Back on Air relay (`SPLITSECPC_PEER_RELAY_<LABEL>`):
+    /// when set, the observer registers a virtual station there so the peer's
+    /// lobby list includes its relay pool (where patched clients play).
+    pub relay: Option<String>,
 }
 
 /// Account names allowed to trigger peering (`SPLITSECPC_PEER_ALLOWLIST`).
@@ -128,9 +132,8 @@ pub struct PeerConfig {
     pub allowlist: Option<Allowlist>,
 }
 
-/// `SPLITSECPC_PEER_PASSWORD_<LABEL>`: the label upper-cased, anything but
-/// letters and digits turned into `_`.
-fn password_variable(label: &str) -> String {
+/// The label upper-cased, anything but letters and digits turned into `_`.
+fn label_variable(name: &str, label: &str) -> String {
     let label: String = label
         .chars()
         .map(|c| {
@@ -141,7 +144,17 @@ fn password_variable(label: &str) -> String {
             }
         })
         .collect();
-    format!("SPLITSECPC_PEER_PASSWORD_{label}")
+    format!("{name}_{label}")
+}
+
+/// `SPLITSECPC_PEER_PASSWORD_<LABEL>`.
+fn password_variable(label: &str) -> String {
+    label_variable("SPLITSECPC_PEER_PASSWORD", label)
+}
+
+/// `SPLITSECPC_PEER_RELAY_<LABEL>`: the observer's relay address, if any.
+fn relay_variable(label: &str) -> String {
+    label_variable("SPLITSECPC_PEER_RELAY", label)
 }
 
 impl PeerConfig {
@@ -185,10 +198,12 @@ impl PeerConfig {
             }
             let password =
                 variable(&password_variable(label)).unwrap_or_else(|| default_password.to_string());
+            let relay = variable(&relay_variable(label)).filter(|address| !address.is_empty());
             peers.push(PeerSpec {
                 label: label.to_string(),
                 address: address.to_string(),
                 password,
+                relay,
             });
         }
         (!peers.is_empty()).then_some(Self {
@@ -843,9 +858,23 @@ impl Manager {
             session.connecting = true;
             let address = self.config.peers[peer].address.clone();
             let password = self.config.peers[peer].password.clone();
+            let relay = if pid.is_none() {
+                self.config.peers[peer].relay.clone()
+            } else {
+                None
+            };
             let done = self.connected_tx.clone();
             std::thread::spawn(move || {
-                let result = PeerClient::sign_in(&address, &name, &password, urls.as_deref());
+                let result = match relay.as_deref() {
+                    Some(relay) => PeerClient::sign_in_with_relay(
+                        &address,
+                        &name,
+                        &password,
+                        urls.as_deref(),
+                        Some(relay),
+                    ),
+                    None => PeerClient::sign_in(&address, &name, &password, urls.as_deref()),
+                };
                 let _ = done.send((pid, peer, result));
             });
         }
@@ -991,12 +1020,20 @@ impl Manager {
                 );
                 let Ok(urls) = urls else { continue };
                 let listed = participant_urls(&urls);
+                let virtual_lobby = listed
+                    .iter()
+                    .any(|(_, urls)| urls.iter().any(|url| is_virtual_station_url(url)));
+                let host_description = lobby_host_name(&gathering).map(str::to_string);
                 for remote in std::iter::once(gathering.owner)
                     .chain(std::iter::once(gathering.host))
                     .chain(listed.iter().map(|(remote, _)| *remote))
                 {
                     if let Some(name) = own_names.get(&remote) {
                         names.insert(remote, name.clone());
+                    } else if remote == gathering.host && host_description.is_some() {
+                        names
+                            .entry(remote)
+                            .or_insert_with(|| host_description.clone().expect("checked"));
                     } else {
                         names
                             .entry(remote)
@@ -1008,6 +1045,7 @@ impl Manager {
                     listed,
                     local,
                     mine,
+                    virtual_lobby,
                 });
             }
         } else {
@@ -1045,14 +1083,22 @@ impl Manager {
         let mut lobbies = Vec::new();
         let mut allowed_here: HashSet<u32> = HashSet::new();
         let mut guests: Vec<(u32, Vec<RemoteParticipant>)> = Vec::new();
+        let mut public_count = 0usize;
         for ScannedLobby {
             gathering,
             listed,
             local,
             mine,
+            virtual_lobby,
         } in scanned
         {
             let remote_gid = gathering.id;
+            if local.is_none() && !mine && gathering.is_public() == Some(true) {
+                public_count += 1;
+            }
+            if virtual_lobby {
+                continue;
+            }
             let allowed = self.config.allowlist.as_ref().is_none_or(|allowlist| {
                 std::iter::once(gathering.owner)
                     .chain(std::iter::once(gathering.host))
@@ -1093,7 +1139,7 @@ impl Manager {
         self.allowed_peer_lobbies
             .retain(|gid| split_gid(*gid).map(|(p, _)| p) != Some(peer));
         self.allowed_peer_lobbies.extend(allowed_here);
-        self.set_stats(peer, true, player_count, lobbies.len());
+        self.set_stats(peer, true, player_count, public_count);
         let key: Vec<u8> = lobbies
             .iter()
             .fold(Writer::default(), |w, lobby| {
@@ -1234,13 +1280,25 @@ impl Manager {
                 }
             }
         }
+        let described_allowed = |gathering: &Gathering| {
+            lobby_host_name(gathering).is_some_and(|name| allowlist.allows(name))
+        };
+        let active = !allowed_pids.is_empty() || public.iter().any(described_allowed);
+        let observer_virtual = self.observers[peer]
+            .client
+            .as_ref()
+            .is_some_and(|client| is_virtual_station_url(&client.public_url));
         let mut lobbies = Vec::new();
         let mut presence: Vec<RemotePlayer> = Vec::new();
-        if !allowed_pids.is_empty() {
+        if active {
             let mut matched: Option<(Gathering, ListedParticipants)> = None;
-            // An allowlisted owner or host needs no guest scan at all.
+            // An allowlisted owner or host (by PID from the friends list, or
+            // by the host name in the lobby description on Back on Air, whose
+            // friends list is always empty) needs no guest scan at all.
             for gathering in &public {
-                if allowed_pids.contains(&gathering.owner) || allowed_pids.contains(&gathering.host)
+                if described_allowed(gathering)
+                    || allowed_pids.contains(&gathering.owner)
+                    || allowed_pids.contains(&gathering.host)
                 {
                     if let Some(listed) = self.watch_participants(peer, gathering.id) {
                         for (pid, _) in &listed {
@@ -1253,7 +1311,7 @@ impl Manager {
                     }
                 }
             }
-            if matched.is_none() && !public.is_empty() {
+            if matched.is_none() && !allowed_pids.is_empty() && !public.is_empty() {
                 let total = public.len();
                 let start = self.watch_cursor[peer] % total;
                 for step in 0..total.min(WATCH_PARTICIPANT_LOOKUPS) {
@@ -1275,53 +1333,72 @@ impl Manager {
                 self.watch_cursor[peer] = (start + WATCH_PARTICIPANT_LOOKUPS) % total;
             }
             if let Some((gathering, listed)) = matched {
-                let referenced: Vec<u32> = std::iter::once(gathering.owner)
-                    .chain(std::iter::once(gathering.host))
-                    .chain(listed.iter().map(|(remote, _)| *remote))
-                    .collect();
-                for &remote in &referenced {
-                    names
-                        .entry(remote)
-                        .or_insert_with(|| placeholder_name(remote));
-                }
-                let owner_name = names[&gathering.owner].clone();
-                let host_name = names[&gathering.host].clone();
-                let local_gid = synthetic_gid(peer, gathering.id);
-                let owner = self.synthetic(peer, &owner_name);
-                let host = self.synthetic(peer, &host_name);
-                let participants: Vec<RemoteParticipant> = listed
-                    .iter()
-                    .filter_map(|(remote, urls)| {
-                        let name = names.get(remote)?;
-                        Some(RemoteParticipant {
-                            pid: self.synthetic(peer, name),
-                            urls: urls.clone(),
-                        })
-                    })
-                    .collect();
-                for remote in referenced {
-                    let name = &names[&remote];
-                    let pid = self.synthetic(peer, name);
-                    if !presence.iter().any(|p| p.pid == pid) {
-                        presence.push(RemotePlayer {
-                            pid,
-                            name: name.clone(),
-                        });
+                // A lobby in Back on Air's relay pool cannot be joined by our
+                // stand-ins until that relay is bridged; keep its numbers in
+                // the live stats, but do not publish or try to top it up.
+                let virtual_lobby = observer_virtual
+                    || listed
+                        .iter()
+                        .any(|(_, urls)| urls.iter().any(|url| is_virtual_station_url(url)));
+                if !virtual_lobby {
+                    let referenced: Vec<u32> = std::iter::once(gathering.owner)
+                        .chain(std::iter::once(gathering.host))
+                        .chain(listed.iter().map(|(remote, _)| *remote))
+                        .collect();
+                    if let Some(host_name) = lobby_host_name(&gathering) {
+                        names
+                            .entry(gathering.host)
+                            .or_insert_with(|| host_name.to_string());
+                        if gathering.owner == gathering.host {
+                            names
+                                .entry(gathering.owner)
+                                .or_insert_with(|| host_name.to_string());
+                        }
                     }
+                    for &remote in &referenced {
+                        names
+                            .entry(remote)
+                            .or_insert_with(|| placeholder_name(remote));
+                    }
+                    let owner_name = names[&gathering.owner].clone();
+                    let host_name = names[&gathering.host].clone();
+                    let local_gid = synthetic_gid(peer, gathering.id);
+                    let owner = self.synthetic(peer, &owner_name);
+                    let host = self.synthetic(peer, &host_name);
+                    let participants: Vec<RemoteParticipant> = listed
+                        .iter()
+                        .filter_map(|(remote, urls)| {
+                            let name = names.get(remote)?;
+                            Some(RemoteParticipant {
+                                pid: self.synthetic(peer, name),
+                                urls: urls.clone(),
+                            })
+                        })
+                        .collect();
+                    for remote in referenced {
+                        let name = &names[&remote];
+                        let pid = self.synthetic(peer, name);
+                        if !presence.iter().any(|p| p.pid == pid) {
+                            presence.push(RemotePlayer {
+                                pid,
+                                name: name.clone(),
+                            });
+                        }
+                    }
+                    presence.sort_by_key(|p| p.pid);
+                    lobbies.push(RemoteLobby {
+                        gid: local_gid,
+                        gathering: Gathering {
+                            id: local_gid,
+                            owner,
+                            host,
+                            participants: Vec::new(),
+                            ..gathering
+                        },
+                        participants,
+                        allowed: true,
+                    });
                 }
-                presence.sort_by_key(|p| p.pid);
-                lobbies.push(RemoteLobby {
-                    gid: local_gid,
-                    gathering: Gathering {
-                        id: local_gid,
-                        owner,
-                        host,
-                        participants: Vec::new(),
-                        ..gathering
-                    },
-                    participants,
-                    allowed: true,
-                });
             }
         }
         self.set_stats(peer, true, seen_pids.len(), lobby_count);
@@ -1352,10 +1429,10 @@ impl Manager {
             let _ = self.events.send(Event::Lobbies { peer, lobbies });
         }
         self.next_poll[peer] = now
-            + if allowed_pids.is_empty() {
-                WATCH_IDLE_EVERY
-            } else {
+            + if active {
                 WATCH_ACTIVE_EVERY
+            } else {
+                WATCH_IDLE_EVERY
             };
     }
 
@@ -1724,6 +1801,9 @@ struct ScannedLobby {
     listed: ListedParticipants,
     local: Option<u32>,
     mine: bool,
+    /// Behind Back on Air's relay (virtual `10.254.x.y` stations): visible
+    /// but not joinable by our stand-ins until the relay is bridged.
+    virtual_lobby: bool,
 }
 
 /// The station URLs in a `GetParticipantsURLs` answer, grouped by the PID
@@ -1744,6 +1824,21 @@ fn participant_urls(data: &[u8]) -> Vec<(u32, Vec<String>)> {
         }
     }
     by_pid
+}
+
+/// The host name a lobby carries in its description. The game names a
+/// lobby after its host's online name; on Back on Air the friends list is
+/// always empty, so this is how an allowlisted host is recognised there.
+fn lobby_host_name(gathering: &Gathering) -> Option<&str> {
+    let name = gathering.description.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether a station URL names a Back on Air relay virtual address
+/// (`10.254.x.y`), which our own stations cannot reach directly.
+fn is_virtual_station_url(url: &str) -> bool {
+    crate::peerclient::url_endpoint(url)
+        .is_some_and(|(address, _)| crate::tunnel::virtual_address(&address).is_some())
 }
 
 /// The local name used for a peer player whose name the peer does not give
@@ -1790,7 +1885,11 @@ pub fn spike(address: &str, name: &str, password: &str) -> Result<(), Error> {
         })
         .unwrap_or_default();
     let registered: Option<&[String]> = register.then_some(&urls[..]);
-    let mut client = PeerClient::sign_in(address, name, password, registered)?;
+    // `SPLITSECPC_SPIKE_RELAY`: a Back on Air relay address, so the spike
+    // session sees the relay pool's lobbies too.
+    let relay = std::env::var("SPLITSECPC_SPIKE_RELAY").ok();
+    let mut client =
+        PeerClient::sign_in_with_relay(address, name, password, registered, relay.as_deref())?;
     println!(
         "signed in as PID {}, our station there: {}",
         client.pid, client.public_url
@@ -1910,6 +2009,7 @@ mod tests {
     fn parse(list: &str) -> Option<PeerConfig> {
         PeerConfig::parse(list, "password", |name| match name {
             "SPLITSECPC_PEER_PASSWORD_BOA" => Some("hunter2".to_string()),
+            "SPLITSECPC_PEER_RELAY_BOA" => Some("relay.example:31122".to_string()),
             _ => None,
         })
     }
@@ -1929,6 +2029,11 @@ mod tests {
             seen,
             [("a", "a:1", "password"), ("boa", "b.example:2", "hunter2")]
         );
+        assert_eq!(config.peers[0].relay, None);
+        assert_eq!(
+            config.peers[1].relay.as_deref(),
+            Some("relay.example:31122")
+        );
         let many = (0..12)
             .map(|i| format!("h{i}:1"))
             .collect::<Vec<_>>()
@@ -1944,6 +2049,21 @@ mod tests {
             password_variable("back-on.air"),
             "SPLITSECPC_PEER_PASSWORD_BACK_ON_AIR"
         );
+        assert_eq!(
+            relay_variable("back-on.air"),
+            "SPLITSECPC_PEER_RELAY_BACK_ON_AIR"
+        );
+    }
+
+    #[test]
+    fn virtual_station_urls_are_recognized() {
+        assert!(is_virtual_station_url(
+            "prudp:/address=10.254.139.191;port=9103;sid=15;type=3"
+        ));
+        assert!(!is_virtual_station_url(
+            "prudp:/address=168.119.255.17;port=31200;sid=15;type=3"
+        ));
+        assert!(!is_virtual_station_url("nonsense"));
     }
 
     #[test]
@@ -2226,6 +2346,55 @@ mod tests {
         assert_eq!(stats[0].players, 2);
         assert_eq!(stats[0].lobbies, 2);
         drop(stats);
+        host.disconnect();
+        other.disconnect();
+    }
+
+    #[test]
+    fn a_watching_observer_finds_an_allowlisted_host_by_lobby_name() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        use crate::server::PROTOCOL_MATCHMAKING as MM;
+        let peer = loopback(Arc::new(Anyone::default()));
+        let host_urls = vec!["prudp:/address=10.1.1.1;port=9103;sid=15;type=3".to_string()];
+        // The account name is not allowlisted (as on Back on Air, where the
+        // friends list is empty); the lobby description carries the host's
+        // online name, which is.
+        let mut host =
+            PeerClient::sign_in(&peer.auth, "Stranger", "password", Some(&host_urls)).unwrap();
+        let made = host.call(MM, 1, &lobby_bytes("WentTheFox")).unwrap();
+        let theirs = Reader(&made).u32().unwrap();
+        host.call(MM, 11, &Writer::default().u32(theirs).string("").0)
+            .unwrap();
+        let mut other =
+            PeerClient::sign_in(&peer.auth, "Other", "password", Some(&host_urls)).unwrap();
+        let made = other.call(MM, 1, &lobby_bytes("not peered")).unwrap();
+        let other_gid = Reader(&made).u32().unwrap();
+        other
+            .call(MM, 11, &Writer::default().u32(other_gid).string("").0)
+            .unwrap();
+
+        let mut config = parse(&peer.auth).unwrap();
+        config.allowlist = Some(Allowlist::parse("WentTheFox").unwrap());
+        let handle = start(config, None, true);
+        let lobbies = wait_for(&handle.events, |event| match event {
+            Event::Lobbies { peer: 0, lobbies }
+                if lobbies
+                    .iter()
+                    .any(|lobby| lobby.gathering.description == "WentTheFox") =>
+            {
+                Some(lobbies.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            lobbies
+                .iter()
+                .map(|lobby| lobby.gathering.description.as_str())
+                .collect::<Vec<_>>(),
+            ["WentTheFox"]
+        );
+        assert!(lobbies[0].allowed);
+        assert_eq!(lobbies[0].gid, synthetic_gid(0, theirs));
         host.disconnect();
         other.disconnect();
     }

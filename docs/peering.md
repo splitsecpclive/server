@@ -11,6 +11,7 @@ against live Revised (`live.splitsecond.dev:31120`), Back on Air's local
 SPLITSECPC_PEERS=revised=live.splitsecond.dev:31120,boa=host:port   # [label=]host:port, at most 8; unset = standalone
 SPLITSECPC_PEER_PASSWORD=password             # the default password (Revised's literal one)
 SPLITSECPC_PEER_PASSWORD_BOA=...              # one peer's own, by its label (upper case, other characters as _)
+SPLITSECPC_PEER_RELAY_BOA=host:31122          # that peer's Back on Air relay, for the observer's virtual station
 SPLITSECPC_PEER_ALLOWLIST=WentTheFox          # optional: only these account names may trigger peering
 SPLITSECPC_RACE_TUNNEL=<ip>                   # required, or peering stays off
 ```
@@ -55,7 +56,15 @@ only small read-only queries:
 - A public lobby holds an allowlisted player: that lobby alone is published,
   our stand-ins join it through their shadows (and can then race through the
   tunnel) like a local lobby. Full polling resumes only while those shadows
-  exist, then drops back to the watch.
+  exist, then drops back to the watch. The host name in the lobby description
+  counts as an allowlisted player too, so this works on Back on Air, whose
+  friends list is always empty.
+- Back on Air patched clients play in its relay pool (virtual `10.254.x.y`
+  stations). With `SPLITSECPC_PEER_RELAY_<LABEL>` set, the observer claims a
+  virtual address from that relay and registers it as its station, so its
+  `FindByType` sees that pool's public lobbies; those lobbies are counted in
+  the live peer numbers, but are not published or topped up until the relay
+  is bridged to our race tunnel.
 
 The watch is passive: it never changes anything on the peer until a lobby is
 matched and a stand-in shadow joins it.
@@ -68,8 +77,8 @@ them as `peers` on `GET /api/v1/statistics` and `GET /api/v1/statistics/now`
 servers" on the homepage and statistics page.
 
 A peer is a `PeerSpec` (`src/peer.rs`): a stable label (logs, the database key of its players,
-its password variable; defaults to the host part of the address), its address and its
-password. Peers are independent: each has its own sessions, its own synthetic PID range, its
+its password variable; defaults to the host part of the address), its address, its
+password and an optional relay address. Peers are independent: each has its own sessions, its own synthetic PID range, its
 own poll backoff (a peer that is down costs the others nothing: polls wait 1.5 s at most and
 back off to 30 s), and the same name on two peers is two players.
 
@@ -96,10 +105,16 @@ sign-in backoff retries (5 s doubling to 120 s) before all their shadows
 appear there.
 
 Because Back on Air's friends list is empty, the manager discovers players
-from public lobby owners, hosts and `GetParticipantsURLs` `PID=` tags. Names
-are only known for our own shadows (mapped back by remote PID to local names);
-everyone else gets the placeholder `Player <pid>`, which keeps their synthetic
-identity distinct and stable.
+from public lobby owners, hosts and `GetParticipantsURLs` `PID=` tags, and
+uses the lobby description as the host's name when it has none. Names are only
+known for our own shadows (mapped back by remote PID to local names); everyone
+else gets the placeholder `Player <pid>`, which keeps their synthetic identity
+distinct and stable. The observer can also join Back on Air's relay pool with
+`SPLITSECPC_PEER_RELAY_<LABEL>`: it claims a virtual `10.254.x.y` station
+through the relay (keeping it alive with its HELLO every 20 s) and registers
+it, so the relay-pool public lobbies appear in its polls and live counts.
+Those virtual lobbies are not mirrored or topped up yet; bridging the relay
+traffic to our race tunnel is still to do.
 
 Wire differences go in `peerclient.rs` where the packet is read or written and
 stay tolerant: nothing is required of a peer that our own server does not also
@@ -109,7 +124,9 @@ do. Check each new peer first with `peer-spike`, which prints what it answers.
 second server beside another on one machine.
 `splitsecpclive peer-spike <host:port> <name> [password]` signs in on a peer as a
 client and prints its friends lists, `FindByType` answers and the calls it makes to us
-(`SPLITSECPC_SPIKE_HOLD=<seconds>` keeps it connected and re-polling the friends list).
+(`SPLITSECPC_SPIKE_HOLD=<seconds>` keeps it connected and re-polling the friends list;
+`SPLITSECPC_SPIKE_RELAY=<host:port>` with `SPLITSECPC_SPIKE_NOREGISTER=1` signs in
+the observer way through a Back on Air relay).
 
 ## Built
 
@@ -167,6 +184,15 @@ client and prints its friends lists, `FindByType` answers and the calls it makes
   stand-ins (ARMSTRONG and SMITH) through their shadows on Revised, and their fake stations
   connected through the tunnel station URLs; the lobby countdown started and the race
   loaded to the grid. Revised's public lobby list and joins work both ways.
+
+## Verified against live Back on Air (2026-12-20)
+
+- Observer `splitsecpclive` (account registered from a Back on Air key file
+  with no Steam identity) signed in through `SPLITSECPC_PEER_RELAY_BOA`:
+  `Register` answered a virtual station URL (`10.254.x.y`), and the session
+  stayed in the relay pool for `FindByType`. No players or lobbies were open
+  on that server during the check, so relay-pool lobby listing itself was
+  not seen live yet; the local tests cover the watch match by lobby name.
 
 ## Verified against Back on Air's local rdvd (2026-12-14)
 
