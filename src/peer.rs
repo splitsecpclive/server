@@ -1745,12 +1745,17 @@ impl Manager {
 
     fn leave(&mut self, peer: usize, pid: u32, remote_gid: u32) {
         if let Some(client) = self.client(pid, peer) {
-            let _ = client.call_within(
+            match client.call_within(
                 PROTOCOL_MATCHMAKING,
                 12,
                 &Writer::default().u32(remote_gid).0,
                 POLL_TIMEOUT,
-            );
+            ) {
+                Ok(_) => log_info!("Peering: PID {pid} left lobby {remote_gid} on peer {peer}"),
+                Err(error) => log_warn!(
+                    "Peering: PID {pid} could not leave lobby {remote_gid} on peer {peer}: {error}"
+                ),
+            }
         }
         self.joined.remove(&(peer, pid, remote_gid));
     }
