@@ -794,6 +794,9 @@ impl Manager {
                     // game to probe the peer's station at `url`.
                     if call.protocol == crate::server::PROTOCOL_NAT && call.method == 2 {
                         if let Some(url) = Reader(&call.parameters).string() {
+                            log_debug!(
+                                "Peering: peer {peer} asks PID {pid} to probe station {url}"
+                            );
                             probes.push(Event::Probe { pid, url });
                         }
                     }
