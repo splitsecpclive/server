@@ -125,14 +125,13 @@ host's slot/gather lifecycle messages required by the race protocol.
   every track whose road map was rebuilt. A server with a missing profile
   table or empty profile row logs and keeps using the old path.
 - Runtime: `SPLITSECPC_STANDIN_AI=1` (off by default; requires peer stand-ins)
-  makes a stand-in stay in the race at peer state 9; once every human racer
-  has finished (peer states 10/11) or is back in lobby state 2, it parks its
-  car and leaves the race for the lobby too. Leaving at the host's finish
-  state 10 (before its results state 11, ~64 ms later in captures) is what
-  keeps rematches clean: if the stand-ins are still racing when the host
-  leaves the race, the host abandons its local slot and creates a new slot
-  handle at lobby state 2, and the stale old slot is filled with an AI car in
-  the next race (seen live 2026-12-18). The variable is read by
+  makes a stand-in stay in the race at peer state 9; copies the room host's
+  lap and finish records (class 33) onto its own car, follows the finish states
+  (10, 11), and leaves for the lobby once every human racer is back there
+  (changed 2026-12-22 so that it gets a results row; not yet tried with the
+  game. Leaving at state 10 had kept rematches clean: a stand-in still in the
+  race when the host left it got an AI car in the next one, seen 2026-12-18).
+  The variable is read by
   `FakeStation::new`, which runs in whichever process owns the tunnel: with
   the separate tunnels process (`SPLITSECPC_TUNNELS`), set it on the tunnels
   process too. A restored station follows the current setting rather than the
@@ -188,3 +187,15 @@ host's slot/gather lifecycle messages required by the race protocol.
   after running the migration and `drive rebuild`; until then it stays off.
 - Do not tune or copy the game's AI logic into this module; changes should be
   justified by test races and recordings only.
+
+## Roads a power play changes (2026-12-22)
+
+`gates.rs` learns them from recordings when the drive profile is rebuilt: a
+branch at a fork that cars only drove after some power play was opened by it,
+if no race has that power play followed by cars passing the fork without
+taking the branch; the other branch, never driven after it, was closed. The
+stand-ins and the map feed then follow the power plays the games send. On ten
+Airport Terminal races this agreed with the overlay-confirmed table for both
+stages of `229f5931` and for the shortcut `18056958`, and was wrong about
+`1fd321e6`, fired in only two of them. Not handled: a shortcut closing again,
+and hazards that move the safe line without changing which links are open.

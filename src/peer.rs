@@ -18,7 +18,7 @@ use crate::accounts::Accounts;
 use crate::matchmaking::{read_gatherings, Gathering};
 use crate::peerclient::{Error, PeerClient};
 use crate::rmc::{Reader, Writer};
-use crate::server::{PROTOCOL_FRIENDS, PROTOCOL_MATCHMAKING};
+use crate::server::{PROTOCOL_FRIENDS, PROTOCOL_MATCHMAKING, STANDIN_PROBE_GAP};
 
 /// Peers beyond this many are ignored: synthetic PIDs are laid out in a
 /// stride per peer.
@@ -34,6 +34,11 @@ pub const PEER_GID_BASE: u32 = 0x4000_0000;
 
 pub fn is_peer_pid(pid: u32) -> bool {
     (PEER_PID_BASE..PEER_PID_BASE + PEER_PID_STRIDE * MAX_PEERS as u32).contains(&pid)
+}
+
+/// Which peer a synthetic PID belongs to, by its place in the list.
+pub fn peer_of(pid: u32) -> Option<usize> {
+    is_peer_pid(pid).then(|| ((pid - PEER_PID_BASE) / PEER_PID_STRIDE) as usize)
 }
 
 pub fn is_peer_gid(id: u32) -> bool {
@@ -222,6 +227,9 @@ pub struct LocalPlayer {
     /// Where the player's game is reached, as registered with us: what the
     /// shadow registers on each peer.
     pub urls: Vec<String>,
+    /// A stand-in: no game runs behind it, so its shadow has to do what a
+    /// joining game would, asking the lobby's players to probe it.
+    pub standin: bool,
 }
 
 /// A local public lobby, to be shown on the peers.
@@ -334,6 +342,13 @@ pub enum Event {
         gid: u32,
         peer: usize,
         guests: Vec<RemoteParticipant>,
+    },
+    /// The PID a peer knows one of our players or stand-ins by: what they
+    /// have to be called toward that peer's games.
+    ShadowId {
+        local: u32,
+        peer: usize,
+        remote: u32,
     },
     /// A peer asked us to have local player `pid`'s game probe `url`.
     Probe { pid: u32, url: String },
@@ -471,6 +486,12 @@ struct Manager {
     mirrors: HashMap<(usize, u32), Mirror>,
     /// Which (peer, player, remote lobby) a shadow has joined.
     joined: HashSet<(usize, u32, u32)>,
+    /// Who the last poll listed in each (peer, remote lobby), and where.
+    listed: HashMap<(usize, u32), ListedParticipants>,
+    /// Which (peer, stand-in, remote lobby, remote player) has been asked to
+    /// probe the stand-in.
+    probed: HashSet<(usize, u32, u32, u32)>,
+    last_standin_probe: Option<Instant>,
     want: Snapshot,
     next_reconcile: Instant,
     connected_tx: Sender<Connected>,
@@ -518,6 +539,9 @@ impl Manager {
             allocated: HashMap::new(),
             mirrors: HashMap::new(),
             joined: HashSet::new(),
+            listed: HashMap::new(),
+            probed: HashSet::new(),
+            last_standin_probe: None,
             want: Snapshot::default(),
             next_reconcile: Instant::now(),
             connected_tx,
@@ -681,6 +705,8 @@ impl Manager {
         self.want = Snapshot::default();
         self.mirrors.clear();
         self.joined.clear();
+        self.listed.clear();
+        self.probed.clear();
         for peer in 0..self.peers() {
             if let Some(client) = &mut self.observers[peer].client {
                 client.disconnect();
@@ -736,6 +762,74 @@ impl Manager {
                 }
             }
         }
+        self.probe_for_standins(now);
+    }
+
+    /// Asks the players in a peer's lobby to probe the stand-ins that joined
+    /// it. A joining game does this itself, and a host that is never asked
+    /// does not fetch the newcomer's address, so the stand-in stays
+    /// invisible to it. One stand-in at a time, as for our own games.
+    fn probe_for_standins(&mut self, now: Instant) {
+        let (joined, listed) = (&self.joined, &self.listed);
+        // Whoever left, on either side, is asked again if they come back.
+        self.probed.retain(|&(peer, pid, gid, target)| {
+            joined.contains(&(peer, pid, gid))
+                && listed
+                    .get(&(peer, gid))
+                    .is_some_and(|players| players.iter().any(|(p, _)| *p == target))
+        });
+        if self
+            .last_standin_probe
+            .is_some_and(|last| now.saturating_duration_since(last) < STANDIN_PROBE_GAP)
+        {
+            return;
+        }
+        let next = self.joined.iter().find_map(|&(peer, pid, gid)| {
+            if !self.shadows.get(&pid).is_some_and(|s| s.player.standin) {
+                return None;
+            }
+            // Our own shadows have no game at their address to ask.
+            let own = self.own_remote_pids(peer);
+            let targets: Vec<(u32, Vec<String>)> = self
+                .listed
+                .get(&(peer, gid))?
+                .iter()
+                .filter(|(target, urls)| {
+                    !urls.is_empty()
+                        && !own.contains(target)
+                        && !self.probed.contains(&(peer, pid, gid, *target))
+                })
+                .cloned()
+                .collect();
+            (!targets.is_empty()).then_some((peer, pid, gid, targets))
+        });
+        let Some((peer, pid, gid, targets)) = next else {
+            return;
+        };
+        let urls: Vec<&String> = targets.iter().flat_map(|(_, urls)| urls).collect();
+        let parameters = urls
+            .iter()
+            .fold(Writer::default().u32(urls.len() as u32), |w, url| {
+                w.string(url)
+            })
+            .0;
+        self.last_standin_probe = Some(now);
+        let Some(client) = self.client(pid, peer) else {
+            return;
+        };
+        match client.call_within(crate::server::PROTOCOL_NAT, 1, &parameters, POLL_TIMEOUT) {
+            Ok(_) => {
+                log_info!(
+                    "Peering: asked {} player(s) of lobby {gid} on peer {peer} to probe the stand-in PID {pid}",
+                    targets.len()
+                );
+                self.probed
+                    .extend(targets.iter().map(|&(target, _)| (peer, pid, gid, target)));
+            }
+            Err(error) => {
+                log_warn!("Peering: PID {pid} could not ask to be probed: {error}")
+            }
+        }
     }
 
     fn collect_sign_ins(&mut self) {
@@ -763,6 +857,19 @@ impl Manager {
                         pid.map_or("the observer".to_string(), |pid| format!("PID {pid}"))
                     );
                     session.failures = 0;
+                    if let Some(local) = pid {
+                        let _ = self.events.send(Event::ShadowId {
+                            local,
+                            peer,
+                            remote: client.pid,
+                        });
+                    }
+                    let session = match pid {
+                        None => &mut self.observers[peer],
+                        Some(pid) => {
+                            &mut self.shadows.get_mut(&pid).expect("found above").sessions[peer]
+                        }
+                    };
                     session.client = Some(client);
                     if pid.is_none() {
                         self.next_poll[peer] = Instant::now();
@@ -1062,6 +1169,14 @@ impl Manager {
             log_warn!("Peering: asking {label} for its lobbies failed");
         }
         self.names[peer] = names.clone();
+        if !failed {
+            self.listed.retain(|&(p, _), _| p != peer);
+            self.listed.extend(
+                scanned
+                    .iter()
+                    .map(|lobby| ((peer, lobby.gathering.id), lobby.listed.clone())),
+            );
+        }
 
         let mut players: Vec<RemotePlayer> = Vec::new();
         for (&remote, name) in &names {
@@ -2090,6 +2205,7 @@ mod tests {
             pid,
             name: name.into(),
             urls: Vec::new(),
+            standin: false,
         }
     }
 
@@ -2269,6 +2385,7 @@ mod tests {
                 pid: 1000,
                 name: "Local Ann".into(),
                 urls: Vec::new(),
+                standin: false,
             }))
             .unwrap();
         let players = wait_for(&handle.events, |event| match event {
@@ -2427,6 +2544,7 @@ mod tests {
                 pid: 1000,
                 name: "Other".into(),
                 urls: Vec::new(),
+                standin: false,
             }))
             .unwrap();
         std::thread::sleep(Duration::from_millis(1500));
@@ -2439,6 +2557,7 @@ mod tests {
                 pid: 1001,
                 name: "WentTheFox".into(),
                 urls: Vec::new(),
+                standin: false,
             }))
             .unwrap();
         let players = wait_for(&handle.events, |event| match event {
@@ -2551,6 +2670,7 @@ mod tests {
                 pid: 1000,
                 name: "Local Ann".into(),
                 urls: Vec::new(),
+                standin: false,
             }))
             .unwrap();
         let mut seen: HashMap<usize, Vec<RemotePlayer>> = HashMap::new();
@@ -2723,6 +2843,61 @@ mod tests {
         for client in [&mut host, &mut guest, &mut ann] {
             client.disconnect();
         }
+    }
+
+    #[test]
+    fn a_standins_shadow_asks_the_peers_host_to_probe_it() {
+        use crate::peerclient::testing::{loopback, Anyone};
+        use crate::server::{PROTOCOL_MATCHMAKING as MM, PROTOCOL_NAT};
+        let peer = loopback(Arc::new(Anyone::default()));
+        // A game on the peer hosting a public lobby: it joins its own.
+        let host_urls = vec!["prudp:/address=10.1.1.1;port=9103;sid=15;type=3".to_string()];
+        let mut host =
+            PeerClient::sign_in(&peer.auth, "Peer Host", "password", Some(&host_urls)).unwrap();
+        let made = host.call(MM, 1, &lobby_bytes("hosted there")).unwrap();
+        let theirs = Reader(&made).u32().unwrap();
+        host.call(MM, 11, &Writer::default().u32(theirs).string("").0)
+            .unwrap();
+
+        let handle = start(parse(&peer.auth).unwrap(), None, true);
+        let standin = LocalPlayer {
+            pid: 1024,
+            name: "ARMSTRONG".into(),
+            urls: vec!["prudp:/address=10.3.3.3;port=31200;sid=15;type=3".to_string()],
+            standin: true,
+        };
+        handle
+            .intents
+            .send(Intent::Snapshot(Snapshot {
+                lobbies: Vec::new(),
+                joins: vec![(standin, synthetic_gid(0, theirs))],
+            }))
+            .unwrap();
+
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut asked = None;
+        while asked.is_none() && Instant::now() < until {
+            host.pump(Duration::from_millis(50)).unwrap();
+            asked = host
+                .take_incoming()
+                .into_iter()
+                .filter(|call| call.protocol == PROTOCOL_NAT && call.method == 2)
+                .find_map(|call| Reader(&call.parameters).string());
+        }
+        let remote = wait_for(&handle.events, |event| match event {
+            Event::ShadowId {
+                local: 1024,
+                peer: 0,
+                remote,
+            } => Some(*remote),
+            _ => None,
+        });
+        let lobbies = peer.config.matchmaking.lock().unwrap().snapshot().lobbies;
+        let lobby = lobbies.iter().find(|l| l.id == theirs).unwrap();
+        assert!(lobby.participants.contains(&remote));
+        let url = asked.expect("the host was never asked to probe the stand-in");
+        assert!(url.contains("address=10.3.3.3;port=31200"), "{url}");
+        host.disconnect();
     }
 
     #[test]

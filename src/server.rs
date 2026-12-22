@@ -77,7 +77,7 @@ pub(crate) const RESEND_TRIES: u8 = 8;
 /// Stand-in `NAT` 2 probe requests are spaced this far apart instead of
 /// going out together: two in one tick can leave the first target unprobed
 /// (seen with two stand-ins in a lobby).
-const STANDIN_PROBE_GAP: Duration = Duration::from_millis(400);
+pub(crate) const STANDIN_PROBE_GAP: Duration = Duration::from_millis(400);
 /// Silence after which a client is pinged, and again as long as it lasts.
 const PING_AFTER: Duration = Duration::from_secs(10);
 /// Silence after which a client is dropped. The game can be quiet for long
@@ -1586,10 +1586,20 @@ pub(crate) fn serve(
 ) -> io::Result<Server> {
     let service = server.service;
     log_info!("LSTN {} {service:?}", socket.local_addr()?);
+    // Log lines carry seconds since start; this ties them to a clock, to set
+    // them against a game's own logs.
+    let unix = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    log_debug!("LSTN at unix time {:.3}", unix.as_secs_f64());
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let secret: [u8; 16] = crypto::random();
+    // What the race tunnel answers an overlay, for `hello.rs`.
+    let answered: &[[u8; 5]] = if switched_on("SPLITSECPC_MAP_FEED") {
+        &[*b"SSMP\x01", *b"SSAI\x01"]
+    } else {
+        &[]
+    };
     let mut buffer = [0; 65535];
     // Wake up for resends and timeouts even when nothing arrives.
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -1635,6 +1645,12 @@ pub(crate) fn serve(
             "RECV <<< {at:.1}s {service:?} {peer} {} ({length} bytes)",
             hex(data)
         );
+        // An overlay asking what this server answers (`hello.rs`).
+        if let Some(reply) = crate::hello::reply(data, answered) {
+            let result = socket.send_to(&reply, peer);
+            metrics::sent(service.path(), &result);
+            continue;
+        }
         let packet = match Packet::parse(data) {
             Ok(packet) => packet,
             Err(error) => {
@@ -2122,7 +2138,7 @@ pub fn run(listen: &str, database: &str, public_address: &str) -> io::Result<()>
     Ok(())
 }
 
-const STATE_VERSION: u8 = 8; // 8: multiple seat warmers (one per mode)
+const STATE_VERSION: u8 = 9; // 9: a stand-in's granted block per class
 
 /// What is kept in the database between two runs.
 struct SavedState {

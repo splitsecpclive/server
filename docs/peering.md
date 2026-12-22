@@ -159,8 +159,13 @@ the observer way through a Back on Air relay).
   tunnel knows peer players' station addresses and carries the stand-in's traffic to the
   peer's game. An observer stays online while stand-ins are hosted even with no local game
   signed in. Control protocol frames 15 (`ADD_PEER_PLAYER`) and 16 (`PEER_STATION`) and the
-  snapshot's peer players require greeting `SSTC\x04`, so the lobby server and tunnels
-  processes must be deployed on the same image.
+  snapshot's peer players came with greeting `SSTC\x04`; frame 20 (`PEER_ENTRY`) makes it
+  `SSTC\x05`, so the lobby server and tunnels processes must be deployed on the same image.
+- What a stand-in's shadow does for a game it does not have: it registers a tunnel station
+  URL without a `PID=` (the port to the host in a peer's lobby, a port open to any known
+  peer player in a mirrored lobby of ours, told apart by source address), and once joined it
+  asks the lobby's other players to probe it (NAT protocol method 1), one stand-in every
+  400 ms, using the addresses the observer's poll listed. Seen working with the Revised client (below).
 - Capacity: with peering on, the statistics divisor is 8 (7 pair ports + 1 uplink), 7 otherwise.
 
 ## Verified against live Revised (2026-12-14)
@@ -183,7 +188,45 @@ the observer way through a Back on Air relay).
 - With a local game in a live public lobby, the peer mirror listed it, added our two
   stand-ins (ARMSTRONG and SMITH) through their shadows on Revised, and their fake stations
   connected through the tunnel station URLs; the lobby countdown started and the race
-  loaded to the grid. Revised's public lobby list and joins work both ways.
+  loaded to the grid. Revised's public lobby list and joins work both ways. That lobby was
+  hosted by a game on our server: whether a Revised client sees the stand-ins was not
+  checked, and later it did not.
+
+## Relaying and PIDs across servers
+
+All traffic between our games or stand-ins and a peer's games passes through the race tunnel:
+
+- The shadow of a player or stand-in of ours registers a shared tunnel port on the peer
+  (a stand-in in a peer's lobby registers its port to the host). Peer players are told apart
+  there by source address, against the addresses their station URLs list.
+- Our games are given a tunnel port for each peer player, and a probe asked of a peer
+  player is passed to the peer with their own addresses.
+- Probe packets are renamed on the way through: toward the peer, the PID it gave our
+  shadow; toward us, the synthetic PID. Stand-ins do the same in what they send themselves,
+  station URLs (`RVCID=`) included.
+
+Stand-ins were verified with the Revised client (below); relaying between two real players is
+unit-tested on loopback only.
+
+Not translated: the `RVCID=` in station URLs inside the games' own data (a game's announce,
+a host's station list). Changing its length would mean rebuilding the packets around it,
+and whether a game minds is not known.
+
+## Verified with the Revised client (2026-12-22)
+
+A test server on the same PC as the client, the client hosting a public lobby on live Revised:
+two stand-ins appeared in its lobby and showed ready, the countdown ran, the race loaded and
+finished. The server log shows the host gathering through peer states 3 to 9, the stand-ins
+quitting at load as designed, and no warnings. Neither the stand-ins' PID in the games' own
+data nor the relayed addresses got in the way. Both stayed in the lobby afterwards, but the
+results screen listed only one of them (SMITH, 3rd, DNF) and not ARMSTRONG. The same happens
+without peering (solo retail host on our server, 2026-12-22: ARMSTRONG listed DNF, SMITH
+missing), so it is a stand-in quirk. The
+stand-ins were numbering their cars and game modes wrongly (`race-protocol.md`, "Object-ID
+blocks are granted"), giving one of them the host's own handles; that one was the one listed.
+With the numbering corrected neither is listed, also when a stand-in keeps its car and game
+mode through the race. Why a stand-in gets no results row is still not known. Not yet tested: a real player on each server
+racing each other, and a Revised client joining a lobby hosted on our server.
 
 ## Verified against live Back on Air (2026-12-20)
 

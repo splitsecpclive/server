@@ -464,10 +464,23 @@ fn car_name(message: &[u8]) -> Option<String> {
 /// One event in a race, with the game's car numbers (0-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaceEvent {
-    PowerPlay { car: u8 },
-    Wreck { car: u8 },
-    Reset { car: u8 },
-    Takedown { by: u8, car: u8 },
+    /// `id` names the power play, the same in every race on its track;
+    /// `stage` tells apart what firing it again does.
+    PowerPlay {
+        car: u8,
+        id: u32,
+        stage: u32,
+    },
+    Wreck {
+        car: u8,
+    },
+    Reset {
+        car: u8,
+    },
+    Takedown {
+        by: u8,
+        car: u8,
+    },
 }
 
 /// Every event in one datagram, with a key for removing repeated copies.
@@ -519,7 +532,11 @@ fn event_message(message: &[u8], out: &mut Vec<(RaceEvent, Vec<u8>)>) {
             if car > 7 {
                 return;
             }
-            RaceEvent::PowerPlay { car: car as u8 }
+            RaceEvent::PowerPlay {
+                car: car as u8,
+                id: word(0),
+                stage: word(8),
+            }
         }
         (EVENT_CAR_STATE, 12) => {
             let car = word(0);

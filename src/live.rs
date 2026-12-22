@@ -427,6 +427,12 @@ impl LiveHub {
         Some(entry.seq)
     }
 
+    /// The latest map built while a match is under way, as JSON.
+    pub fn roads(&self, id: Uuid) -> Option<String> {
+        let state = self.state.lock().expect("live hub lock");
+        state.matches.get(&id)?.roads.clone()
+    }
+
     /// Releases a claimed build that never produced a map (spawn failure).
     pub fn clear_roads_building(&self, id: Uuid) {
         let mut state = self.state.lock().expect("live hub lock");

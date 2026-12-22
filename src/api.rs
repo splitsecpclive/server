@@ -1040,9 +1040,9 @@ fn handle(request: &Request, state: &State, token: &str) -> (u16, String) {
                                 .into_iter()
                                 .map(|event| {
                                     let (kind, car, by) = match event.event {
-                                        crate::raceprotocol::RaceEvent::PowerPlay { car } => {
-                                            ("powerplay", car, None)
-                                        }
+                                        crate::raceprotocol::RaceEvent::PowerPlay {
+                                            car, ..
+                                        } => ("powerplay", car, None),
                                         crate::raceprotocol::RaceEvent::Wreck { car } => {
                                             ("wreck", car, None)
                                         }

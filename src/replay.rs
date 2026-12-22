@@ -228,7 +228,7 @@ pub fn read_with_cell(path: &Path, cell: f32) -> io::Result<Replay> {
             // Only the machine that runs a car sends its power plays, wrecks
             // and resets (verified 2026-12-07 against both senders); takedowns
             // are left out, as they name two cars.
-            if let RaceEvent::PowerPlay { car }
+            if let RaceEvent::PowerPlay { car, .. }
             | RaceEvent::Wreck { car }
             | RaceEvent::Reset { car } = event
             {

@@ -31,7 +31,9 @@
 //! Everything else is copied from captures (matches 155 to 171, 268,
 //! 279 and the four-station lobby through the race tunnel).
 
-use std::collections::{HashMap, VecDeque};
+mod host_race;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -477,6 +479,9 @@ struct Peer {
     event_counter: u16,
     objects: HashMap<u32, (u32, u32)>,
     class5: Vec<u32>,
+    /// Our unanswered ID range requests: event counter to the class of
+    /// the IDGenerator asked (its handle's index).
+    id_requests: HashMap<u16, u32>,
     event_target: u32,
     /// The peer's room-state object (class 27) has been created.
     /// With `event_target` it triggers the kind-0 burst - order
@@ -607,6 +612,8 @@ struct Peer {
     /// host's copies — the ones it renders — parked on the grid.
     host_copy_handles: Vec<u32>,
     grid_state: Option<Vec<u8>>,
+    /// The guest's peer state toward a seat-warmer host.
+    guest_state: u8,
     /// The peer's vehicle data as captured from its class-25 setup
     /// object: dataset 2 verbatim from updates, and the vehicle
     /// segment (model, settings, rating word) from its create blob.
@@ -677,6 +684,7 @@ impl Peer {
             event_counter: 2,
             objects: HashMap::new(),
             class5: Vec::new(),
+            id_requests: HashMap::new(),
             event_target: 0,
             seen_room_state: false,
             lobby_objects_done: false,
@@ -714,6 +722,7 @@ impl Peer {
             own_car: 0,
             host_copy_handles: Vec::new(),
             grid_state: None,
+            guest_state: 0,
             host_vehicle_ds2: None,
             host_vehicle_segment: None,
             vehicle_sent: None,
@@ -760,8 +769,42 @@ impl Peer {
     }
 }
 
+/// The track node a class-29 car state is in, and its position from that
+/// node's origin.
+fn car_place(state: &[u8; 23]) -> (u16, [f32; 3]) {
+    let at =
+        |i: usize| crate::standin_drive::half_value(u16::from_le_bytes([state[i], state[i + 1]]));
+    (
+        u16::from_le_bytes([state[21], state[22]]),
+        [at(0), at(2), at(4)],
+    )
+}
+
+/// Whether a car has driven off from where it started.
+fn has_left(grid: (u16, [f32; 3]), now: (u16, [f32; 3])) -> bool {
+    let apart = (0..3).map(|i| (grid.1[i] - now.1[i]).powi(2)).sum::<f32>();
+    grid.0 != now.0 || apart > 4.0
+}
+
+/// How far, how long, and how soon again before a car is respawned.
+const LOST_METRES: f32 = 35.0;
+const LOST_FOR: Duration = Duration::from_millis(1500);
+/// A car that has not moved this far in this long, though ours has, is stuck.
+const STUCK_METRES: f32 = 3.0;
+const STUCK_FOR: Duration = Duration::from_secs(3);
+/// Lost again within this of the last respawn: skip this much further on.
+const SAME_SPOT_METRES: f32 = 25.0;
+const SKIP_METRES: f32 = 40.0;
+const CORRECT_EVERY: Duration = Duration::from_secs(8);
+/// As a wrecked car's owner takes to report it back.
+const RESPAWN_AFTER: Duration = Duration::from_millis(3400);
+
 pub struct FakeStation {
     pid: u32,
+    /// The PID each peer server knows us by, by its place in the list: what
+    /// we call ourselves toward its players. Not saved: the shadows sign in
+    /// and report it again.
+    peer_ids: HashMap<usize, u32>,
     name: String,
     peers: HashMap<u32, Peer>,
     order: Vec<u32>,
@@ -800,6 +843,12 @@ pub struct FakeStation {
     /// (or about to be) must not move to another block.
     id_block_votes: HashMap<u32, u32>,
     id_block_frozen: bool,
+    /// The block the room host granted us for each class, from the
+    /// range start in the answer of that class's IDGenerator. It differs
+    /// by class: the host already holds block 0 of the classes it has
+    /// objects of, but none yet of cars and game modes, so a first
+    /// joiner owns block 1 of the former and block 0 of the latter.
+    class_blocks: HashMap<u32, u32>,
     /// The peer that owns the room state (it sent the class-27
     /// create): the lobby host. Toward it we are the joiner;
     /// toward anyone else we may have to act established.
@@ -834,6 +883,20 @@ pub struct FakeStation {
     /// host's line instead of staying parked. Cleared for every new
     /// race and with the peers.
     follow_history: VecDeque<(Instant, [u8; 23])>,
+    /// The track node and position a player's car started the race at.
+    grid: Option<(u16, [f32; 3])>,
+    /// Holding our car until that one moves.
+    drive_waiting: bool,
+    /// When a player's game first had our car far from where we mean it,
+    /// when we last respawned it, and the respawn under way (car slot).
+    lost_since: Option<Instant>,
+    corrected: Option<Instant>,
+    respawning: Option<(u8, Instant)>,
+    /// Where that game last saw our car move from, and when.
+    anchor: Option<([f32; 3], Instant)>,
+    /// Where it was last respawned from, and how often in a row there.
+    lost_at: Option<([f32; 3], u32)>,
+    fired: HashSet<crate::gates::Power>,
     /// `SPLITSECPC_STANDIN_START_DELAY_SECS`: hold our own-objects
     /// sync toward the room host for this long after the session
     /// starts. The host's countdown gate needs every slot valid,
@@ -861,12 +924,22 @@ pub struct FakeStation {
     seat_warmer_ready: bool,
     /// The station has left; ignore any further datagrams.
     seat_warmer_left: bool,
+    /// Experiment (`host_race.rs`): stay as host and start the race. The
+    /// races and each guest's lobby room-state stamp; not saved.
+    host_race_on: bool,
+    /// Stand-ins sharing a hosted lobby with the real guest, with the URL the
+    /// guest reaches each one on.
+    host_others: Vec<(u32, String)>,
+    hosted_track: Option<u8>,
+    host_races: HashMap<u32, host_race::Race>,
+    host_stamps: HashMap<u32, u32>,
 }
 
 impl FakeStation {
     pub fn new(pid: u32, name: &str) -> Self {
         FakeStation {
             pid,
+            peer_ids: HashMap::new(),
             name: name.to_string(),
             peers: HashMap::new(),
             order: Vec::new(),
@@ -875,6 +948,7 @@ impl FakeStation {
             station_list: Vec::new(),
             id_block_votes: HashMap::new(),
             id_block_frozen: false,
+            class_blocks: HashMap::new(),
             room_host_pid: None,
             host_pid: None,
             ai_slot: crate::server::switched_on("SPLITSECPC_STANDIN_AI"),
@@ -883,6 +957,14 @@ impl FakeStation {
             drive_last: None,
             drive_checked: false,
             follow_history: VecDeque::new(),
+            grid: None,
+            drive_waiting: false,
+            lost_since: None,
+            corrected: None,
+            respawning: None,
+            anchor: None,
+            lost_at: None,
+            fired: HashSet::new(),
             start_delay: std::env::var("SPLITSECPC_STANDIN_START_DELAY_SECS")
                 .ok()
                 .and_then(|value| value.trim().parse().ok())
@@ -892,6 +974,11 @@ impl FakeStation {
             seat_warmer: None,
             seat_warmer_ready: false,
             seat_warmer_left: false,
+            host_race_on: crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST"),
+            host_others: Vec::new(),
+            hosted_track: None,
+            host_races: HashMap::new(),
+            host_stamps: HashMap::new(),
         }
     }
 
@@ -901,6 +988,155 @@ impl FakeStation {
         let mut fake = Self::new(pid, name);
         fake.seat_warmer = Some(config);
         fake
+    }
+
+    /// The track a seat warmer hosts.
+    pub fn seat_track(&self) -> Option<u8> {
+        self.seat_warmer.as_ref().map(|config| config.track)
+    }
+
+    /// The track of the server-hosted lobby this stand-in is in. No game
+    /// hosts it to tell the stand-in, which needs it to drive.
+    pub fn set_hosted_track(&mut self, track: u8) {
+        self.hosted_track = Some(track);
+    }
+
+    /// What we mean our car to be doing, for `viewer` in our race.
+    pub fn intent(&self, viewer: u32) -> Option<crate::standin_drive::Intent> {
+        if !self.peers.contains_key(&viewer) || !self.host_is_racing() {
+            return None;
+        }
+        self.drive.as_ref().map(|drive| drive.intent())
+    }
+
+    /// The power plays fired in the race so far: they open and close roads.
+    pub fn set_fired(&mut self, viewer: u32, fired: &HashSet<crate::gates::Power>) {
+        if !self.peers.contains_key(&viewer) {
+            return;
+        }
+        self.fired.clone_from(fired);
+        if let Some(drive) = self.drive.as_mut() {
+            drive.set_fired(fired);
+        }
+    }
+
+    /// The link our car is on, if the room host's game has it closed: a check
+    /// of the route we chose, which is not steered by it.
+    pub fn on_closed_road(
+        &mut self,
+        viewer: u32,
+        closed: &crate::mapfeed::Links,
+    ) -> Option<(u16, u16)> {
+        if self.race_host_pid() != Some(viewer) {
+            return None;
+        }
+        let link = self.drive.as_ref()?.link();
+        closed.contains(&link).then_some(link)
+    }
+
+    /// A player's game shows `seen` for the other cars. If ours is far from
+    /// where we mean it, wreck it there and put it back on the route beside
+    /// that spot: a game moves a car it does not own only so far by its
+    /// updates, and one it has driven into a wall stays there. Only the room
+    /// host's word counts, each game running its own copy of our car.
+    pub fn observed(
+        &mut self,
+        viewer: u32,
+        seen: &[crate::mapfeed::Seen],
+        now: Instant,
+    ) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.race_host_pid() != Some(viewer) || self.intent(viewer).is_none() {
+            return out;
+        }
+        if let Some((slot, at)) = self.respawning {
+            if now >= at {
+                self.respawning = None;
+                self.send_car_state_events(
+                    slot,
+                    &[CAR_STATE_RESET, CAR_STATE_PLACED],
+                    now,
+                    &mut out,
+                );
+            }
+            return out;
+        }
+        let Some(car) = seen.iter().find(|car| car.name == self.name) else {
+            return out;
+        };
+        let Some(drive) = self.drive.as_mut() else {
+            return out;
+        };
+        let intent = drive.intent();
+        let meant = intent.position;
+        let apart = (meant[0] - car.position[0]).hypot(meant[2] - car.position[2]);
+        // Against a wall it can be close by and still going nowhere.
+        let anchor = *self.anchor.get_or_insert((car.position, now));
+        let moved = (anchor.0[0] - car.position[0]).hypot(anchor.0[2] - car.position[2]);
+        if moved > STUCK_METRES || intent.speed < 5.0 {
+            self.anchor = Some((car.position, now));
+        }
+        let stuck = self
+            .anchor
+            .is_some_and(|(_, at)| now.duration_since(at) >= STUCK_FOR);
+        if apart <= LOST_METRES {
+            self.lost_since = None;
+            if !stuck {
+                return out;
+            }
+        }
+        let since = *self.lost_since.get_or_insert(now);
+        let rested = self
+            .corrected
+            .is_none_or(|at| now.duration_since(at) >= CORRECT_EVERY);
+        if (now.duration_since(since) < LOST_FOR && !stuck) || !rested {
+            return out;
+        }
+        drive.place_near(car.position);
+        // Lost again where it was last respawned: something is in the way
+        // there, so go further on each time.
+        let again = self.lost_at.is_some_and(|(at, _)| {
+            (at[0] - car.position[0]).hypot(at[2] - car.position[2]) < SAME_SPOT_METRES
+        });
+        let times = match self.lost_at {
+            Some((_, times)) if again => times + 1,
+            _ => 0,
+        };
+        self.lost_at = Some((car.position, times));
+        drive.skip(SKIP_METRES * times.min(4) as f32);
+        log_info!(
+            "Stand-in: {}'s car is {apart:.0} m from where we mean it{}; respawning it",
+            self.name,
+            if stuck { " and not moving" } else { "" }
+        );
+        self.lost_since = None;
+        self.anchor = None;
+        self.corrected = Some(now);
+        self.respawning = Some((car.slot, now + RESPAWN_AFTER));
+        self.send_car_state_events(car.slot, &[CAR_STATE_WRECKED], now, &mut out);
+        out
+    }
+
+    /// Our car's state (kind `0x67`: 1 wrecked, 2 then 3 back on the track)
+    /// to every player.
+    fn send_car_state_events(
+        &mut self,
+        slot: u8,
+        states: &[u32],
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) {
+        let targets: Vec<u32> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.creates_sent)
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in targets {
+            for &state in states {
+                self.send_car_state_event(pid, u32::from(slot), state, now, out);
+            }
+        }
     }
 
     pub fn is_seat_warmer(&self) -> bool {
@@ -1078,6 +1314,13 @@ impl FakeStation {
         id
     }
 
+    /// A stand-in is in the lobby we host, and the real guest reaches it
+    /// on `url`.
+    pub fn host_other(&mut self, pid: u32, url: String) {
+        self.host_others.retain(|(other, _)| *other != pid);
+        self.host_others.push((pid, url));
+    }
+
     /// The tunnel wants this peer reachable: `url` is the station URL the
     /// peer was given for the stand-in, announced back to it.
     pub fn want_peer(&mut self, pid: u32, addr: Option<SocketAddr>, url: String) {
@@ -1137,6 +1380,9 @@ impl FakeStation {
 
     pub fn forget_peer(&mut self, pid: u32) {
         self.peers.remove(&pid);
+        self.host_others.retain(|(other, _)| *other != pid);
+        self.host_races.remove(&pid);
+        self.host_stamps.remove(&pid);
         self.order.retain(|&p| p != pid);
     }
 
@@ -1149,12 +1395,17 @@ impl FakeStation {
     pub fn clear_peers(&mut self) {
         self.peers.clear();
         self.order.clear();
+        self.host_races.clear();
+        self.host_stamps.clear();
+        self.hosted_track = None;
+        self.host_others.clear();
         self.host_pid = None;
         self.cls0_sub3_template = None;
         self.cls0_sub1_template = None;
         self.station_list.clear();
         self.id_block_votes.clear();
         self.id_block_frozen = false;
+        self.class_blocks.clear();
         self.room_host_pid = None;
         self.follow_history.clear();
         self.drive = None;
@@ -1198,7 +1449,7 @@ impl FakeStation {
         while !rest.is_empty() {
             if rest.starts_with(b"\x51\x51") {
                 if rest.len() >= 24 {
-                    if let Some(reply) = self.probe_reply(&rest[..24]) {
+                    if let Some(reply) = self.probe_reply(from_pid, &rest[..24]) {
                         log_debug!("Stand-in: answering a probe from PID {from_pid}");
                         out.push((from_pid, reply));
                     }
@@ -1244,24 +1495,36 @@ impl FakeStation {
 
     /// A NAT probe request (direction byte 0): answer with the response
     /// form, our PID in the same field, the token echoed.
-    fn probe_reply(&self, data: &[u8]) -> Option<Vec<u8>> {
+    /// Sets the PID the peer server `peer` knows this station by.
+    pub fn set_peer_id(&mut self, peer: usize, remote: u32) {
+        self.peer_ids.insert(peer, remote);
+    }
+
+    /// What this station calls itself toward `to`.
+    fn id_for(&self, to: u32) -> u32 {
+        crate::peer::peer_of(to)
+            .and_then(|peer| self.peer_ids.get(&peer).copied())
+            .unwrap_or(self.pid)
+    }
+
+    fn probe_reply(&self, from_pid: u32, data: &[u8]) -> Option<Vec<u8>> {
         if data.len() != 24 || data[10] != 0 {
             return None;
         }
         let mut reply = data.to_vec();
         reply[10] = 1;
-        reply[11..13].copy_from_slice(&((self.pid & 0xFFFF) as u16).to_le_bytes());
+        reply[11..13].copy_from_slice(&((self.id_for(from_pid) & 0xFFFF) as u16).to_le_bytes());
         reply[23] = checksum_with(0, &reply[..23]);
         Some(reply)
     }
 
-    fn probe_request(&self) -> Vec<u8> {
+    fn probe_request(&self, to: u32) -> Vec<u8> {
         // The captured form (24 bytes): magic, type 5, seven zero bytes, the
         // direction byte (0 = request), our PID, two zero bytes, a token
         // (the peer echoes it in its answer; as the initiator we choose it),
         // four zero bytes, and the key-0 checksum.
         let mut out = vec![0x51, 0x51, 5, 0, 0, 0, 0, 0, 0, 0, 0];
-        out.extend_from_slice(&((self.pid & 0xFFFF) as u16).to_le_bytes());
+        out.extend_from_slice(&((self.id_for(to) & 0xFFFF) as u16).to_le_bytes());
         out.extend_from_slice(&[0; 2]);
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&[0; 4]);
@@ -1507,7 +1770,7 @@ impl FakeStation {
     fn announce_if_needed(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) -> bool {
         let announce = {
             let peer = &self.peers[&pid];
-            (!peer.announced).then(|| self.announce_payload(peer))
+            (!peer.announced).then(|| self.announce_payload(pid, peer))
         };
         let Some(payload) = announce else {
             return false;
@@ -1727,6 +1990,14 @@ impl FakeStation {
         let handle = u32_at(message, 1).unwrap_or(0);
         let class = handle >> 22;
         if let Some(peer) = self.peers.get_mut(&pid) {
+            if class == CLASS_PEER_GAME_STATE && message.len() == 7 {
+                peer.guest_state = message[6];
+                log_debug!(
+                    "Stand-in: seat warmer {} guest PID {pid} peer state {}",
+                    self.pid,
+                    message[6]
+                );
+            }
             if class == CLASS_PLAYER_DO_HANDLES {
                 peer.guest_slot_seen = true;
             }
@@ -1782,6 +2053,12 @@ impl FakeStation {
         let Some(config) = self.seat_warmer else {
             return;
         };
+        // Stations are numbered in the order their lobby is sent: 2, then 3.
+        let joined = self
+            .peers
+            .iter()
+            .filter(|(other, peer)| **other != pid && peer.established_sent)
+            .count() as u32;
         let (host_station, guest_station) = {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
@@ -1791,9 +2068,11 @@ impl FakeStation {
             }
             peer.established_sent = true;
             peer.my_station = (CLASS_STATION << 22) | 1;
-            peer.peer_station = (CLASS_STATION << 22) | 2;
+            peer.peer_station = (CLASS_STATION << 22) | (2 + joined);
             (peer.my_station, peer.peer_station)
         };
+        // A new session with this guest: any earlier race with them is over.
+        self.host_races.remove(&pid);
         log_info!(
             "Stand-in: seat warmer {} hosting room toward PID {pid} (our {host_station:#x}, guest {guest_station:#x}, mode {} track {})",
             self.pid,
@@ -1803,7 +2082,25 @@ impl FakeStation {
         let mut mapping = vec![0x01, 0x01];
         mapping.extend_from_slice(&guest_station.to_le_bytes());
         mapping.extend_from_slice(&host_station.to_le_bytes());
-        mapping.extend_from_slice(&[0, 0]);
+        // Then the stations already there, each with its URL (the form a
+        // recorded host sent its third station).
+        let others: Vec<(u32, String)> = self
+            .host_others
+            .iter()
+            .filter(|(other, _)| *other != pid)
+            .filter_map(|(other, url)| {
+                let station = self.peers.get(other).filter(|peer| peer.established_sent)?;
+                Some((station.peer_station, format!("{url};sid=1")))
+            })
+            .collect();
+        mapping.extend_from_slice(&(others.len() as u16).to_le_bytes());
+        for (station, url) in others {
+            mapping.extend_from_slice(&station.to_le_bytes());
+            mapping.extend_from_slice(&1u32.to_le_bytes());
+            mapping.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+            mapping.extend_from_slice(url.as_bytes());
+            mapping.push(0);
+        }
         let mut first = vec![mapping];
         // Class-0 subtype-3: the joiner's station object with the URL the
         // tunnel gave it (captured layout: single URL list with the host's
@@ -1854,7 +2151,11 @@ impl FakeStation {
         for (position, (index, b0, b1)) in CLS5_OBJECTS.iter().copied().enumerate() {
             let handle = (CLASS_ID_GENERATOR << 22) | index;
             handles.push(handle);
-            let message = self.create_message(pid, handle, &[b0, b1, 0, 0, 0xFE, 0xFF, 0x3F, 0x00]);
+            let message = self.create_message(
+                pid,
+                handle,
+                &[b0, b1 + joined as u8, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
+            );
             if position < 15 {
                 messages.push(message);
             } else {
@@ -1874,13 +2175,32 @@ impl FakeStation {
             self.create_message(pid, (CLASS_GAME_SETUP << 22) | 5, &setup_stream),
         ]);
         let mut room_stream = vec![0u8; 97];
-        let stamp = self.station_clock(now);
+        // Experiment: a guest's own session clock starts near zero when it
+        // joins, and it was seen not to take up a host's much later one (615
+        // ms beside our 837572). So the clock of a lobby we stay host of
+        // starts again with the real guest.
+        let real_guest = !self.host_others.iter().any(|(other, _)| *other == pid);
+        if self.host_race_on && real_guest {
+            self.clock_base = Some((0, now));
+            self.host_stamps.clear();
+        }
+        let clock = self.station_clock(now);
+        // Never zero, as in every recorded lobby: a station's clock can
+        // still be 0 here.
+        let stamp = self
+            .host_stamps
+            .values()
+            .next()
+            .copied()
+            .filter(|_| joined > 0 && !(self.host_race_on && real_guest))
+            .unwrap_or_else(|| clock.max(1));
+        self.host_stamps.insert(pid, stamp);
         room_stream[..4].copy_from_slice(&stamp.to_le_bytes());
         // Captured lobby-open RoomState create: 0xDEADBEEF marker at 72,
         // then the repeated stamp after a counter byte at 88.
         room_stream[72..76].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
         room_stream[88] = 1;
-        room_stream[89..93].copy_from_slice(&stamp.to_le_bytes());
+        room_stream[89..93].copy_from_slice(&clock.to_le_bytes());
         singles.push(self.create_message(pid, (CLASS_ROOM_STATE << 22) | 7, &room_stream));
         self.send_bundle(pid, &singles, now, out);
         // Host player objects are sent only after the guest creates its
@@ -1967,8 +2287,8 @@ impl FakeStation {
         segment
     }
 
-    fn announce_payload(&self, peer: &Peer) -> Vec<u8> {
-        let urls = self.announce_urls(peer);
+    fn announce_payload(&self, to: u32, peer: &Peer) -> Vec<u8> {
+        let urls = self.announce_urls(to, peer);
         let mut body = Vec::new();
         body.extend_from_slice(&(urls.len() as u32).to_le_bytes());
         for url in &urls {
@@ -1987,12 +2307,12 @@ impl FakeStation {
         }
     }
 
-    fn announce_urls(&self, peer: &Peer) -> Vec<String> {
+    fn announce_urls(&self, to: u32, peer: &Peer) -> Vec<String> {
         let base = self.announce_url(peer);
         vec![
             format!("{base};sid=1"),
-            format!("{base};RVCID={}", self.pid),
-            format!("{base};sid=15;type=3;RVCID={}", self.pid),
+            format!("{base};RVCID={}", self.id_for(to)),
+            format!("{base};sid=15;type=3;RVCID={}", self.id_for(to)),
         ]
     }
 
@@ -2019,7 +2339,7 @@ impl FakeStation {
         peer.syn_sent_at = now;
         peer.syn_at = None;
         log_info!("Stand-in: probing and opening a session to PID {pid}");
-        out.push((pid, self.probe_request()));
+        out.push((pid, self.probe_request(pid)));
         // Captured SYNs carry no signature in either field.
         let syn = encode_packet(
             SYN,
@@ -2221,6 +2541,12 @@ impl FakeStation {
         }
         if self.seat_warmer.is_some() {
             for message in &messages {
+                // While hosting a race, everything the guest says but the
+                // clock packets: the game gives no other sign of why it
+                // backs out.
+                if self.host_races.contains_key(&pid) && message.len() != 30 {
+                    log_debug!("Stand-in: host race in {} (PID {pid})", crate::hex(message));
+                }
                 self.on_host_message(pid, message, now, out);
             }
             let pending = self
@@ -2232,6 +2558,7 @@ impl FakeStation {
                 self.send_bundle(pid, &pending, now, out);
             }
             self.after_host_inbound(pid, now, out);
+            self.host_race_step(pid, now, out);
             return;
         }
         for message in &messages {
@@ -2495,6 +2822,7 @@ impl FakeStation {
         let mut vehicle_changed = false;
         let mut room_host_now = false;
         let mut guest_slot_now = false;
+        let own_block = self.class_block(class, self.peers[&pid].my_station);
         {
             let peer = self.peers.get_mut(&pid).expect("peer");
             peer.objects.insert(handle, (class, master));
@@ -2659,8 +2987,9 @@ impl FakeStation {
             }
             // Remember the host's copies of our car/game-mode for
             // this slot, to delete them at race load (`start_race`).
+            // Only our granted range: the host's own car is in another.
             if matches!(class, CLASS_PLAYER_UPDATER | CLASS_GAME_MODE_UPDATER)
-                && (mid == station_mid || mid + 1 == station_mid)
+                && mid == own_block
                 && !peer.host_copy_handles.contains(&handle)
             {
                 peer.host_copy_handles.push(handle);
@@ -2782,6 +3111,7 @@ impl FakeStation {
                 peer.kind0_at = Some(now);
                 for handle in targets {
                     let counter = peer.next_counter();
+                    peer.id_requests.insert(counter, handle & 0xFF);
                     let mut m = vec![
                         0x0A,
                         (counter & 0xFF) as u8,
@@ -2865,14 +3195,23 @@ impl FakeStation {
         }
     }
 
+    /// The block of our objects of `class`; the station's majority block
+    /// until the class's own grant is known.
+    fn class_block(&self, class: u32, station: u32) -> u32 {
+        self.class_blocks
+            .get(&class)
+            .copied()
+            .unwrap_or_else(|| self.own_block(station))
+    }
+
     fn handle(&self, station: u32, class: u32) -> u32 {
-        (class << 22) | (self.own_block(station) << 8) | 1
+        (class << 22) | (self.class_block(class, station) << 8) | 1
     }
 
     /// A handle with an explicit object index (the established
     /// station's IDGenerator (class 5) and singleton objects).
     fn handle_idx(&self, station: u32, class: u32, index: u32) -> u32 {
-        (class << 22) | (self.own_block(station) << 8) | index
+        (class << 22) | (self.class_block(class, station) << 8) | index
     }
 
     /// The clock object's handle as real captures address it: the
@@ -3107,6 +3446,15 @@ impl FakeStation {
     fn on_kind0_response(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
         let start = u32_at(message, 11).unwrap_or(0);
         self.note_id_block(pid, start, 0x003F_FFFE);
+        let from_host = self.room_host_pid.is_none_or(|host| host == pid);
+        let counter = u16_at(message, 1).unwrap_or(0);
+        let asked = self
+            .peers
+            .get_mut(&pid)
+            .and_then(|peer| peer.id_requests.remove(&counter));
+        if let (Some(class), Some(granted), true) = (asked, u32_at(message, 7), from_host) {
+            self.class_blocks.entry(class).or_insert(granted >> 8);
+        }
         let ready = {
             let peer = self.peers.get_mut(&pid).expect("peer");
             if peer.kind0_sent && !peer.creates_sent {
@@ -3154,7 +3502,13 @@ impl FakeStation {
         if peer.kind0_answered_mask & (1u32 << position) != 0 {
             return;
         }
-        let [upd, resp] = cls5_answer_messages(counter, target, b0, b1);
+        // A later joiner of a lobby we host gets the next block.
+        let later = if self.seat_warmer.is_some() {
+            (peer.peer_station & 0xFF).saturating_sub(2) as u8
+        } else {
+            0
+        };
+        let [upd, resp] = cls5_answer_messages(counter, target, b0, b1 + later);
         peer.pending_answers.push(upd);
         peer.pending_answers.push(resp);
         peer.kind0_answered_mask |= 1u32 << position;
@@ -3302,10 +3656,9 @@ impl FakeStation {
         // the then-current indices if an attempt was abandoned.
         let (planned_gamemode, planned_car) = {
             let peer = self.peers.get(&pid).expect("peer");
-            let mid = self.own_block(station) << 8;
             (
-                (CLASS_GAME_MODE_UPDATER << 22) | mid | peer.own_idx33,
-                (CLASS_PLAYER_UPDATER << 22) | mid | peer.own_idx29,
+                self.handle_idx(station, CLASS_GAME_MODE_UPDATER, peer.own_idx33),
+                self.handle_idx(station, CLASS_PLAYER_UPDATER, peer.own_idx29),
             )
         };
         let slot_stream = self.slot_stream(
@@ -3587,8 +3940,7 @@ impl FakeStation {
                 }
                 log_info!("Stand-in: following PID {pid}'s car change (vehicle data updated)");
                 peer.vehicle_sent = Some(vehicle.clone());
-                let block = self.own_block(self.station_of(pid));
-                let setup = (CLASS_PLAYER_SETUP << 22) | (block << 8) | 1;
+                let setup = self.handle(self.station_of(pid), CLASS_PLAYER_SETUP);
                 self.update_message(setup, 2, &vehicle)
             };
             self.send_bundle(pid, &[message], now, out);
@@ -3615,7 +3967,8 @@ impl FakeStation {
         let peer_game_state = self.handle(station, CLASS_PEER_GAME_STATE);
         let setup = self.handle(station, CLASS_PLAYER_SETUP);
         let (gamemode, car) = {
-            let block = self.own_block(station);
+            let gamemodes = self.handle_idx(station, CLASS_GAME_MODE_UPDATER, 0);
+            let cars = self.handle_idx(station, CLASS_PLAYER_UPDATER, 0);
             let peer = self.peers.get_mut(&pid).expect("peer");
             // States 6-7 included: with valid join-time slot refs
             // a guest steps to 6, then 7, on its own (mirroring its
@@ -3629,9 +3982,8 @@ impl FakeStation {
             }
             // Fresh handle indices per attempt, as a real owner's
             // allocator increments (race 1 idx 1, race 2 idx 2).
-            let mid = block << 8;
-            let gamemode = (CLASS_GAME_MODE_UPDATER << 22) | mid | peer.own_idx33;
-            let car = (CLASS_PLAYER_UPDATER << 22) | mid | peer.own_idx29;
+            let gamemode = gamemodes | peer.own_idx33;
+            let car = cars | peer.own_idx29;
             peer.own_idx33 = peer.own_idx33.wrapping_add(1);
             peer.own_idx29 = peer.own_idx29.wrapping_add(1);
             peer.own_setup_sent = true;
@@ -3811,6 +4163,17 @@ impl FakeStation {
             );
         }
         match class {
+            // The room host's own lap and finish record (its game mode
+            // object shares its car's index).
+            CLASS_GAME_MODE_UPDATER if dataset == 1 && stream.len() == 16 && self.ai_slot => {
+                let car = self.peers[&pid].peer_car;
+                if self.race_host_pid() == Some(pid)
+                    && car != 0
+                    && handle & 0x3F_FFFF == car & 0x3F_FFFF
+                {
+                    self.mirror_game_mode(stream, now, out);
+                }
+            }
             CLASS_PEER_GAME_STATE => {
                 let value = stream.first().copied().unwrap_or(0);
                 let ai_slot = self.ai_slot;
@@ -3858,6 +4221,14 @@ impl FakeStation {
                         // from 9): forget the last attempt's trigger
                         // state. `own_car` stays: it marks a rematch.
                         self.follow_history.clear();
+                        self.grid = None;
+                        self.drive_waiting = false;
+                        self.lost_since = None;
+                        self.corrected = None;
+                        self.respawning = None;
+                        self.anchor = None;
+                        self.lost_at = None;
+                        self.fired.clear();
                         self.drive = None;
                         self.drive_last = None;
                         self.drive_checked = false;
@@ -4341,16 +4712,27 @@ impl FakeStation {
         }
     }
 
-    /// Once every human peer sharing our sessions has finished the race
-    /// (peer states 10/11) or is back in lobby state 2, the AI stand-in
-    /// leaves the race for the lobby too: park the car, delete the race
-    /// objects and reset the slot. Leaving at the host's finish state (10,
-    /// ~64 ms before its results state 11) matters for rematches: the host
-    /// decides at the race-end transition whether to reset its own race
-    /// objects and reuse its slot, or to abandon them and create a new local
-    /// slot at state 2. If the stand-ins are still racing at that point, the
-    /// host takes the second path and the abandoned slot is filled by an AI
-    /// car in the next race (seen live 2026-12-18).
+    /// Reports a player's laps and finish as our car's own, on every
+    /// session: the game lists on its results screen what each station says
+    /// of its car, and our car runs no laps of its own to count.
+    fn mirror_game_mode(&mut self, record: &[u8], now: Instant, out: &mut Vec<Out>) {
+        let targets: Vec<(u32, u32)> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.own_gamemode != 0 && peer.creates_sent)
+            .map(|(pid, peer)| (*pid, peer.own_gamemode))
+            .collect();
+        for (pid, gamemode) in targets {
+            let update = self.update_message(gamemode, 1, record);
+            self.send_bundle(pid, &[update], now, out);
+        }
+    }
+
+    /// Once every human peer sharing our sessions is back in lobby state 2,
+    /// the AI stand-in leaves the race for the lobby too: park the car,
+    /// delete the race objects and reset the slot. Until then it follows
+    /// their finish states (10, 11), so that it is still in the race when
+    /// the results are counted.
     fn maybe_leave_ai_race(&mut self, now: Instant, out: &mut Vec<Out>) {
         if !self.ai_slot {
             return;
@@ -4365,14 +4747,12 @@ impl FakeStation {
             return;
         }
         let raced = targets.iter().any(|pid| self.peers[pid].racing);
-        let all_done = targets
-            .iter()
-            .all(|pid| matches!(self.peers[pid].peer_state, 2 | 10 | 11));
+        let all_done = targets.iter().all(|pid| self.peers[pid].peer_state == 2);
         if !(raced && all_done) {
             return;
         }
         log_info!(
-            "Stand-in: leaving the race for the lobby (all {} human peer(s) finished or in the lobby) on {} session(s)",
+            "Stand-in: leaving the race for the lobby (all {} human peer(s) in the lobby) on {} session(s)",
             targets.len(),
             targets.len()
         );
@@ -4409,8 +4789,8 @@ impl FakeStation {
     }
 
     /// Leaves the race for the lobby on `target`: parks the car, optionally
-    /// announces our peer state 2, deletes our car/game-mode objects and
-    /// resets the per-race slot state, keeping the session alive.
+    /// announces our peer state 2, deletes our car and game-mode objects
+    /// and resets the per-race slot state, keeping the session alive.
     fn quit_race(&mut self, target: u32, now: Instant, out: &mut Vec<Out>, announce: bool) {
         self.send_parked_burst(target, now, out);
         if announce {
@@ -4558,10 +4938,20 @@ impl FakeStation {
     /// all the guest stalled ~5 s at 7 in lobbies 36-38). Car index
     /// is our station number minus one, as in the captures (host
     /// car 0, ours 2).
-    #[allow(dead_code)]
     fn send_placed_event(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let car_index = (self.station_of(pid) & 0xFF).saturating_sub(1);
+        self.send_car_state_event(pid, car_index, CAR_STATE_PLACED, now, out);
+    }
+
+    fn send_car_state_event(
+        &mut self,
+        pid: u32,
+        car_index: u32,
+        state: u32,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) {
         let station = self.station_of(pid);
-        let car_index = (station & 0xFF).saturating_sub(1);
         let clock = self.clock_for(pid, now);
         let counter = {
             let peer = self.peers.get_mut(&pid).expect("peer");
@@ -4576,7 +4966,7 @@ impl FakeStation {
         m.push(EVENT_CAR_STATE);
         m.extend_from_slice(&12u16.to_le_bytes());
         m.extend_from_slice(&car_index.to_le_bytes());
-        m.extend_from_slice(&CAR_STATE_PLACED.to_le_bytes());
+        m.extend_from_slice(&state.to_le_bytes());
         m.extend_from_slice(&clock.to_le_bytes());
         self.send_bundle(pid, &[m], now, out);
     }
@@ -4651,6 +5041,10 @@ impl FakeStation {
     }
 
     fn push_follow_sample(&mut self, now: Instant, state: [u8; 23]) {
+        if let Some(drive) = self.drive.as_mut() {
+            let (node, local) = car_place(&state);
+            drive.saw_player(node, local);
+        }
         self.follow_history.push_back((now, state));
         while self.follow_history.len() > 64
             || self
@@ -4694,9 +5088,12 @@ impl FakeStation {
 
     /// The track the current race runs on, from any peer's captured setup.
     fn race_track(&self) -> Option<i16> {
-        self.race_host_pid()
-            .and_then(|pid| self.peers.get(&pid))
-            .and_then(|peer| peer.track)
+        self.hosted_track
+            .or_else(|| {
+                self.race_host_pid()
+                    .and_then(|pid| self.peers.get(&pid))
+                    .and_then(|peer| peer.track)
+            })
             .or_else(|| self.peers.values().find_map(|peer| peer.track))
             .map(i16::from)
     }
@@ -4715,26 +5112,53 @@ impl FakeStation {
         let Some(track) = self.race_track() else {
             return;
         };
+        // Cars wait on the grid until a player's moves: before GO there is
+        // no telling where ours should be, and a game never takes a car that
+        // starts elsewhere over there.
+        let Some(sample) = self.follow_history.back().map(|sample| sample.1) else {
+            return;
+        };
+        let place = car_place(&sample);
+        let grid = *self.grid.get_or_insert(place);
+        self.drive_waiting = !has_left(grid, place);
+        if self.drive_waiting {
+            return;
+        }
         // One lookup per race, including misses: a missing, unreadable or
         // invalid profile keeps the host-follow fallback until the next setup.
         self.drive_checked = true;
         let json = match accounts.drive_profile(track) {
-            Ok(Some(json)) => json,
-            Ok(None) => {
-                log_info!("Stand-in: no drive profile for track {track}; following the room host");
-                return;
-            }
+            Ok(json) => json,
             Err(error) => {
                 log_warn!("Stand-in: reading drive profile track {track} failed: {error}");
                 return;
             }
         };
-        let profile: crate::standin_drive::DriveProfile = match serde_json::from_str(&json) {
-            Ok(profile) => profile,
-            Err(error) => {
-                log_warn!("Stand-in: drive profile track {track} is invalid: {error}");
-                return;
-            }
+        let profile: crate::standin_drive::DriveProfile = match json {
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    log_warn!("Stand-in: drive profile track {track} is invalid: {error}");
+                    return;
+                }
+            },
+            // Without a recording the road map alone is driven, at the default
+            // speed: copying a player's car ignores that the two start apart,
+            // and ends up off the road or facing backwards.
+            None => match accounts
+                .road_map(track)
+                .ok()
+                .flatten()
+                .and_then(|map| serde_json::from_str(&map).ok())
+            {
+                Some(map) => crate::standin_drive::build_profile(track, &map, &[]),
+                None => {
+                    log_info!(
+                        "Stand-in: no drive profile for track {track}; following the room host"
+                    );
+                    return;
+                }
+            },
         };
         if profile.version != crate::standin_drive::PROFILE_VERSION || profile.track != track {
             log_warn!(
@@ -4754,7 +5178,7 @@ impl FakeStation {
             .unwrap_or(0)
             .min(4);
         let Some(drive) =
-            crate::standin_drive::StandinDrive::new(&profile, &car_model, slot, self.pid)
+            crate::standin_drive::StandinDrive::new(&profile, &car_model, slot, Some(grid))
         else {
             return;
         };
@@ -4763,6 +5187,8 @@ impl FakeStation {
             profile.sectors.len(),
             profile.matches
         );
+        let mut drive = drive;
+        drive.set_fired(&self.fired);
         self.drive = Some(drive);
         self.drive_last = Some(now);
     }
@@ -4790,11 +5216,22 @@ impl FakeStation {
         }
     }
 
+    /// The time to stamp a car state we make ourselves with: the race's, as
+    /// the last player car state told it. Our own session clocks count from
+    /// when each session opened, and a game drops a state seconds old.
+    fn race_clock(&self, now: Instant) -> Option<u16> {
+        let (at, state) = self.follow_history.back()?;
+        let then = u16::from_le_bytes([state[18], state[19]]);
+        let since = now.saturating_duration_since(*at).as_millis() as u16;
+        Some(then.wrapping_add(since) & 0x7FFF)
+    }
+
     fn car_updates(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) -> bool {
         if self.ai_slot && self.host_is_racing() {
             self.maybe_start_drive(now);
         }
         let clock = self.clock_for(pid, now);
+        let drive_clock = self.race_clock(now).unwrap_or((clock & 0x7FFF) as u16);
         let ai_state = if self.ai_slot {
             let driven = match self.drive.as_mut() {
                 Some(drive) => {
@@ -4803,15 +5240,19 @@ impl FakeStation {
                         .map(|at| now.saturating_duration_since(at).as_secs_f32())
                         .unwrap_or(0.0);
                     self.drive_last = Some(now);
-                    if dt > 0.0 {
+                    // A wrecked car waits for its respawn.
+                    if dt > 0.0 && self.respawning.is_none() {
                         drive.advance(dt);
                     }
-                    Some(drive.state((clock & 0x7FFF) as u16))
+                    Some(drive.state(drive_clock))
                 }
                 None => None,
             };
             match driven {
                 Some(state) => Some(Some(state)),
+                None if self.drive_waiting => Some(None),
+                // Copying a player's car is the last resort, for a track
+                // with nothing to drive by.
                 None => Some(self.ai_car_state(pid, now)),
             }
         } else {
@@ -4882,7 +5323,7 @@ impl FakeStation {
                 // Probe again too: the first probe went out before the
                 // peer's socket address was known and may have been lost,
                 // and the peer may be waiting for it before answering.
-                out.push((pid, self.probe_request()));
+                out.push((pid, self.probe_request(pid)));
                 let syn = {
                     let peer = self.peers.get_mut(&pid).expect("peer");
                     peer.syn_sent_at = now;
@@ -4977,7 +5418,28 @@ impl FakeStation {
                         false
                     }
                 };
-                if ready && !self.seat_warmer_ready && !self.seat_warmer_left {
+                if self.host_race_on {
+                    // Never "ready to leave": the lobby stays ours. The wait
+                    // a public lobby usually has starts once the real guest
+                    // is in with a stand-in, three stations in all.
+                    let is_standin =
+                        |pid: u32| self.host_others.iter().any(|(other, _)| *other == pid);
+                    let three = !self.host_others.is_empty()
+                        && self.host_others.iter().all(|(other, _)| {
+                            self.peers
+                                .get(other)
+                                .is_some_and(|peer| peer.host_synced_at.is_some())
+                        });
+                    let waited = !is_standin(pid)
+                        && three
+                        && self.peers[&pid]
+                            .host_synced_at
+                            .is_some_and(|synced| now.duration_since(synced) >= config.grace);
+                    if waited && !self.seat_warmer_left {
+                        self.host_race_start(pid, now, &mut out);
+                    }
+                    self.host_race_step(pid, now, &mut out);
+                } else if ready && !self.seat_warmer_ready && !self.seat_warmer_left {
                     self.seat_warmer_ready = true;
                     log_info!(
                         "Stand-in: seat warmer {} ready to leave; guest PID {pid} stayed {} ms",
@@ -5520,6 +5982,11 @@ impl FakeStation {
             put_u32(&mut out, block);
             put_u32(&mut out, votes);
         }
+        put_u32(&mut out, self.class_blocks.len() as u32);
+        for (&class, &block) in &self.class_blocks {
+            put_u32(&mut out, class);
+            put_u32(&mut out, block);
+        }
         put_u32(&mut out, self.station_list.len() as u32);
         for (handle, urls) in &self.station_list {
             put_u32(&mut out, *handle);
@@ -5577,6 +6044,11 @@ impl FakeStation {
             let block = r.u32()?;
             let votes = r.u32()?;
             fake.id_block_votes.insert(block, votes);
+        }
+        for _ in 0..r.u32()? {
+            let class = r.u32()?;
+            let block = r.u32()?;
+            fake.class_blocks.insert(class, block);
         }
         for _ in 0..r.u32()? {
             let handle = r.u32()?;
@@ -5989,6 +6461,44 @@ mod tests {
     }
 
     #[test]
+    fn a_driven_car_is_stamped_with_the_players_clock() {
+        let now = Instant::now();
+        let mut fake = FakeStation::new(1024, "ARMSTRONG");
+        assert_eq!(fake.race_clock(now), None);
+        let mut state = [0u8; 23];
+        state[18..20].copy_from_slice(&32_700u16.to_le_bytes());
+        fake.push_follow_sample(now, state);
+        // 15 bits, so it wraps.
+        assert_eq!(fake.race_clock(now + Duration::from_millis(100)), Some(32));
+    }
+
+    #[test]
+    fn ai_reports_the_hosts_lap_record_as_its_own() {
+        let now = Instant::now();
+        let mut fake = FakeStation::new(1024, "ARMSTRONG");
+        fake.ai_slot = true;
+        fake.want_peer(1000, None, String::new());
+        fake.room_host_pid = Some(1000);
+        let peer = fake.peers.get_mut(&1000).expect("peer");
+        peer.my_station = (CLASS_STATION << 22) | 2;
+        peer.creates_sent = true;
+        peer.clock_base = Some((1000, now));
+        peer.my_id = 1;
+        peer.peer_sig = [1; 4];
+        peer.peer_car = 0x0740_0201;
+        peer.own_gamemode = 0x0840_0401;
+        let record = [7u8; 16];
+        let mut out = Vec::new();
+        // The record of another car (an AI the host runs) is not copied.
+        let other = fake.update_message(0x0840_0202, 1, &record);
+        fake.on_update(1000, &other, now, &mut out);
+        assert!(out.is_empty());
+        let own = fake.update_message(0x0840_0201, 1, &record);
+        fake.on_update(1000, &own, now, &mut out);
+        assert!(!out.is_empty());
+    }
+
+    #[test]
     fn ai_leaves_the_race_for_the_lobby_once_all_humans_have_finished() {
         let now = Instant::now();
         let mut fake = FakeStation::new(1024, "ARMSTRONG");
@@ -6030,17 +6540,14 @@ mod tests {
         assert!(!fake.peers[&1000].host_copy_handles.is_empty());
         assert!(fake.peers[&1000].racing);
 
-        // The guest finishes too: now every human has finished, so the
-        // stand-in leaves at state 10 (before the host's results state 11
-        // and lobby cleanup) while keeping its session and car handle for a
-        // rematch.
+        // The guest finishes too. The stand-in is still in the race when
+        // the results are counted, and leaves once the guest is in the lobby.
         for value in [10, 11, 2] {
             out.clear();
             let message = state(&fake, value);
             fake.on_update(1005, &message, now, &mut out);
-            if value == 10 {
-                assert!(!out.is_empty(), "leaves as soon as the last human finishes");
-            }
+            let left = fake.peers[&1005].own_gamemode == 0;
+            assert_eq!(left, value == 2, "at state {value}");
         }
         for pid in [1000, 1005] {
             let peer = &fake.peers[&pid];
@@ -6804,7 +7311,8 @@ mod tests {
         let mut message = vec![0x0B];
         message.extend_from_slice(&counter.to_le_bytes());
         message.extend_from_slice(&[0x01, 0x00, 0x06, 0x00]);
-        message.extend_from_slice(&[0, 0, 0, 0]);
+        // The granted range starts one block below the generator's new one.
+        message.extend_from_slice(&(new_start - 0x100).to_le_bytes());
         message.extend_from_slice(&new_start.to_le_bytes());
         message
     }
@@ -7044,18 +7552,16 @@ mod tests {
         assert_eq!(events, 21, "one kind-0 event per IDGenerator");
 
         // 3. The host's answers: one dataset-1 UPDATE + one method
-        // RESPONSE per kind-0 event, as the captured host sends. Only
-        // the RESPONSE to our own event grants our block (here its new
-        // range's majority is 0x0301, block 3); the odd per-class low
-        // bytes (0x0402, 0x0322, 0x0401) must not move it.
+        // RESPONSE per kind-0 event, as the captured host sends to the
+        // first joiner. It already holds block 0 of the station-level
+        // classes, so those grant block 1; of the others it holds
+        // nothing, so cars and game modes are granted block 0.
         let mut answers = Vec::new();
         for (at, index) in indexes.into_iter().enumerate() {
             let handle = (CLASS_ID_GENERATOR << 22) | index;
-            let start = match at {
-                2 => 0x0402u32,
-                4 => 0x0322,
-                6 => 0x0401,
-                _ => 0x0301,
+            let start = match index {
+                0x03 | 0x05 | 0x13 | 0x16 | 0x19 | 0x1A | 0x1C => 0x0201u32,
+                _ => 0x0101,
             };
             let mut update = vec![0x02];
             update.extend_from_slice(&handle.to_le_bytes());
@@ -7071,16 +7577,16 @@ mod tests {
             fake.peers[&1000].creates_sent,
             "all answers bring our objects"
         );
-        assert_eq!(fake.own_block(0x00C0_0003), 3);
+        assert_eq!(fake.own_block(0x00C0_0003), 1);
 
-        // 4. Our join-time objects carry the granted block 3.
+        // 4. Our join-time objects carry the block their classes were granted.
         let handles = creates_in(&out);
         for (class, expected) in [
-            (CLASS_LIVE_DO_STATION, 0x04C0_0301u32),
-            (CLASS_NET_CHAT_PARTICIPANT, 0x0580_0301),
-            (CLASS_PLAYER_SETUP, 0x0640_0301),
-            (CLASS_PLAYER_DO_HANDLES, 0x0680_0301),
-            (CLASS_PEER_GAME_STATE, 0x0700_0301),
+            (CLASS_LIVE_DO_STATION, 0x04C0_0101u32),
+            (CLASS_NET_CHAT_PARTICIPANT, 0x0580_0101),
+            (CLASS_PLAYER_SETUP, 0x0640_0101),
+            (CLASS_PLAYER_DO_HANDLES, 0x0680_0101),
+            (CLASS_PEER_GAME_STATE, 0x0700_0101),
         ] {
             assert!(
                 handles.contains(&(class, expected)),
@@ -7088,8 +7594,8 @@ mod tests {
             );
         }
 
-        // 5. The owner's setup bundle uses the same block for its
-        // gamemode and car, so the slot refs cannot dangle.
+        // 5. The owner's setup bundle uses the car and game-mode
+        // grants, so the slot refs cannot dangle.
         {
             let peer = fake.peers.get_mut(&1000).expect("peer");
             peer.peer_state = 5;
@@ -7099,8 +7605,8 @@ mod tests {
         fake.send_own_setup(1000, now, &mut setup_out);
         let owner = creates_in(&setup_out);
         for (class, expected) in [
-            (CLASS_GAME_MODE_UPDATER, 0x0840_0301u32),
-            (CLASS_PLAYER_UPDATER, 0x0740_0301),
+            (CLASS_GAME_MODE_UPDATER, 0x0840_0001u32),
+            (CLASS_PLAYER_UPDATER, 0x0740_0001),
         ] {
             assert!(
                 owner.contains(&(class, expected)),
@@ -7330,6 +7836,7 @@ mod tests {
                 )]),
             };
         serde_json::to_string(&crate::standin_drive::DriveProfile {
+            gates: Vec::new(),
             version: crate::standin_drive::PROFILE_VERSION,
             track: 4,
             matches: 1,
@@ -7374,6 +7881,13 @@ mod tests {
             host.host_vehicle_segment = Some(b"\x02\x00\x00\x00Supercar_01\0".to_vec());
         }
         let mut out = Vec::new();
+        // On the grid: nothing drives until the player's car moves.
+        let mut player = [0u8; 23];
+        fake.push_follow_sample(now, player);
+        fake.send_ai_car_updates(now, &mut out);
+        assert!(fake.drive.is_none() && out.is_empty(), "waits for GO");
+        player[0..2].copy_from_slice(&f16_bits(5.0).to_le_bytes());
+        fake.push_follow_sample(now, player);
         fake.send_ai_car_updates(now, &mut out);
         assert!(
             fake.drive.is_some(),
@@ -7418,5 +7932,34 @@ mod tests {
             &second[0][..18],
             "the closed-loop pose advances on the tick fallback"
         );
+    }
+
+    #[test]
+    fn each_class_is_numbered_from_its_own_granted_range() {
+        let mut fake = FakeStation::new(1004, "Stand-in");
+        fake.want_peer(1000, None, String::new());
+        fake.room_host_pid = Some(1000);
+        fake.id_block_votes.insert(1, 8);
+        fake.id_block_frozen = true;
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.id_requests.insert(7, CLASS_PLAYER_SETUP);
+            peer.id_requests.insert(8, CLASS_PLAYER_UPDATER);
+        }
+        let mut out = Vec::new();
+        // The host holds block 0 of player setups and none of cars.
+        for (counter, start) in [(7u16, 0x101u32), (8, 0x001)] {
+            let mut message = vec![0x0B];
+            message.extend_from_slice(&counter.to_le_bytes());
+            message.extend_from_slice(&[1, 0, 6, 0]);
+            message.extend_from_slice(&start.to_le_bytes());
+            message.extend_from_slice(&(start + 0x100).to_le_bytes());
+            fake.on_message(1000, &message, Instant::now(), &mut out);
+        }
+        assert_eq!(fake.handle(3, CLASS_PLAYER_SETUP), 0x0640_0101);
+        assert_eq!(fake.handle(3, CLASS_PLAYER_UPDATER), 0x0740_0001);
+        assert_eq!(fake.handle(3, CLASS_GAME_MODE_UPDATER), 0x0840_0101);
+        let restored = FakeStation::restore(&fake.save(Instant::now())).expect("restores");
+        assert_eq!(restored.handle(3, CLASS_PLAYER_UPDATER), 0x0740_0001);
     }
 }

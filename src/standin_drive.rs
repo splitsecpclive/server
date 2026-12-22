@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,9 @@ pub struct DriveProfile {
     pub track: i16,
     pub matches: u32,
     pub sectors: Vec<DriveSector>,
+    /// The links power plays open and close (`gates.rs`).
+    #[serde(default)]
+    pub gates: Vec<crate::gates::Gate>,
 }
 
 impl DriveProfile {
@@ -358,6 +362,13 @@ pub fn build_profile(track: i16, map: &RoadMap, replays: &[Replay]) -> DriveProf
         track,
         matches: contributing.min(u32::MAX as usize) as u32,
         sectors,
+        gates: crate::gates::learn(
+            &map.links
+                .iter()
+                .map(|&(a, b, _)| (a, b))
+                .collect::<Vec<_>>(),
+            replays,
+        ),
     }
 }
 
@@ -435,14 +446,44 @@ pub struct StandinDrive {
     brake: f32,
     lane_fraction: f32,
     car_model: String,
-    seed: u32,
+    /// The nodes a player has been on this race, each with when last.
+    driven: HashMap<u16, u32>,
+    seen: u32,
+    /// Where a player last passed nearest each node's mapped centre, by
+    /// sector: the map's middle of the road moves there.
+    line: HashMap<usize, ([f32; 3], f32)>,
+    last_seen: Option<u16>,
+    /// Each sector's successors with no road closed.
+    all_successors: Vec<Vec<u16>>,
+    /// Metres driven since `sector` last changed.
+    in_sector: f32,
 }
+
+/// A driven car as the server means it, for an overlay to draw
+/// (`mapfeed.rs`). Positions are in the road map's frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Intent {
+    pub node: u16,
+    pub position: [f32; 3],
+    /// x and z of the point steered for.
+    pub target: [f32; 2],
+    pub yaw: f32,
+    pub speed: f32,
+}
+
+/// Metres a second a car reaches on full throttle, roughly.
+const TOP_SPEED: f32 = 50.0;
 
 impl StandinDrive {
     /// Start a stand-in on `profile`. `slot` staggers starting positions and
-    /// lane offsets; `seed` (e.g. the station PID) selects between recorded
-    /// route branches deterministically.
-    pub fn new(profile: &DriveProfile, car_model: &str, slot: usize, seed: u32) -> Option<Self> {
+    /// lane offsets. With `grid`, a car's track node and
+    /// position in it, it starts at rest beside that car.
+    pub fn new(
+        profile: &DriveProfile,
+        car_model: &str,
+        slot: usize,
+        grid: Option<(u16, [f32; 3])>,
+    ) -> Option<Self> {
         let sectors = &profile.sectors;
         if sectors.is_empty() {
             return None;
@@ -452,16 +493,19 @@ impl StandinDrive {
             .enumerate()
             .map(|(i, sector)| (sector.node, i))
             .collect();
-        let start = sectors
-            .iter()
-            .position(|sector| {
-                sector
-                    .successors
-                    .iter()
-                    .any(|next| index.contains_key(next) && *next != sector.node)
+        let beside = grid.and_then(|(node, local)| Some((*index.get(&node)?, local)));
+        let start = beside
+            .map(|(sector, _)| sector)
+            .or_else(|| {
+                sectors.iter().position(|sector| {
+                    sector
+                        .successors
+                        .iter()
+                        .any(|next| index.contains_key(next) && *next != sector.node)
+                })
             })
             .unwrap_or(0);
-        let next = choose_next(profile, &index, start, seed).unwrap_or(start);
+        let next = choose_next(profile, &index, start, &HashMap::new()).unwrap_or(start);
         let sector = &sectors[start];
         let next_center = [sectors[next].center[0], sectors[next].center[2]];
         let link = distance2([sector.center[0], sector.center[2]], next_center);
@@ -473,14 +517,24 @@ impl StandinDrive {
         let side = [-link_dir[1], link_dir[0]];
         let along = (4.0 + slot as f32 * 10.0).min((link * 0.6).max(0.0));
         let lane_fraction = if slot.is_multiple_of(2) { -0.28 } else { 0.28 };
-        let world = [
+        let mut world = [
             sector.center[0] + link_dir[0] * along + side[0] * lane_fraction * sector.half_width,
             sector.center[1],
             sector.center[2] + link_dir[1] * along + side[1] * lane_fraction * sector.half_width,
         ];
         let yaw = link_dir[0].atan2(link_dir[1]);
         let target = profile.speed_for(sector, car_model);
-        let speed = (target * 0.5).clamp(5.0, 25.0);
+        let mut speed = (target * 0.5).clamp(5.0, 25.0);
+        if let Some((_, local)) = beside {
+            // Left and right of it in turn, then further out.
+            let out = 4.0 * (slot / 2 + 1) as f32 * if slot.is_multiple_of(2) { -1.0 } else { 1.0 };
+            world = [
+                sector.origin[0] + local[0] + side[0] * out,
+                sector.origin[1] + local[1],
+                sector.origin[2] + local[2] + side[1] * out,
+            ];
+            speed = 0.0;
+        }
         Some(StandinDrive {
             profile: profile.clone(),
             index,
@@ -496,7 +550,16 @@ impl StandinDrive {
             brake: 0.0,
             lane_fraction,
             car_model: car_model.to_string(),
-            seed,
+            driven: HashMap::new(),
+            seen: 0,
+            line: HashMap::new(),
+            last_seen: None,
+            all_successors: profile
+                .sectors
+                .iter()
+                .map(|sector| sector.successors.clone())
+                .collect(),
+            in_sector: 0.0,
         })
     }
 
@@ -552,8 +615,9 @@ impl StandinDrive {
             if reached {
                 self.previous = Some(self.sector);
                 self.sector = self.next;
-                self.next = choose_next(&self.profile, &self.index, self.sector, self.seed)
+                self.next = choose_next(&self.profile, &self.index, self.sector, &self.driven)
                     .unwrap_or(self.sector);
+                self.in_sector = 0.0;
             } else {
                 break;
             }
@@ -597,6 +661,165 @@ impl StandinDrive {
         self.world[0] += forward[0] * self.speed * dt;
         self.world[2] += forward[1] * self.speed * dt;
         self.world[1] = current.center[1];
+        self.in_sector += self.speed * dt;
+        self.unstick();
+    }
+
+    /// Where the car is, which way it is going and what it steers for.
+    pub fn intent(&self) -> Intent {
+        Intent {
+            node: self.profile.sectors[self.sector].node,
+            position: self.world,
+            target: self.lookahead_target(),
+            yaw: self.yaw,
+            speed: self.speed,
+        }
+    }
+
+    /// Puts the car at rest on the route nearest `at`, facing along it.
+    /// Where players have been is preferred: the map holds closed branches.
+    pub fn place_near(&mut self, at: [f32; 3]) {
+        let mut best: Option<(bool, f32, usize, usize, [f32; 2])> = None;
+        for (from, sector) in self.profile.sectors.iter().enumerate() {
+            let a = [sector.center[0], sector.center[2]];
+            for to in sector.successors.iter().filter_map(|n| self.index.get(n)) {
+                let b = &self.profile.sectors[*to].center;
+                let along = [b[0] - a[0], b[2] - a[1]];
+                let length = along[0] * along[0] + along[1] * along[1];
+                if length <= 0.0 {
+                    continue;
+                }
+                let t = (((at[0] - a[0]) * along[0] + (at[2] - a[1]) * along[1]) / length)
+                    .clamp(0.0, 1.0);
+                let point = [a[0] + along[0] * t, a[1] + along[1] * t];
+                let apart = (point[0] - at[0]).hypot(point[1] - at[2]);
+                let unused = !self.driven.is_empty() && !self.driven.contains_key(&sector.node);
+                if best.is_none_or(|(u, d, ..)| (unused, apart) < (u, d)) {
+                    best = Some((unused, apart, from, *to, point));
+                }
+            }
+        }
+        let Some((_, _, from, to, point)) = best else {
+            return;
+        };
+        let (a, b) = (
+            self.profile.sectors[from].center,
+            self.profile.sectors[to].center,
+        );
+        self.previous = None;
+        self.sector = from;
+        self.next = to;
+        self.world = [point[0], a[1], point[1]];
+        self.yaw = (b[0] - a[0]).atan2(b[2] - a[2]);
+        self.yaw_rate = 0.0;
+        self.speed = 0.0;
+        self.in_sector = 0.0;
+    }
+
+    /// The link being driven, as its two nodes.
+    pub fn link(&self) -> (u16, u16) {
+        (
+            self.profile.sectors[self.sector].node,
+            self.profile.sectors[self.next].node,
+        )
+    }
+
+    /// Keeps the route to the links open once `fired` have been.
+    pub fn set_fired(&mut self, fired: &HashSet<crate::gates::Power>) {
+        let closed = crate::gates::closed(&self.profile.gates, fired);
+        for (sector, all) in self.profile.sectors.iter_mut().zip(&self.all_successors) {
+            let node = sector.node;
+            sector.successors = all
+                .iter()
+                .copied()
+                .filter(|&next| !closed.contains(&(node, next)))
+                .collect();
+        }
+        if closed.contains(&self.link()) {
+            self.next = choose_next(&self.profile, &self.index, self.sector, &self.driven)
+                .unwrap_or(self.sector);
+        }
+    }
+
+    /// A player is on `node`. Where the road forks, the car follows them:
+    /// the map holds branches that are closed until a route change.
+    pub fn saw_player(&mut self, node: u16, local: [f32; 3]) {
+        self.seen += 1;
+        self.driven.insert(node, self.seen);
+        // The car steers where the player drove: round whatever a power
+        // play has since put on the road.
+        let Some(&at) = self.index.get(&node) else {
+            return;
+        };
+        if self.last_seen.replace(node) != Some(node) {
+            // A new pass replaces the last lap's: the road may have changed.
+            if let Some((_, apart)) = self.line.get_mut(&at) {
+                *apart = f32::INFINITY;
+            }
+        }
+        let sector = &mut self.profile.sectors[at];
+        let mapped = self
+            .line
+            .get(&at)
+            .map_or(sector.center, |(mapped, _)| *mapped);
+        let player = [sector.origin[0] + local[0], sector.origin[2] + local[2]];
+        let apart = (player[0] - mapped[0]).hypot(player[1] - mapped[2]);
+        if self.line.get(&at).is_none_or(|(_, best)| apart < *best) {
+            self.line.insert(at, (mapped, apart));
+            sector.center = [player[0], mapped[1], player[1]];
+            // No lane beside it: that is the line.
+            sector.half_width = sector.half_width.min(1.0);
+        }
+    }
+
+    /// Moves the car `metres` on along its route.
+    pub fn skip(&mut self, metres: f32) {
+        let mut left = metres;
+        for _ in 0..16 {
+            let next = self.profile.sectors[self.next].center;
+            let ahead = [next[0] - self.world[0], next[2] - self.world[2]];
+            let length = ahead[0].hypot(ahead[1]);
+            if length > left {
+                self.world[0] += ahead[0] * left / length;
+                self.world[2] += ahead[1] * left / length;
+                self.yaw = ahead[0].atan2(ahead[1]);
+                break;
+            }
+            if self.next == self.sector {
+                break;
+            }
+            left -= length;
+            self.world = next;
+            self.previous = Some(self.sector);
+            self.sector = self.next;
+            self.next = choose_next(&self.profile, &self.index, self.sector, &self.driven)
+                .unwrap_or(self.sector);
+        }
+        self.in_sector = 0.0;
+    }
+
+    /// A car that overshot a node can circle it for good, never satisfying
+    /// the crossing test. Once it has driven far more than the link is long,
+    /// put it on the next node.
+    fn unstick(&mut self) {
+        let current = &self.profile.sectors[self.sector];
+        let next = &self.profile.sectors[self.next];
+        let segment = [
+            next.center[0] - current.center[0],
+            next.center[2] - current.center[2],
+        ];
+        let length = segment[0].hypot(segment[1]);
+        if self.next == self.sector || self.in_sector <= length * 2.0 + 60.0 {
+            return;
+        }
+        self.world = next.center;
+        self.yaw = segment[0].atan2(segment[1]);
+        self.yaw_rate = 0.0;
+        self.previous = Some(self.sector);
+        self.sector = self.next;
+        self.next = choose_next(&self.profile, &self.index, self.sector, &self.driven)
+            .unwrap_or(self.sector);
+        self.in_sector = 0.0;
     }
 
     /// Up to eight sectors ahead along the deterministic route, starting with
@@ -609,7 +832,7 @@ impl StandinDrive {
         path.push(self.next);
         for _ in 0..6 {
             let last = *path.last().expect("path");
-            let next = choose_next(&self.profile, &self.index, last, self.seed).unwrap_or(last);
+            let next = choose_next(&self.profile, &self.index, last, &self.driven).unwrap_or(last);
             if next == last || path.contains(&next) {
                 break;
             }
@@ -717,7 +940,7 @@ impl StandinDrive {
             }
             remaining -= available;
             from = to;
-            to = choose_next(&self.profile, &self.index, from, self.seed).unwrap_or(from);
+            to = choose_next(&self.profile, &self.index, from, &self.driven).unwrap_or(from);
         }
         let b = &self.profile.sectors[to];
         [b.center[0], b.center[2]]
@@ -739,8 +962,20 @@ impl StandinDrive {
         for (index, value) in velocity.into_iter().chain(angular).enumerate() {
             motion |= u64::from(tiny_bits(value)) << (10 * index);
         }
-        let accelerate = (self.accel.clamp(0.0, 1.0) * 3.0).round() as u64;
-        let brake = (self.brake.clamp(0.0, 1.0) * 3.0).round() as u64;
+        // A game runs our car on from these pedals between updates. Sent
+        // only while the model gains speed, a held speed coasted and the car
+        // was left behind; full at every speed, it ran past the bends. So a
+        // held speed asks for throttle in proportion to it.
+        let braking = self.brake >= 1.0;
+        let held = (self.speed / TOP_SPEED * 3.0).round().clamp(1.0, 3.0) as u64;
+        let accelerate: u64 = if braking {
+            0
+        } else if self.accel >= 1.0 {
+            3
+        } else {
+            held
+        };
+        let brake: u64 = if braking { 3 } else { 0 };
         motion |= (accelerate & 3) << 60;
         motion |= (brake & 3) << 62;
 
@@ -783,7 +1018,7 @@ fn choose_next(
     profile: &DriveProfile,
     index: &HashMap<u16, usize>,
     sector: usize,
-    seed: u32,
+    driven: &HashMap<u16, u32>,
 ) -> Option<usize> {
     let current = profile.sectors.get(sector)?;
     let valid: Vec<usize> = current
@@ -821,7 +1056,13 @@ fn choose_next(
         }
         return Some(sector);
     }
-    Some(valid[(seed as usize) % valid.len()])
+    // The branch a player took last; else the most recorded, listed first.
+    valid
+        .iter()
+        .filter_map(|&next| Some((driven.get(&profile.sectors[next].node)?, next)))
+        .max()
+        .map(|(_, next)| next)
+        .or_else(|| valid.first().copied())
 }
 
 fn wrap_angle(angle: f32) -> f32 {
@@ -852,6 +1093,19 @@ pub(crate) fn half_bits(value: f32) -> u16 {
         return sign;
     }
     sign | ((exponent as u16) << 10) | (((bits & 0x7F_FFFF) >> 13) as u16)
+}
+
+/// The value of a half float, as `half_bits` writes it (subnormals are zero).
+pub(crate) fn half_value(half: u16) -> f32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let exponent = u32::from(half >> 10) & 31;
+    let mantissa = u32::from(half & 0x3FF) << 13;
+    let bits = match exponent {
+        0 => 0,
+        31 => 0x7F80_0000 | mantissa,
+        _ => ((exponent + 112) << 23) | mantissa,
+    };
+    f32::from_bits(sign | bits)
 }
 
 /// The game's 10-bit car motion float (sign, 4-bit exponent bias 7, 5-bit
@@ -1028,7 +1282,7 @@ mod tests {
             replay_with_speed("Musclecar_01", 22.0),
         ];
         let profile = build_profile(4, &map, &replays);
-        let mut drive = StandinDrive::new(&profile, "Supercar_01", 0, 1024).unwrap();
+        let mut drive = StandinDrive::new(&profile, "Supercar_01", 0, None).unwrap();
         let mut nodes = std::collections::HashSet::new();
         nodes.insert(drive.sector_node());
         let mut previous = drive.state(0);
@@ -1105,6 +1359,7 @@ mod tests {
             models: BTreeMap::new(),
         };
         let profile = DriveProfile {
+            gates: Vec::new(),
             version: PROFILE_VERSION,
             track: 3,
             matches: 1,
@@ -1114,7 +1369,7 @@ mod tests {
                 sector(3, 100.0, vec![]),
             ],
         };
-        let mut drive = StandinDrive::new(&profile, "Musclecar_01", 0, 1024).unwrap();
+        let mut drive = StandinDrive::new(&profile, "Musclecar_01", 0, None).unwrap();
         drive.speed = 45.0;
         let mut nodes = std::collections::HashSet::new();
         nodes.insert(drive.sector_node());
@@ -1129,6 +1384,7 @@ mod tests {
     #[test]
     fn a_dead_end_node_continues_to_the_nearest_node_ahead() {
         let profile = DriveProfile {
+            gates: Vec::new(),
             version: PROFILE_VERSION,
             track: 9,
             matches: 1,
@@ -1171,8 +1427,9 @@ mod tests {
             .enumerate()
             .map(|(i, sector)| (sector.node, i))
             .collect();
-        assert_eq!(choose_next(&profile, &index, 1, 0), Some(2));
-        assert_ne!(choose_next(&profile, &index, 0, 0), Some(0));
+        let nobody = HashMap::new();
+        assert_eq!(choose_next(&profile, &index, 1, &nobody), Some(2));
+        assert_ne!(choose_next(&profile, &index, 0, &nobody), Some(0));
     }
 
     #[test]
@@ -1185,8 +1442,8 @@ mod tests {
             replay_with_speed("Musclecar_01", 20.0),
         ];
         let profile = build_profile(4, &map, &replays);
-        let mut fast = StandinDrive::new(&profile, "Supercar_01", 0, 1).unwrap();
-        let mut slow = StandinDrive::new(&profile, "Musclecar_01", 0, 1).unwrap();
+        let mut fast = StandinDrive::new(&profile, "Supercar_01", 0, None).unwrap();
+        let mut slow = StandinDrive::new(&profile, "Musclecar_01", 0, None).unwrap();
         for _ in 0..300 {
             fast.advance(0.05);
             slow.advance(0.05);

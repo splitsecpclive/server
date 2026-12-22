@@ -1003,6 +1003,16 @@ race at load as before, and with `SPLITSECPC_STANDIN_AI=1` both logged
 `racing in AI mode`, stayed at peer state 9, followed the host's own car
 updates and sent their own car updates for the running race.
 
+**Blocks are per class** (2026-12-22, retail host, two stand-ins), which replaces the
+single majority block above for objects whose class the host holds nothing of. The
+IDGenerator's handle index is the class it serves, and the RESPONSE holds the granted range
+start at offset 7 (offset 11 is the generator's new start). The host already held block 0 of
+classes 3, 5, 19, 22, 25, 26 and 28, so the first joiner got block 1 of those, but block 0 of
+the others, cars (29) and game modes (33) included; the second got 2 and 1. The host then
+took block 2 for its own car (`0x07400201`) and game mode (`0x08400201`). A stand-in using
+the majority block for them created the host's own handles, which is also what put one
+stand-in on the results screen; numbered correctly, neither is listed. The stand-in now numbers each class from its own grant.
+
 Still not known (needs the library code): how AI updaters split across
 three or more stations (rotation `0x879190`). A stand-in only has to
 accept the migrations the host sends it (`0x08` answers, counter = the

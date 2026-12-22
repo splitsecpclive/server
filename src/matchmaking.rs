@@ -723,6 +723,54 @@ impl Matchmaking {
     /// (when no real public lobby of that mode exists) and hands a ready one
     /// over to its guest, retiring the fake host and warming the guest's own
     /// lobby with fresh stand-ins once it appears.
+    /// A seat warmer that stays as host has a stand-in in its lobby before
+    /// anyone joins, so that a real guest is the third player and the game
+    /// starts its countdown.
+    fn seat_standin(&mut self, mode: u8) {
+        let Some(seat) = self.seat_warmers.get(&mode).copied() else {
+            return;
+        };
+        let alone = self
+            .gatherings
+            .get(&seat.gathering)
+            .is_some_and(|lobby| lobby.participants == [seat.pid]);
+        if !alone || !self.standin_peer || self.race_tunnel.is_none() {
+            return;
+        }
+        let seat_pids: Vec<u32> = self.seat_warmers.values().map(|seat| seat.pid).collect();
+        let free = self
+            .standins
+            .iter()
+            .find(|standin| {
+                !seat_pids.contains(&standin.pid)
+                    && !self
+                        .gatherings
+                        .values()
+                        .any(|lobby| lobby.participants.contains(&standin.pid))
+            })
+            .cloned();
+        let Some(standin) = free.or_else(|| self.alloc_standin()) else {
+            return;
+        };
+        if let Some(lobby) = self.gatherings.get_mut(&seat.gathering) {
+            lobby.participants.push(standin.pid);
+        }
+        if let Some(urls) = self.stations.get(&seat.pid).cloned() {
+            self.stations.insert(standin.pid, urls);
+        }
+        self.names.insert(standin.pid, standin.name.clone());
+        if let Some(tunnel) = &mut self.race_tunnel {
+            tunnel.forget_standin(standin.pid);
+            tunnel.set_standin_peers(&[standin.pid, seat.pid]);
+        }
+        log_info!(
+            "Lobby {}: added the stand-in {} (PID {}) beside its seat warmer",
+            seat.gathering,
+            standin.name,
+            standin.pid
+        );
+    }
+
     pub fn tick_seat_warmer(&mut self) {
         let now = Instant::now();
         self.seat_warmer_rejoin
@@ -742,6 +790,9 @@ impl Matchmaking {
                 .seat_warmers
                 .get(&mode)
                 .is_some_and(|seat| self.gatherings.contains_key(&seat.gathering));
+            if crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST") {
+                self.seat_standin(mode);
+            }
             if active
                 || self.seat_warmer_rejoin.contains_key(&mode)
                 || self.has_real_public_lobby(mode)
@@ -1172,23 +1223,52 @@ impl Matchmaking {
     /// Tells the peering manager a real player is signed in. A player
     /// who is not (a guest, a synthetic one, one with a patched game) has
     /// no shadows.
-    fn peer_present(&self, pid: u32) {
-        let Some(peering) = &self.peering else {
+    fn peer_present(&mut self, pid: u32) {
+        let Some(peering) = self.peering.as_ref().map(|peering| peering.intents.clone()) else {
             return;
         };
         if is_peer_pid(pid) || self.is_standin(pid) || self.tunnelled.contains_key(&pid) {
             return;
         }
-        let (Some(name), Some(urls)) = (self.names.get(&pid), self.stations.get(&pid)) else {
+        let Some(name) = self.names.get(&pid).cloned() else {
             return;
         };
-        let _ = peering
-            .intents
-            .send(peer::Intent::Present(peer::LocalPlayer {
-                pid,
-                name: name.clone(),
-                urls: urls.clone(),
-            }));
+        let Some(urls) = self.peer_urls(pid) else {
+            return;
+        };
+        let _ = peering.send(peer::Intent::Present(peer::LocalPlayer {
+            pid,
+            name,
+            urls,
+            standin: false,
+        }));
+    }
+
+    /// The addresses a player's shadow registers on the peers: their shared
+    /// tunnel port, so that all their traffic with a peer's players passes
+    /// through us. Without a tunnel (no peering in production) their own.
+    fn peer_urls(&mut self, pid: u32) -> Option<Vec<String>> {
+        let own = self.stations.get(&pid)?;
+        match &mut self.race_tunnel {
+            None => Some(own.clone()),
+            Some(tunnel) => match tunnel.peer_entry(pid) {
+                Ok(url) => Some(vec![url]),
+                Err(error) => {
+                    log_warn!("Peering: no tunnel port for PID {pid}: {error}");
+                    None
+                }
+            },
+        }
+    }
+
+    /// The peer's player whose station URLs name the address in `url`.
+    fn peer_player_at(&self, url: &str) -> Option<u32> {
+        let wanted = endpoint(url)?;
+        self.stations
+            .iter()
+            .filter(|(&pid, _)| is_peer_pid(pid))
+            .find(|(_, urls)| urls.iter().filter_map(|u| endpoint(u)).any(|e| e == wanted))
+            .map(|(&pid, _)| pid)
     }
 
     /// Probes the peers asked of our players' games, to be made now.
@@ -1196,10 +1276,12 @@ impl Matchmaking {
         std::mem::take(&mut self.probes)
     }
 
-    /// A participant as the manager needs them: a stand-in stands where its
-    /// lobby's host does, as it does for the games. In a peer's lobby, a
-    /// stand-in gets its own tunnel station URL, which its shadow registers
-    /// on the peer so that the peer's game can reach the station.
+    /// A participant as the manager needs them. A stand-in's shadow registers
+    /// a tunnel station URL on the peer, so that the peer's games reach the
+    /// station itself: the port to the host in a peer's lobby, and its
+    /// shared port in one of ours, whose peer guests are not known yet. The
+    /// URL carries no `PID=`: the shadow has another PID on the peer, which
+    /// the peer adds.
     fn local_player(&mut self, pid: u32, lobby: &Gathering) -> Option<peer::LocalPlayer> {
         if is_peer_pid(pid) || self.tunnelled.contains_key(&pid) {
             return None;
@@ -1222,13 +1304,17 @@ impl Matchmaking {
                 let host_urls = self.stations.get(&host)?.clone();
                 let tunnel = self.race_tunnel.as_mut()?;
                 tunnel.add_peer_player(host, &host_urls);
-                let url = tunnel.peer_station(host, pid).ok()?;
-                vec![tag_url(&url, pid)]
+                vec![tunnel.peer_station(host, pid).ok()?]
             }
-            Some(_) => self.stations.get(&lobby.host)?.clone(),
-            None => self.stations.get(&pid)?.clone(),
+            Some(_) => vec![self.race_tunnel.as_mut()?.peer_entry(pid).ok()?],
+            None => self.peer_urls(pid)?,
         };
-        (!urls.is_empty()).then_some(peer::LocalPlayer { pid, name, urls })
+        (!urls.is_empty()).then_some(peer::LocalPlayer {
+            pid,
+            name,
+            urls,
+            standin: standin.is_some(),
+        })
     }
 
     /// Sends the manager the lobbies to show on the peers and our players in
@@ -1294,7 +1380,24 @@ impl Matchmaking {
                 peer::Event::Guests { gid, peer, guests } => {
                     self.sync_remote_participants(gid, peer, &guests)
                 }
-                peer::Event::Probe { pid, url } => self.probes.push((pid, url)),
+                peer::Event::ShadowId {
+                    local,
+                    peer,
+                    remote,
+                } => {
+                    if let Some(tunnel) = &mut self.race_tunnel {
+                        tunnel.set_peer_id(local, peer, remote);
+                    }
+                }
+                peer::Event::Probe { pid, url } => {
+                    // A peer's player is only ever reached through the
+                    // tunnel.
+                    let url = self
+                        .peer_player_at(&url)
+                        .and_then(|other| self.stations_for(pid, other)?.into_iter().next())
+                        .unwrap_or(url);
+                    self.probes.push((pid, url));
+                }
             }
         }
         // Peer-hosted public lobbies top up with our stand-ins the same way
@@ -1397,6 +1500,9 @@ impl Matchmaking {
         for participant in remote {
             self.stations
                 .insert(participant.pid, participant.urls.clone());
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.add_peer_player(participant.pid, &participant.urls);
+            }
         }
         for &pid in &came {
             for &to in &hear {
@@ -1449,27 +1555,13 @@ impl Matchmaking {
     /// was the tunnel path's assumption, wrong for multi-target calls).
     pub fn probe(&mut self, pid: u32, targets: &[String]) -> Option<Vec<(u32, String)>> {
         // Stations of a peer's players are probed by their own server: the
-        // request goes there through the player's shadow.
-        if let Some(peering) = &self.peering {
-            let remote: Vec<String> = targets
-                .iter()
-                .filter(|url| {
-                    endpoint(url).is_some_and(|wanted| {
-                        self.stations.iter().any(|(&other, urls)| {
-                            is_peer_pid(other)
-                                && urls.iter().filter_map(|u| endpoint(u)).any(|e| e == wanted)
-                        })
-                    })
-                })
-                .cloned()
-                .collect();
-            if !remote.is_empty() {
-                let _ = peering.intents.send(peer::Intent::Probe {
-                    pid,
-                    targets: remote,
-                });
-            }
-        }
+        // request goes there through the player's shadow, naming their own
+        // addresses, not our tunnel's.
+        let mut remote: Vec<String> = targets
+            .iter()
+            .filter(|url| self.peer_player_at(url).is_some())
+            .cloned()
+            .collect();
         let mut pairs: Vec<(u32, String)> = Vec::new();
         if let Some(tunnel) = self.race_tunnel.as_ref() {
             // The targets are our ports, one per (target, caller) pair, so
@@ -1489,6 +1581,10 @@ impl Matchmaking {
                 let Some(target) = self.race_tunnel.as_mut()?.target(pid, port) else {
                     continue;
                 };
+                if is_peer_pid(target) {
+                    remote.extend(self.stations.get(&target).into_iter().flatten().cloned());
+                    continue;
+                }
                 if pairs.iter().any(|&(other, _)| other == target) {
                     continue;
                 }
@@ -1521,6 +1617,14 @@ impl Matchmaking {
                 }
             }
         }
+        if let Some(peering) = &self.peering {
+            if !remote.is_empty() {
+                let _ = peering.intents.send(peer::Intent::Probe {
+                    pid,
+                    targets: remote,
+                });
+            }
+        }
         Some(pairs)
     }
 
@@ -1546,8 +1650,9 @@ impl Matchmaking {
             target
         };
         let direct = self.stations_of(station)?;
-        let ours =
-            viewer != station && !self.tunnelled.contains_key(&station) && !is_peer_pid(station);
+        let ours = viewer != station
+            && !self.tunnelled.contains_key(&station)
+            && !(is_peer_pid(station) && is_peer_pid(viewer));
         let Some(tunnel) = self.race_tunnel.as_mut().filter(|_| ours) else {
             return Some(
                 direct
@@ -1779,7 +1884,9 @@ impl Matchmaking {
             }
         }
         if let Some(owner) = self.gatherings.get(&id).map(|gathering| gathering.owner) {
-            if !self.is_seat_warmer(owner) {
+            if !self.is_seat_warmer(owner)
+                || crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST")
+            {
                 // Take the stand-ins out while the gathering still lists
                 // them: dropping it first left their stations, names and
                 // sessions behind.
@@ -1893,12 +2000,24 @@ impl Matchmaking {
         if !self.same_pool(pid, owner) {
             return Err(ERROR_ACCESS_DENIED);
         }
+        // A seat-warmer lobby still listing this player (their game never
+        // said it left): take them out first, so they join afresh and are
+        // introduced to the stations again.
+        if self.is_seat_warmer(owner)
+            && pid != owner
+            && self
+                .gatherings
+                .get(&id)
+                .is_some_and(|gathering| gathering.participants.contains(&pid))
+        {
+            self.leave(pid, id);
+        }
         if self.is_seat_warmer(owner)
             && self.gatherings.get(&id).is_some_and(|gathering| {
                 gathering
                     .participants
                     .iter()
-                    .any(|&participant| participant != owner)
+                    .any(|&participant| participant != owner && !self.is_standin(participant))
             })
         {
             // A seat-warmer pre-hosted lobby holds one real guest; it will
@@ -1955,13 +2074,32 @@ impl Matchmaking {
             && players >= 2
             && !self.is_standin(pid)
             && !is_peer_gid(id)
-            && !self.is_seat_warmer(owner)
+            // A seat warmer only hands its lobby over, unless it stays as
+            // host (`fakestation/host_race.rs`): record that race too.
+            && (!self.is_seat_warmer(owner)
+                || crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST"))
         {
             log_info!("Match history: lobby {id} was never launched; starting its match on a join");
             self.start_lobby_match(id);
         }
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
+        }
+        if self.is_seat_warmer(owner) && !self.is_standin(pid) {
+            // Tell the fake host how its guest reaches the stand-in there.
+            let standins: Vec<u32> = self.gatherings.get(&id).map_or_else(Vec::new, |lobby| {
+                lobby
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|&other| other != owner && self.is_standin(other))
+                    .collect()
+            });
+            if let Some(tunnel) = &mut self.race_tunnel {
+                for standin in standins {
+                    tunnel.host_standin(owner, standin, pid);
+                }
+            }
         }
         self.joining = Some(pid);
         self.refresh_standin(id);
@@ -1978,11 +2116,20 @@ impl Matchmaking {
         gathering.participants.retain(|&p| p != pid);
         let left = gathering.participants.len() != before;
         let owner = gathering.owner;
+        let still_here = gathering.participants.clone();
         if left && owner != pid {
             self.notify(owner, pid, NOTIFY_LEAVE, [id, pid], "");
         }
         if left {
-            if self.is_seat_warmer(owner) {
+            if self.is_seat_warmer(owner)
+                && crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST")
+            {
+                // The host and its stand-in stay paired; both forget the
+                // guest, or the stand-in follows it into its next lobby.
+                if let Some(tunnel) = &mut self.race_tunnel {
+                    tunnel.host_guest_left(&still_here, pid);
+                }
+            } else if self.is_seat_warmer(owner) {
                 // The guest left the pre-hosted lobby before the handoff: drop
                 // the host's peer session state so the next guest starts fresh.
                 if let Some(tunnel) = &mut self.race_tunnel {
@@ -3835,6 +3982,113 @@ mod tests {
         lobby.allowed_peer_lobbies.insert(gid);
         lobby.refresh_standin(gid);
         assert_eq!(lobby.gatherings[&gid].participants, [host, 1024]);
+    }
+
+    #[test]
+    fn a_standins_shadow_registers_its_own_tunnel_port_without_a_pid() {
+        use std::net::Ipv4Addr;
+        let mut tunnel = crate::racetunnel::RaceTunnel::new(Ipv4Addr::LOCALHOST, 41700);
+        tunnel.enable_fake_station(1024, "ARMSTRONG");
+        let mut lobby = Matchmaking {
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Matchmaking::default()
+        };
+        lobby.set_standin_peers(&[(1024, "ARMSTRONG".into())]);
+        let host_url = "prudp:/address=10.0.0.1;port=1".to_string();
+        let remote = crate::peer::PEER_PID_BASE + 7;
+        lobby.register_stations(1000, vec![host_url.clone()]);
+        lobby.register_stations(remote, vec![host_url.clone()]);
+
+        // Our lobby mirrored to a peer, and a peer's own lobby.
+        for (gid, host) in [(1, 1000), (crate::peer::synthetic_gid(0, 5), remote)] {
+            let mut gathering = gathering(gid, 0, 1, &[host, 1024]);
+            gathering.host = host;
+            let player = lobby.local_player(1024, &gathering).unwrap();
+            assert!(player.standin);
+            let [url] = &player.urls[..] else {
+                panic!("one address: {:?}", player.urls);
+            };
+            assert!(
+                url.starts_with("prudp:/address=127.0.0.1;port=417"),
+                "{url}"
+            );
+            assert!(!url.contains("PID="), "{url}");
+        }
+    }
+
+    #[test]
+    fn our_games_and_a_peers_are_only_given_each_other_through_the_tunnel() {
+        use std::net::Ipv4Addr;
+        let tunnel = crate::racetunnel::RaceTunnel::new(Ipv4Addr::LOCALHOST, 41900);
+        let (events, events_in) = std::sync::mpsc::channel();
+        let (intents, intents_in) = std::sync::mpsc::channel();
+        let mut lobby = Matchmaking {
+            race_tunnel: Some(Box::new(tunnel)),
+            ..Matchmaking::default()
+        };
+        lobby.set_peering(crate::peer::Handle {
+            intents,
+            events: events_in,
+            stats: Default::default(),
+        });
+        let remote = crate::peer::PEER_PID_BASE + 3;
+        let remote_url = "prudp:/address=10.9.9.9;port=9103;sid=15".to_string();
+        lobby.set_name(1000, "Ann".into());
+        lobby.register_stations(1000, vec!["prudp:/address=10.0.0.1;port=9103".into()]);
+        lobby.signed_in_from(1000, "127.0.0.1:5000".parse().unwrap());
+
+        // The peers are told our player is at the tunnel.
+        let Ok(crate::peer::Intent::Present(player)) = intents_in.try_recv() else {
+            panic!("no shadow asked for");
+        };
+        let [entry] = &player.urls[..] else {
+            panic!("one address: {:?}", player.urls);
+        };
+        assert!(
+            entry.starts_with("prudp:/address=127.0.0.1;port=419"),
+            "{entry}"
+        );
+
+        // And our player is told a peer's is there too.
+        let gid = crate::peer::synthetic_gid(0, 5);
+        let mut hosted = gathering(gid, 0, 1, &[1000]);
+        hosted.owner = remote;
+        hosted.host = remote;
+        lobby.gatherings.insert(gid, hosted);
+        lobby.sync_remote_participants(
+            gid,
+            0,
+            &[crate::peer::RemoteParticipant {
+                pid: remote,
+                urls: vec![remote_url.clone()],
+            }],
+        );
+        let given = lobby.stations_for(1000, remote).unwrap().remove(0);
+        assert!(
+            given.starts_with("prudp:/address=127.0.0.1;port=419"),
+            "{given}"
+        );
+
+        // A probe asked of their player goes to their own address there.
+        let asked = lobby.probe(1000, std::slice::from_ref(&given)).unwrap();
+        assert!(asked.is_empty(), "{asked:?}");
+        let targets = std::iter::from_fn(|| intents_in.try_recv().ok())
+            .find_map(|intent| match intent {
+                crate::peer::Intent::Probe { targets, .. } => Some(targets),
+                _ => None,
+            })
+            .expect("passed to the peer");
+        assert_eq!(targets, std::slice::from_ref(&remote_url));
+
+        // And theirs of our player names the tunnel port.
+        events
+            .send(crate::peer::Event::Probe {
+                pid: 1000,
+                url: remote_url,
+            })
+            .unwrap();
+        lobby.apply_peer_events();
+        assert_eq!(lobby.take_probes(), [(1000, given)]);
     }
 
     #[test]

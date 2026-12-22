@@ -45,7 +45,6 @@ pub(crate) const CLASS_PLAYER_UPDATER: u32 = 29;
 /// `cATVNetDOPhysicsObjectUpdater`: one in a race.
 pub(crate) const CLASS_PHYSICS_OBJECT_UPDATER: u32 = 30;
 /// `cATVNetDONemesisTruckUpdater`: trucks, eight in a race.
-#[allow(dead_code)]
 pub(crate) const CLASS_NEMESIS_TRUCK_UPDATER: u32 = 31;
 /// `cATVNetDOGameModeUpdater`: game-mode data, one per car.
 pub(crate) const CLASS_GAME_MODE_UPDATER: u32 = 33;

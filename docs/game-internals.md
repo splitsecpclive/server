@@ -167,6 +167,23 @@ setup dataset `mTrack`, `mGameModeIndex`, `mAIDifficulty`,
 `mNumPlayers`, `mEventStartTime`, `mTotalSlots`, `mInviteSlots`. The wire
 layouts that follow from the captures are in `race-protocol.md`.
 
+## When the host creates and hands out AI cars
+
+**Read** (2026-12-22, Steam build, static only; not tried live).
+`0x881090(state)` changes the room state and runs that state's work:
+entering state 5 calls `Host_PopulateSlots` (`0x87B1A0`), entering state 6
+`HostMigrateAIUpdatersLoadBalanced` (`0x87A4D0`). Neither has another
+caller. The per-state tick `0x881DB0` (jump table `0x881EA0`) goes from
+state 2 straight to 5, and state 5 waits for the peers to load. So AI slots
+are filled during race setup only: no path was found that gives a car to
+the AI mid-race. A slot that is empty when state 5 is entered should get a
+host-owned AI car (**assumed**).
+
+A stand-in cannot use this in a public lobby by leaving early: the state-1
+tick (`0x881750`, the countdown) returns the room to the lobby as soon as the
+human count (`0x873540`) drops below `0x871680` (3 in a public race), and the
+slots are filled right after state 2, with no gap to leave in.
+
 ## A public lobby from the first join to race start
 
 The wire layouts are in `race-protocol.md` ("What a stand-in station must
@@ -846,6 +863,60 @@ the slot as AI (see the `mStartedAsHumanPlayer` latch in
 path is not taken online, so elite names there would be cosmetic
 publishing, not a pick the host would make.
 
+## AI decisions (SSAI)
+
+**Read** (2026-12-22, Steam build). How an AI car decides what to do, as far as it was
+looked at; the steering and line following are not traced yet. Meant for making the
+stand-ins drive and fight better.
+
+**Reading the code.** Much of `.text` is SecuROM-encrypted in `SplitSecond.exe`, including
+the SSAI functions near `0x51xxxx`-`0x52xxxx`, but it is plain in the running game. On
+Linux `/proc/<pid>/mem` of the Proton process, from `0x401000` for `0x799F91` bytes, gives a
+dump that `objdump -D -b binary -m i386 --adjust-vma=0x401000` reads; with
+`kernel.yama.ptrace_scope=1` that needs `sudo`. Class names and vtables come from the RTTI
+in the executable.
+
+**Classes.** A manager and actors (`AIBase::cAIManager`, `cAIActor`), shared data
+(`cBlackboard`, `cBlackboardManager`, `SSAI::cPlayerBlackboard`), contexts (player, the
+Nemesis trucks and demolition boss, tutorial drones, powerplays), a route planner, a track
+navigator, and `cAction` subclasses, each of which returns its name from a virtual
+function (`0x51F3F0` returns "Follow Close Racing Line"):
+
+| Kind | Actions (`SSAI::c...Action` or line follower) |
+|---|---|
+| Driving | `cFollowRacingLine`, `cFollowCloseRacingLine`, `cDroneFollowRacingLane`, `cDrift`, `cHoldFormation` |
+| Fighting | `cBlockVehicle`, `cNemesisBlockVehicle`, `cTriggerPowerplay`, `cTriggerNemesis`, `cGainPowerBar` |
+| Recovery | `cTurnAround`, `cRespawn` |
+
+The base class's reset (`0xABD9D0`) clears a float at `+0x8` and a byte at `+0xC`, and
+`0xABD9E0` sets the byte: probably a score and an active flag, with actions chosen by score
+(not verified).
+
+**Gaining power** (`cGainPowerBarAction`, `0x52C000`). The AI's power does not come from the
+player's rules. Its bar is the float at output `+0xC`, capped at 100. Blackboard `+0x10F1`
+set: the bar is set to the float at `+0x10BC`. Otherwise up to three gains add up, each
+`dt` (blackboard `+0x10C0`) x rate x the multiplier at `+0x28` of the object `0x511410`
+returns (presumably per driver):
+
+| Function | Condition (blackboard) | Rate per second (tuning) |
+|---|---|---|
+| `0x52BEF0` | byte `+0x10F0` set | 14 (`+0x14`) |
+| `0x52BE60` | float `+0x10D4` >= 0.5 (`+0x18`) | 10 (`+0x1C`) |
+| `0x52BF70` | float `+0x10CC` >= 0.6 (`+0x20`) x float `+0x10D0` | 1 (`+0x24`) |
+
+The tuning block is the object at `[0xD6ACD8]` (built by `0x434710`); the values were read
+from the running game in an online race. What the three conditions stand for is not known.
+
+**Triggering powerplays** (`cTriggerPowerplayAction`, `0x52CE20`). `0x52CBC0` gathers the
+candidates (0xFC bytes each: cost float `+0xA4`, id `+0xA8`, button u16 `+0xAC`, flags
+`+0xB0`). `0x52C390` scores each from 0 to 1: a blend of two values from `0x51AE40` by a
+factor clamped to 0-1 (from `0x51A0F0`, not identified; a place where difficulty or rubber
+banding could act). The first candidate whose score is at least a draw from `0x576540`
+(apparently random in 0-1) is taken. `0x52C590` gives the reaction delay (flag 4 or 8 takes
+a fixed value from the owner object, `+0x50` or `+0x4C`), which counts down by `dt` in the
+action (`+0x10`). Then the button goes to output `+0x4` and the cost comes off output
+`+0xC`.
+
 ## Who drives a car: input streams and the control-mode byte
 
 **Read** (2026-12-13, retail build; all addresses below are past the
@@ -1128,6 +1199,140 @@ another app while alt-tabbed away) and masked out of the own-input
 watch; `boot_to_menu` ignores key presses while the movies still run
 (they cannot succeed, and handing off then left the title screen waiting
 forever) and hands off normally once the play list is over.
+
+## A public race's setup, seen from the host's messages
+
+Read from recordings of real races through the race tunnel, from a game hosting
+its own lobby against a local server, from the game's code, and from trying to
+host one from the server (2026-12-22). "Verified" means seen on the wire or with
+the game; the rest is marked.
+
+### Room state (class 27, 97 bytes)
+
+| Bytes | Lobby | Race |
+|---|---|---|
+| 0..4 | a stamp, **never zero** (a game hosting uses its clock at creation) | the same until the start, then a new one (the AI seed) |
+| 8..40 | zero | the cars' slot handles |
+| 40..72 | zero | the 8 truck handles |
+| 72..76 | `0xDEADBEEF` or other junk | the number of cars |
+| 76..80 | zero | `01 xx 80 07`; `xx` varied 0-4 in public races (meaning not known) |
+| 80..88 | 0, then when the countdown ends, on the session clock | 0 from state 6 |
+| 88 | **the room's state** (below) | |
+| 89..97 | the session clock when the state was set | |
+
+A public race recorded with two real players lists the slots in station order:
+host, second station, third. A game hosting keeps the session clock as
+milliseconds since it created the lobby.
+
+### Room state values
+
+Byte 88 is a state, not a change counter. Taking it for one was why a server
+hosted countdown read as already over: each station got the next number.
+
+| State | When a hosting game sends it | What the lobby shows |
+|---|---|---|
+| 1 | in the lobby; with the event time 30 s ahead once enough players are in | seconds to the event time, plus 5 |
+| 2 | at the event time: car and map lock | its own 5 s, from the state's time |
+| 3 | 5 s later, as setup starts | |
+| 5 | about 30 ms later, naming the cars | |
+| 6 | about 0.1 s later, event time 0 | |
+| 7 | at the start, with the new stamp | "game in progress" in a lobby (assumed) |
+| 8, 9 | around the results, then 1 again | |
+
+4 was not seen.
+
+In the code (Steam build): the lobby shows the number through
+`_root.SetCountdown` (call at 0x4759C4). It is `0x8702A0()` plus 5 when
+`0x873E80` allows it (state 1 and enough players), else `0x870E60` (state 2,
+the lock). `0x881430` returns the seconds to the event time, and 999 when that
+time is 0, so **`1004` on screen means state 1 with no start time**. The room
+state object's vtable is 0xC2F434: stamp +0x58, slots +0x60, trucks +0x80,
+[72..76] +0xA0, [76..80] +0xA4, event time +0xA8, state +0xB0, the state's
+time +0xB8.
+
+### The host's state machine (read from the code)
+
+`0x881090` sets the room state (host only); `0x881DB0` runs the current state's
+tick each frame (table at `0x881EA0`). "All" and "any" are over the peers'
+own states (class 28): `0x880810`, `0x880A70`. Minimum players (`0x871680`): 3
+in a public lobby, else 2 or 1.
+
+| Room state | Tick | Leaves when |
+|---|---|---|
+| 1 lobby | `0x881B90`, countdown `0x8815A0` | enough players: event time = now + 30000 (`0xD43A78`); too few again: event time 0. No time left: 2 |
+| 2 locked | `0x881750` | 5000 ms in the state (`0xD43A80`): 3. Too few players: 1 |
+| 3 | (none) | at once: 5 |
+| 4 arbitrating | `0x881BD0` | no station still arbitrating: 3 (ranked, assumed; not seen) |
+| 5 setup | `0x881840` | all at 6 or more: event time 0, 6. After 15000 ms (`0xD43A88`) or too few players: 1 |
+| 6 loading | `0x881950` | all at 8 or more: 7. After 120000 ms (`0xD43A98`): 7 if any is ready, or 1 if none is at 7 |
+| 7 racing | `0x881A10` | any peer at 10 ("someone has finished"): 8. Nobody at 9 or 8: 10 |
+| 8 finishing | `0x881A80` | nobody at 9: 9 |
+| 9 results | `0x881AB0` | by the game's phase: 6 (rematch, assumed) or 1 |
+
+So the lengths measured on the wire (30 s, 5 s) are the game's constants, and a
+race ends on the peers' own states: the host needs no timer for it.
+
+### The end of a race
+
+A game hosting, to a guest (one race, 2026-12-22; times from its peer state 10):
+
+* 0 s: peer state 10, its game mode data (class 33), room state 8, then 9
+  (+0.04 s), peer state 11.
+* +30 s: its player setup (class 25).
+* +34 s: its slot (class 26), game setup (class 24, the next track), peer state
+  2, room state 1 with a new stamp, then 1 again with the event time 30 s
+  ahead.
+
+The host's own 10 is its game finishing, like any peer's; the room states
+follow from the table above.
+
+### Setup order
+
+A recorded public host sent, about 30 ms apart:
+
+1. its player data and vehicle (class 25) and peer state 3;
+2. the shared objects (classes 30, 31 x8), the room state naming every car,
+   peer state 4;
+3. its cars' updaters (33, 29) and the slots naming them.
+
+A real guest then took about 1.6 s to load, created its own 33 and 29, filled
+its slot and went to 6. A guest that gives up sends its slot with the updater
+handles zero and goes to 2. With our earlier order and a zero stamp the game did
+that within 10 ms; after fixing both at once it no longer did (which one
+mattered is not known).
+
+With only two stations the server could see, the game showed "exchanging player
+data" and stayed at state 4. A third *slot* owned by the host's station was not
+listed in the lobby (assumed: the game lists one player per station).
+
+### The countdown
+
+A lobby of the game's own, hosted with two stand-ins, showed 35 and counted
+down by one a second. Its messages to them: state 1 with no start time at
+creation, nothing more until state 2 with the event time equal to its clock,
+30.4 s after the two arrived; state 3 after 5.0 s, the cars after 5.1, state 6
+after 5.2, the race stamp after 16. On returning from that race to the lobby it
+sent state 1 with the event time 30 s ahead. That a joining guest is sent that
+for the first race of a lobby is not seen.
+
+### A third station arriving (from a recorded host)
+
+* To the newcomer: a ver-01 mapping naming its station and the host's, then a
+  u16 count and, per station already there, `u32 handle, u32 URL count, (u16
+  length, URL NUL)*`.
+* Its ID blocks are one further on than the second station's (verified from the
+  IDGenerator broadcasts).
+* To the second station: the IDGenerator updates, an action
+  `05 <class0 0x00c00002> 01 <station 1> <station 3> ...`, and, in answer to
+  that station's own request, the newcomer's URLs. No new mapping.
+
+### The game's log
+
+The retail build (Steam) still passes its debug messages to a print function at
+`0x7D8120` whose body is `ret`. The linker folded every empty function into that
+address, so its 2185 call sites are not all logging. Hooking it
+(`overlay/gamelog.c`, `game_log=1`) produced a full log once, then crashed, and
+with a safer thunk hung the game at start-up. Cause not found; left off.
 
 ## Other names worth knowing
 
@@ -1782,3 +1987,63 @@ The quick-play block (`progFlags`, `newQuickPlayTracks`,
 of them at once crashed the retail game while loading the profile (`Fault
 offset 0x0012f6b2`, right after the profile read), so it is not written by the
 save editor.
+
+## The physics world (Havok 5.5.0, checked 2026-12-22 on Downtown)
+
+- Seen in one running game: `*(0x00D9A1F8)` is the `hkpWorld` (`0x00D9A200`
+  holds it too).
+- World +0x20: the fixed simulation island. +0x28/+0x2C: array and count of
+  active islands. +0x34/+0x38: of inactive ones. Island +0x48/+0x4C: array and
+  count of bodies (`hkpRigidBody`).
+- Body +8 world, +16 shape, +112 name, +184 island, +224 transform (three
+  rotation columns and the position, four floats each).
+- The static road is the body named `environment_collision`: an
+  `hkpMoppBvTreeShape` (child shape pointer at +52) over an
+  `hkpExtendedMeshShape` (subpart array at +80, count at +84; per 64-byte
+  subpart: triangles +16, vertex base +20, stride +24, vertices +28, index base
+  +48, stride +52, index type +56).
+- A detonator lap, snapshot on the grid and again before the finish: 168 bodies,
+  then 417. Power plays moved bodies that were already there
+  (`PP18_Collision_I_rig` down 20 m, two `footbridge_coll_grp` down 3 to 4 m,
+  `coll_01` pieces) and added debris (bodies named `primitive`). None removed.
+- On disk the same data is in `data/environments/levels/<level>.ark`: LZSS
+  compressed (4 KB ring starting at 0xFEE, flag bits low first, set = literal)
+  Havok packfiles that carry their own type layouts. In the Downtown mesh each
+  subpart is its int32 index triples, then float4 vertices, 16-byte aligned.
+
+The overlay's dev build draws this live. It is for checking the server's logic;
+the server learns from recorded races only.
+
+### What makes a body a hazard (Downtown files and one live race, 2026-12-22)
+
+- Body +12 points at the game's export record; record +4 points back at the
+  body, +0 is its type. Type 4 is a scripted ("animated") body: +8
+  `AvoidedByAI`, set on 37 of 475 such records on Downtown. Type 2 is a trigger
+  volume.
+- Body +216 motion type (6 keyframed, 7 fixed, others dynamic), +412 inverse
+  mass, +44 collision filter (layer in the low 5 bits: 2 props, 10 triggers,
+  11 blast areas, 18 debris, 19 scripted pieces).
+- In the files only: `HavokRespotBoxExportUserData.forceCrash` (4 of 8 boxes),
+  `HavokAreaOfEffectExportUserData` (276 areas with an event name).
+- Not known: how the game decides that hitting a wall wrecks a car.
+- Seen in a race: cars are layer 0, mass 1600; a power play's clutter is layer 2
+  props of 2 to 120, driven straight through; the one thing that hurt (a bus)
+  was a type 4 body on layer 19 with `AvoidedByAI` set.
+- `AvoidedByAI` does not mark every hazard: the 14 m bus-shaped `coll_01`
+  bodies (keyframed, layer 19) have it clear, and AI cars regularly crash into
+  them, so the flag likely means only "the AI steers around this" (assumed to
+  be intentional). Treat every keyframed layer 19
+  body of some size as one.
+- Power play mesh pieces (the 11 m burning vehicle, road blocks) use
+  `hkpStorageExtendedMeshShape`, not `hkpExtendedMeshShape`; same leading
+  layout. Matching only the latter name missed them.
+- Seen in play: scripted obstacles that have moved from where they were first
+  seen are almost always deadly; ones that have not moved are mostly harmless.
+- Roadside furniture (rails, posts) is `furniture_collision`: a fixed
+  `hkpExtendedMeshShape` on layer 2 (the loose props' layer) with no triangle
+  subparts. Its pieces are in the shape subparts at +88 (count +92, 64 bytes
+  each: child list +16, count +20, quaternion +32, translation +48), mostly
+  `hkpConvexTransformShape` (child +24, transform +32) over convex vertices.
+  Downtown: 1223 pieces.
+- `environment_collision` includes backdrop triangles kilometres outside the
+  track; anything indexing the meshes spatially needs a window.

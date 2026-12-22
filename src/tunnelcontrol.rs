@@ -28,8 +28,9 @@ use crate::racetunnel::{MatchInfo, RaceTunnel, RaceTunnels};
 use crate::rmc::{Reader, Writer};
 use uuid::Uuid;
 
-// Version 4 adds the seat-warmer host frames (17-19) and its snapshot config.
-const GREETING: &[u8] = b"SSTC\x04";
+// Version 4 adds the seat-warmer host frames (17-19) and its snapshot config,
+// version 5 the peer entry port (20) and our PIDs on peers (21).
+const GREETING: &[u8] = b"SSTC\x05";
 const MAX_FRAME: usize = 1 << 20;
 /// The lobby holds its lock while it asks, so it never waits long.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -70,6 +71,10 @@ const ENABLE_SEAT_WARMER: u8 = 17;
 const SEAT_WARMER_READY: u8 = 18;
 /// Retire a seat-warmer station (sends DISCONNECT and frees its ports).
 const RETIRE_SEAT_WARMER: u8 = 19;
+/// The URL of a stand-in's port for any peer player.
+const PEER_ENTRY: u8 = 20;
+/// The PID a peer server knows a player or stand-in of ours by.
+const SET_PEER_ID: u8 = 21;
 
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -141,6 +146,8 @@ struct Snapshot {
     /// Peer servers' players whose games reach a stand-in station, by
     /// synthetic PID, with the station URLs their game is at.
     peer_players: BTreeMap<u32, Vec<String>>,
+    /// The PIDs peer servers know stand-ins by, by (stand-in, peer).
+    peer_ids: BTreeMap<(u32, u32), u32>,
     /// Seat-warmer host stations, by account PID.
     seat_warmers: BTreeMap<u32, crate::fakestation::SeatWarmerConfig>,
 }
@@ -168,6 +175,10 @@ impl Snapshot {
             w = urls
                 .iter()
                 .fold(w.u32(pid).u32(urls.len() as u32), |w, url| w.string(url));
+        }
+        w = w.u32(self.peer_ids.len() as u32);
+        for (&(standin, peer), &remote) in &self.peer_ids {
+            w = w.u32(standin).u32(peer).u32(remote);
         }
         w = w.u32(self.seat_warmers.len() as u32);
         for (&pid, config) in &self.seat_warmers {
@@ -204,6 +215,10 @@ impl Snapshot {
             let count = r.u32()?.min(16);
             let urls = (0..count).map(|_| r.string()).collect::<Option<Vec<_>>>()?;
             snapshot.peer_players.insert(pid, urls);
+        }
+        for _ in 0..r.u32()? {
+            let key = (r.u32()?, r.u32()?);
+            snapshot.peer_ids.insert(key, r.u32()?);
         }
         for _ in 0..r.u32()? {
             let pid = r.u32()?;
@@ -346,6 +361,7 @@ impl RaceTunnels for RemoteTunnels {
     fn forget(&mut self, pid: u32) {
         self.snapshot.players.remove(&pid);
         self.snapshot.peer_players.remove(&pid);
+        self.snapshot.peer_ids.retain(|key, _| key.0 != pid);
         self.call(&Writer::default().u8(FORGET).u32(pid).0);
     }
 
@@ -482,17 +498,31 @@ impl RaceTunnels for RemoteTunnels {
         self.call(&request);
     }
 
+    fn set_peer_id(&mut self, standin: u32, peer: usize, remote: u32) {
+        let peer = peer as u32;
+        self.snapshot.peer_ids.insert((standin, peer), remote);
+        let request = Writer::default()
+            .u8(SET_PEER_ID)
+            .u32(standin)
+            .u32(peer)
+            .u32(remote);
+        self.call(&request.0);
+    }
+
+    fn peer_entry(&mut self, target: u32) -> io::Result<String> {
+        let request = Writer::default().u8(PEER_ENTRY).u32(target);
+        let answer = self
+            .call(&request.0)
+            .ok_or_else(|| io::Error::other("the tunnels cannot be reached"))?;
+        url_answer(&answer)
+    }
+
     fn peer_station(&mut self, viewer: u32, target: u32) -> io::Result<String> {
         let request = Writer::default().u8(PEER_STATION).u32(viewer).u32(target);
         let answer = self
             .call(&request.0)
             .ok_or_else(|| io::Error::other("the tunnels cannot be reached"))?;
-        let mut r = Reader(&answer);
-        match r.u8() {
-            Some(1) => r.string().ok_or_else(invalid),
-            Some(0) => Err(io::Error::other(r.string().unwrap_or_default())),
-            _ => Err(invalid()),
-        }
+        url_answer(&answer)
     }
 
     fn ports(&self) -> Option<usize> {
@@ -775,14 +805,38 @@ fn handle(op: u8, r: &mut Reader, tunnel: &mut RaceTunnel) -> Option<Vec<u8>> {
         }
         PEER_STATION => {
             let (viewer, target) = (r.u32()?, r.u32()?);
-            let reply = match tunnel.peer_station(viewer, target) {
-                Ok(url) => Writer::default().u8(1).string(&url).0,
-                Err(error) => Writer::default().u8(0).string(&error.to_string()).0,
-            };
+            let reply = url_reply(tunnel.peer_station(viewer, target));
+            ports_gauge(tunnel);
+            Some(reply)
+        }
+        SET_PEER_ID => {
+            let (standin, peer, remote) = (r.u32()?, r.u32()?, r.u32()?);
+            tunnel.set_peer_id(standin, peer as usize, remote);
+            Some(done)
+        }
+        PEER_ENTRY => {
+            let reply = url_reply(tunnel.peer_entry(r.u32()?));
             ports_gauge(tunnel);
             Some(reply)
         }
         _ => None,
+    }
+}
+
+/// A station URL or why there is none, as `url_answer` reads it.
+fn url_reply(url: io::Result<String>) -> Vec<u8> {
+    match url {
+        Ok(url) => Writer::default().u8(1).string(&url).0,
+        Err(error) => Writer::default().u8(0).string(&error.to_string()).0,
+    }
+}
+
+fn url_answer(answer: &[u8]) -> io::Result<String> {
+    let mut r = Reader(answer);
+    match r.u8() {
+        Some(1) => r.string().ok_or_else(invalid),
+        Some(0) => Err(io::Error::other(r.string().unwrap_or_default())),
+        _ => Err(invalid()),
     }
 }
 
@@ -844,6 +898,9 @@ fn sync(tunnel: &mut RaceTunnel, snapshot: &Snapshot) {
         } else if !standing.contains(&pid) || tunnel.is_seat_warmer(pid) {
             tunnel.enable_fake_station(pid, name);
         }
+    }
+    for (&(standin, peer), &remote) in &snapshot.peer_ids {
+        tunnel.set_peer_id(standin, peer as usize, remote);
     }
     for group in &snapshot.standin_peers {
         tunnel.set_standin_peers(group);
