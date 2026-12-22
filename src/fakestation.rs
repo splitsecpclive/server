@@ -392,6 +392,90 @@ fn parse_packet(data: &[u8]) -> Option<(Parsed, &[u8])> {
     ))
 }
 
+/// A guest given up on: who, its station, and the objects it owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub pid: u32,
+    pub station: u32,
+    pub owned: Vec<u32>,
+}
+
+/// The last thing one game sent another on the connection it opened: what
+/// is needed to close it in its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SentSession {
+    session: u8,
+    signature: [u8; 4],
+    sequence: u16,
+}
+
+/// Follows a datagram between two games.
+pub(crate) fn note_session(mut data: &[u8], sent: &mut Option<SentSession>) {
+    while let Some((packet, rest)) = parse_packet(data) {
+        data = rest;
+        // Acknowledgements carry the other side's numbers.
+        if !matches!(packet.kind, CONNECT | DATA | PING)
+            || packet.flags & FLAG_RELIABLE == 0
+            || packet.flags & FLAG_ACK != 0
+        {
+            continue;
+        }
+        let newer = sent.is_none_or(|last| {
+            last.signature != packet.signature
+                || packet.sequence.wrapping_sub(last.sequence) < 0x8000
+        });
+        if newer {
+            *sent = Some(SentSession {
+                session: packet.session,
+                signature: packet.signature,
+                sequence: packet.sequence,
+            });
+        }
+    }
+}
+
+/// What a leaving game tells each other one before it disconnects, as
+/// recorded: it deletes the objects it owns (its live station, chat
+/// participant, player setup and peer state), then marks its station as
+/// leaving. It never deletes the station.
+pub(crate) fn farewell(station: u32, owned: &[u32]) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let deletes = owned
+        .iter()
+        .map(|handle| {
+            let mut delete = vec![0x04];
+            delete.extend_from_slice(&handle.to_le_bytes());
+            delete
+        })
+        .collect();
+    let mut leaving = vec![0x02];
+    leaving.extend_from_slice(&station.to_le_bytes());
+    leaving.extend_from_slice(&[0x04, 0x04, 0x00]);
+    (deletes, leaving)
+}
+
+/// The farewell and DISCONNECT of a game that cannot send its own.
+pub(crate) fn leave_datagrams(sent: SentSession, station: u32, owned: &[u32]) -> Vec<Vec<u8>> {
+    let flags = FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE;
+    let (deletes, leaving) = farewell(station, owned);
+    let packet = |kind: u8, step: u16, payload: &[u8]| {
+        encode_packet(
+            kind,
+            flags,
+            sent.session,
+            sent.signature,
+            sent.sequence.wrapping_add(step),
+            [0; 4],
+            0,
+            payload,
+        )
+    };
+    vec![
+        packet(DATA, 1, &bundle(&deletes)),
+        packet(DATA, 2, &bundle(&[leaving])),
+        packet(DISCONNECT, 3, &[]),
+    ]
+}
+
 /// One argument per wire field, as captured. Note the convention, verified
 /// against matches 171 and 192 to 198: the header signature field of every
 /// packet a station sends carries the *peer's* signature (the receiver
@@ -474,6 +558,9 @@ struct Peer {
     /// The constant type-0x00 registration has been sent (after the peer's
     /// `0x15` answer to our announce).
     registered: bool,
+    /// The peer answered our announce. That can come before our session to
+    /// it is up, so the registration waits for both. Not saved.
+    announce_answered: bool,
     // NetZ.
     create_counter: u32,
     event_counter: u16,
@@ -683,6 +770,7 @@ impl Peer {
             syn_at: None,
             announced: false,
             registered: false,
+            announce_answered: false,
             create_counter: 1,
             event_counter: 2,
             objects: HashMap::new(),
@@ -934,14 +1022,27 @@ pub struct FakeStation {
     /// Stand-ins sharing a hosted lobby with the real guest, with the URL the
     /// guest reaches each one on.
     host_others: Vec<(u32, String)>,
+    /// The URL one station of a hosted lobby reaches another on, by
+    /// `(viewer, other)`: a second real guest and the first, too.
+    host_links: HashMap<(u32, u32), String>,
     hosted_track: Option<u8>,
     host_races: HashMap<u32, host_race::Race>,
     /// How many AI cars a race we host has (`SPLITSECPC_SEAT_WARMER_AI`).
     host_ai: u32,
     host_stamps: HashMap<u32, u32>,
+    /// The next station number (from 2) a hosted lobby has not yet given out.
+    next_slot: u32,
     /// A hosted race's standings, for the tunnel to record: the real player
     /// whose match it is, and the JSON.
     standings: Option<(u32, String)>,
+    /// The track a hosted lobby has just moved on to and who is in it, for
+    /// the tunnel to pass on.
+    rotation: Option<(Vec<u32>, u8)>,
+    /// Guests a hosted lobby has given up on, for the lobby to remove.
+    gone: Vec<Gone>,
+    /// Station and slot handles of guests given up on, for the host to
+    /// delete once the race is back in the lobby.
+    departed: Vec<u32>,
 }
 
 impl FakeStation {
@@ -985,6 +1086,7 @@ impl FakeStation {
             seat_warmer_left: false,
             host_race_on: crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST"),
             host_others: Vec::new(),
+            host_links: HashMap::new(),
             hosted_track: None,
             host_races: HashMap::new(),
             host_ai: std::env::var("SPLITSECPC_SEAT_WARMER_AI")
@@ -992,7 +1094,11 @@ impl FakeStation {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(0),
             host_stamps: HashMap::new(),
+            next_slot: 0,
             standings: None,
+            rotation: None,
+            gone: Vec::new(),
+            departed: Vec::new(),
         }
     }
 
@@ -1192,6 +1298,57 @@ impl FakeStation {
 
     pub fn seat_warmer_ready(&self) -> bool {
         self.seat_warmer_ready
+    }
+
+    /// A stand-in leaves its hosted lobby: a DISCONNECT on every session, as
+    /// a leaving game sends, and nothing more to say to anyone.
+    pub fn leave_lobby(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        for pid in self.order.clone() {
+            let Some(peer) = self.peers.get_mut(&pid) else {
+                continue;
+            };
+            if peer.my_id == 0 {
+                continue;
+            }
+            let station = self.station_of(pid);
+            let owned: Vec<u32> = [
+                CLASS_LIVE_DO_STATION,
+                CLASS_NET_CHAT_PARTICIPANT,
+                CLASS_PLAYER_SETUP,
+                CLASS_PEER_GAME_STATE,
+                // Its lobby slot too: left behind, it names objects that are
+                // gone. Only in the lobby.
+                CLASS_PLAYER_DO_HANDLES,
+            ]
+            .into_iter()
+            .map(|class| self.handle(station, class))
+            .collect();
+            let (deletes, leaving) = farewell(station, &owned);
+            self.send_bundle(pid, &deletes, now, &mut out);
+            self.send_bundle(pid, &[leaving], now, &mut out);
+            // A game's station is deleted by the host once it has gone. The
+            // slot delete alone left the row "syncing" in the other game
+            // (verified), so the station goes too. Only in the lobby.
+            let mut gone = vec![0x04];
+            gone.extend_from_slice(&station.to_le_bytes());
+            self.send_bundle(pid, &[gone], now, &mut out);
+            let peer = self.peers.get_mut(&pid).expect("peer");
+            let seq = peer.next_reliable();
+            let datagram = encode_packet(
+                DISCONNECT,
+                FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE,
+                peer.my_id,
+                peer.peer_sig,
+                seq,
+                [0; 4],
+                0,
+                &[],
+            );
+            out.push((pid, datagram));
+        }
+        self.clear_peers();
+        out
     }
 
     /// Leaves the public lobby: send a PRUDP DISCONNECT on every station
@@ -1419,10 +1576,30 @@ impl FakeStation {
         }
     }
 
+    /// `viewer` reaches the station `other` on `url`.
+    pub fn host_link(&mut self, viewer: u32, other: u32, url: String) {
+        self.host_links.insert((viewer, other), url);
+    }
+
+    /// The setup of the lobby a seat warmer hosts: mode and track.
+    pub fn take_gone(&mut self) -> Vec<Gone> {
+        std::mem::take(&mut self.gone)
+    }
+
+    pub fn take_rotation(&mut self) -> Option<(Vec<u32>, u8)> {
+        self.rotation.take()
+    }
+
+    pub fn seat_setup(&self) -> Option<(u8, u8)> {
+        self.seat_warmer.map(|config| (config.mode, config.track))
+    }
+
     pub fn forget_peer(&mut self, pid: u32) {
+        self.host_race_leave(pid);
         self.peers.remove(&pid);
+        self.host_links
+            .retain(|&(viewer, other), _| viewer != pid && other != pid);
         self.host_others.retain(|(other, _)| *other != pid);
-        self.host_races.remove(&pid);
         self.host_stamps.remove(&pid);
         self.order.retain(|&p| p != pid);
     }
@@ -1440,6 +1617,7 @@ impl FakeStation {
         self.host_stamps.clear();
         self.hosted_track = None;
         self.host_others.clear();
+        self.host_links.clear();
         self.host_pid = None;
         self.cls0_sub3_template = None;
         self.cls0_sub1_template = None;
@@ -1642,6 +1820,7 @@ impl FakeStation {
                             // host SYN-ACKed, CONNECT-ACKed and pinged the
                             // stand-in, and sent nothing more for 15 s).
                             self.announce_if_needed(pid, now, out);
+                            self.register_if_ready(pid, now, out);
                         }
                     }
                 } else {
@@ -1806,6 +1985,24 @@ impl FakeStation {
         }
     }
 
+    /// Once the peer has answered our announce and our session to it is
+    /// up, send the constant type-0x00 registration (see REGISTER_BODY),
+    /// once. A guest that was in the lobby first answers before it
+    /// acknowledges our CONNECT (seen): waiting only for the answer left it
+    /// showing "syncing" until it gave up 30 s later.
+    fn register_if_ready(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        let Some(peer) = self.peers.get_mut(&pid) else {
+            return;
+        };
+        if !peer.announce_answered || !peer.my_connected || peer.registered {
+            return;
+        }
+        peer.registered = true;
+        log_info!("Stand-in: sending JOIN_REQUEST to PID {pid}");
+        let packet = netz_packet(0x00, &REGISTER_BODY);
+        self.send_reliable(pid, &packet, now, out);
+    }
+
     /// Send our `0x14` station announce if we have not yet. Returns whether
     /// it was sent.
     fn announce_if_needed(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) -> bool {
@@ -1935,6 +2132,39 @@ impl FakeStation {
         m
     }
 
+    /// Tells the owner of station `object` to copy it to the station `to`.
+    fn duplicate_station_message(object: u32, host: u32, to: u32) -> Vec<u8> {
+        let mut m = vec![0x05];
+        m.extend_from_slice(&object.to_le_bytes());
+        m.extend_from_slice(&[1, 0]);
+        m.extend_from_slice(&host.to_le_bytes());
+        m.extend_from_slice(&to.to_le_bytes());
+        m.push(0);
+        m.extend_from_slice(&host.to_le_bytes());
+        m
+    }
+
+    /// A guest asking for the URLs of another station in the room.
+    fn answer_station_urls(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
+        let station = u32_at(message, 17).unwrap_or(0);
+        let url = self
+            .peers
+            .iter()
+            .filter(|(&other, peer)| other != pid && peer.peer_station == station)
+            .find_map(|(&other, _)| self.host_links.get(&(pid, other)));
+        let Some(url) = url else {
+            log_warn!("Stand-in: PID {pid} asked for unknown station {station:#x}");
+            return;
+        };
+        let mut answer = vec![0x0b, message[1], message[2], 1, 0, 6, 0, 3, 0, 0, 0];
+        for url in [format!("{url};sid=1"), url.clone(), url.clone()] {
+            answer.extend_from_slice(&((url.len() + 1) as u16).to_le_bytes());
+            answer.extend_from_slice(url.as_bytes());
+            answer.push(0);
+        }
+        self.send_bundle(pid, &[answer], now, out);
+    }
+
     /// Host-side handling of one NetZ message from a real guest.
     fn on_host_message(&mut self, pid: u32, message: &[u8], now: Instant, out: &mut Vec<Out>) {
         match message.first().copied().unwrap_or(0) {
@@ -1991,6 +2221,12 @@ impl FakeStation {
             }
             0x10 => self.on_host_create(pid, message, now, out),
             0x02 => self.on_host_update(pid, message),
+            0x0A if message.len() == 21
+                && message[3..7] == [0x80, 4, 0, 0]
+                && message[11..17] == [2, 0, 0, 1, 8, 0] =>
+            {
+                self.answer_station_urls(pid, message, now, out);
+            }
             0x0A if message.len() >= 21 => self.on_kind0_event(pid, message),
             _ => {}
         }
@@ -2006,10 +2242,18 @@ impl FakeStation {
         let master_at = if subtype == 2 { 13 } else { 15 };
         let master = u32_at(message, master_at).unwrap_or(0);
         let mut counted_slot = false;
+        let racing = !self.host_races.is_empty();
         {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
             };
+            // Handing the AI cars back after a race: a host acknowledges
+            // each with the class-0 handle's index.
+            if racing && subtype == 1 && class == 0 && peer.guest_state >= 10 {
+                let index = (handle as u16).to_le_bytes();
+                peer.pending_answers
+                    .push(vec![0x08, index[0], index[1], 1, 0, 6, 0]);
+            }
             peer.objects.insert(handle, (class, master));
             if class == CLASS_PLAYER_DO_HANDLES {
                 counted_slot = true;
@@ -2100,6 +2344,22 @@ impl FakeStation {
             .iter()
             .filter(|(other, peer)| **other != pid && peer.established_sent)
             .count() as u32;
+        // A number is not used again while the lobby has anyone in it: a game
+        // may still hold the station that had it. Past the sixth join only
+        // free ones are left (block 8 holds our race objects).
+        let taken: Vec<u32> = self
+            .peers
+            .iter()
+            .filter(|(other, peer)| **other != pid && peer.established_sent)
+            .map(|(_, peer)| peer.peer_station & 0xFF)
+            .collect();
+        let free = |n: &u32| !taken.contains(&(2 + n));
+        let next = if taken.is_empty() { 0 } else { self.next_slot };
+        let slot = (next..6)
+            .find(free)
+            .or_else(|| (0..).find(free))
+            .unwrap_or(0);
+        self.next_slot = slot + 1;
         let (host_station, guest_station) = {
             let Some(peer) = self.peers.get_mut(&pid) else {
                 return;
@@ -2109,11 +2369,11 @@ impl FakeStation {
             }
             peer.established_sent = true;
             peer.my_station = (CLASS_STATION << 22) | 1;
-            peer.peer_station = (CLASS_STATION << 22) | (2 + joined);
+            peer.peer_station = (CLASS_STATION << 22) | (2 + slot);
             (peer.my_station, peer.peer_station)
         };
         // A new session with this guest: any earlier race with them is over.
-        self.host_races.remove(&pid);
+        self.host_race_leave(pid);
         log_info!(
             "Stand-in: seat warmer {} hosting room toward PID {pid} (our {host_station:#x}, guest {guest_station:#x}, mode {} track {})",
             self.pid,
@@ -2125,15 +2385,19 @@ impl FakeStation {
         mapping.extend_from_slice(&host_station.to_le_bytes());
         // Then the stations already there, each with its URL (the form a
         // recorded host sent its third station).
-        let others: Vec<(u32, String)> = self
-            .host_others
+        let mut others: Vec<(u32, String)> = self
+            .peers
             .iter()
-            .filter(|(other, _)| *other != pid)
-            .filter_map(|(other, url)| {
-                let station = self.peers.get(other).filter(|peer| peer.established_sent)?;
+            .filter(|(other, station)| **other != pid && station.established_sent)
+            .filter_map(|(other, station)| {
+                let url = self.host_links.get(&(pid, *other)).or_else(|| {
+                    let standin = self.host_others.iter().find(|(p, _)| p == other);
+                    standin.map(|(_, url)| url)
+                })?;
                 Some((station.peer_station, format!("{url};sid=1")))
             })
             .collect();
+        others.sort_unstable();
         mapping.extend_from_slice(&(others.len() as u16).to_le_bytes());
         for (station, url) in others {
             mapping.extend_from_slice(&station.to_le_bytes());
@@ -2195,7 +2459,7 @@ impl FakeStation {
             let message = self.create_message(
                 pid,
                 handle,
-                &[b0, b1 + joined as u8, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
+                &[b0, b1 + slot as u8, 0, 0, 0xFE, 0xFF, 0x3F, 0x00],
             );
             if position < 15 {
                 messages.push(message);
@@ -2220,8 +2484,16 @@ impl FakeStation {
         // joins, and it was seen not to take up a host's much later one (615
         // ms beside our 837572). So the clock of a lobby we stay host of
         // starts again with the real guest.
-        let real_guest = !self.host_others.iter().any(|(other, _)| *other == pid);
-        if self.host_race_on && real_guest {
+        let is_standin = |p: u32| self.host_others.iter().any(|(other, _)| *other == p);
+        let real_guest = !is_standin(pid);
+        let others_here: Vec<u32> = self
+            .peers
+            .iter()
+            .filter(|(&other, peer)| other != pid && peer.established_sent && !is_standin(other))
+            .map(|(&other, _)| other)
+            .collect();
+        let first_guest = real_guest && others_here.is_empty();
+        if self.host_race_on && first_guest {
             self.clock_base = Some((0, now));
             self.host_stamps.clear();
         }
@@ -2233,7 +2505,7 @@ impl FakeStation {
             .values()
             .next()
             .copied()
-            .filter(|_| joined > 0 && !(self.host_race_on && real_guest))
+            .filter(|_| joined > 0 && !(self.host_race_on && first_guest))
             .unwrap_or_else(|| clock.max(1));
         self.host_stamps.insert(pid, stamp);
         room_stream[..4].copy_from_slice(&stamp.to_le_bytes());
@@ -2244,6 +2516,22 @@ impl FakeStation {
         room_stream[89..93].copy_from_slice(&clock.to_le_bytes());
         singles.push(self.create_message(pid, (CLASS_ROOM_STATE << 22) | 7, &room_stream));
         self.send_bundle(pid, &singles, now, out);
+        // A newcomer beside a real guest (another, or a stand-in coming back):
+        // each is told to copy its station to the other, as a recorded host
+        // did when a third station arrived.
+        if self.host_race_on {
+            for other in others_here {
+                let Some(theirs) = self.peers.get(&other).map(|peer| peer.peer_station) else {
+                    continue;
+                };
+                for (to, station, copy) in
+                    [(other, theirs, guest_station), (pid, guest_station, theirs)]
+                {
+                    let action = Self::duplicate_station_message(station, host_station, copy);
+                    self.send_bundle(to, &[action], now, out);
+                }
+            }
+        }
         // Host player objects are sent only after the guest creates its
         // own (see `after_host_inbound`), as in the real host capture.
     }
@@ -2585,9 +2873,7 @@ impl FakeStation {
                 // While hosting a race, everything the guest says but the
                 // clock packets: the game gives no other sign of why it
                 // backs out.
-                if self.host_races.contains_key(&pid) {
-                    self.host_race_mark(pid, message, now);
-                }
+                self.host_race_mark(message);
                 if self.host_races.contains_key(&pid) && message.len() != 30 {
                     log_debug!("Stand-in: host race in {} (PID {pid})", crate::hex(message));
                 }
@@ -2602,7 +2888,7 @@ impl FakeStation {
                 self.send_bundle(pid, &pending, now, out);
             }
             self.after_host_inbound(pid, now, out);
-            self.host_race_step(pid, now, out);
+            self.host_race_step(now, out);
             return;
         }
         for message in &messages {
@@ -2811,20 +3097,8 @@ impl FakeStation {
                 }
             }
             0x15 => {
-                // The peer answered our announce: send the constant
-                // type-0x00 registration (see REGISTER_BODY). The peer
-                // reciprocates with its own session after it.
-                let send = {
-                    let peer = self.peers.get_mut(&pid).expect("peer");
-                    let send = peer.my_connected && !peer.registered;
-                    peer.registered = send || peer.registered;
-                    send
-                };
-                if send {
-                    log_info!("Stand-in: sending JOIN_REQUEST to PID {pid}");
-                    let packet = netz_packet(0x00, &REGISTER_BODY);
-                    self.send_reliable(pid, &packet, now, out);
-                }
+                self.peers.get_mut(&pid).expect("peer").announce_answered = true;
+                self.register_if_ready(pid, now, out);
             }
             0x10 => self.on_create(pid, message, now, out),
             0x02 if message.len() >= 6 => self.on_update(pid, message, now, out),
@@ -3458,24 +3732,30 @@ impl FakeStation {
         }
         self.peers.get_mut(&pid).expect("peer").established_cls5 = handles;
         self.send_bundle(pid, &messages, now, out);
-        let singles = vec![
-            self.create_message(
-                pid,
-                self.handle_idx(my_station, CLASS_PROMOTION_REFEREE, 1),
-                &[],
-            ),
-            self.create_message(
+        let mut singles = vec![self.create_message(
+            pid,
+            self.handle_idx(my_station, CLASS_PROMOTION_REFEREE, 1),
+            &[],
+        )];
+        // A session has one clock, the host's. A game follows whichever
+        // clock object it got last (read from its code), and offered a
+        // second one it asked that some 50 times a second without ever
+        // settling: its lobby countdown stood still (seen).
+        if self.seat_warmer.is_some() {
+            singles.push(self.create_message(
                 pid,
                 self.handle_idx(my_station, CLASS_SESSION_CLOCK, 3),
                 &[],
-            ),
+            ));
+        }
+        singles.extend([
             self.create_message(
                 pid,
                 self.handle_idx(my_station, CLASS_LIVE_DO_ROOM, 6),
                 &[0, 8],
             ),
             self.create_message(pid, self.handle_idx(my_station, CLASS_DO_MESSAGES, 4), &[]),
-        ];
+        ]);
         self.send_bundle(pid, &singles, now, out);
     }
 
@@ -4934,6 +5214,10 @@ impl FakeStation {
     fn sync_response_packet(&mut self, pid: u32, echoed: u64, now: Instant) -> Vec<u8> {
         let target = self.clock_target(self.station_of(pid));
         let clock = self.clock_for(pid, now);
+        log_debug!(
+            "Stand-in {}: clock answer to PID {pid}: theirs {echoed}, ours {clock}",
+            self.pid
+        );
         let peer = self.peers.get_mut(&pid).expect("peer");
         let counter = peer.next_counter();
         let mut body = Vec::new();
@@ -5489,8 +5773,11 @@ impl FakeStation {
                     // with three in it and no start time it shows 1004,
                     // which its two digits draw as 10. The grace period is
                     // only the fallback.
+                    // With a race already on, nobody has to be a third: a
+                    // newcomer whose stand-in made way for it was otherwise
+                    // never told the room's state and showed "10" (seen).
                     let waited = !is_standin(pid)
-                        && three
+                        && (three || !self.host_races.is_empty())
                         && self.peers[&pid].host_synced_at.is_some_and(|synced| {
                             self.peers[&pid].lobby_shown
                                 || now.duration_since(synced) >= config.grace
@@ -5498,7 +5785,7 @@ impl FakeStation {
                     if waited && !self.seat_warmer_left {
                         self.host_race_start(pid, now, &mut out);
                     }
-                    self.host_race_step(pid, now, &mut out);
+                    self.host_race_step(now, &mut out);
                 } else if ready && !self.seat_warmer_ready && !self.seat_warmer_left {
                     self.seat_warmer_ready = true;
                     log_info!(
@@ -6151,6 +6438,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_newcomer_does_not_take_a_departed_stations_number() {
+        let config = SeatWarmerConfig {
+            mode: 0,
+            track: 4,
+            difficulty: 1,
+            grace: Duration::from_secs(4),
+        };
+        let mut fake = FakeStation::new_seat_warmer(1024, "ARMSTRONG", config);
+        let mut out = Vec::new();
+        let now = Instant::now();
+        for pid in [1025, 1000] {
+            fake.want_guest(pid, None, String::new());
+            fake.send_host_lobby(pid, now, &mut out);
+        }
+        fake.forget_peer(1025);
+        fake.want_guest(1026, None, String::new());
+        fake.send_host_lobby(1026, now, &mut out);
+        assert_eq!(fake.peers[&1026].peer_station & 0xFF, 4);
+        assert_eq!(fake.peers[&1000].peer_station & 0xFF, 3);
+    }
+
+    #[test]
+    fn a_crashed_game_is_disconnected_after_its_last_reliable_packet() {
+        let reliable = FLAG_RELIABLE | FLAG_NEED_ACK | FLAG_HAS_SIZE;
+        let sig = [1, 2, 3, 4];
+        let mut sent = None;
+        let data = encode_packet(DATA, reliable, 7, sig, 41, [0; 4], 0, b"x");
+        note_session(&data, &mut sent);
+        // An acknowledgement carries the other side's numbers.
+        let ack = encode_packet(DATA, FLAG_ACK | FLAG_HAS_SIZE, 7, sig, 900, [0; 4], 0, &[]);
+        note_session(&ack, &mut sent);
+        let datagrams = leave_datagrams(sent.expect("a session"), 0x00C0_0002, &[0x0700_0101]);
+        let got: Vec<(u8, u8, [u8; 4], u16)> = datagrams
+            .iter()
+            .map(|datagram| {
+                let (packet, _) = parse_packet(datagram).expect("packet");
+                (
+                    packet.kind,
+                    packet.session,
+                    packet.signature,
+                    packet.sequence,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (DATA, 7, sig, 42),
+                (DATA, 7, sig, 43),
+                (DISCONNECT, 7, sig, 44)
+            ]
+        );
+        // As a recorded game marked its station on leaving.
+        assert_eq!(farewell(0x00C0_0002, &[]).1, [2, 2, 0, 0xC0, 0, 4, 4, 0]);
+    }
+
+    #[test]
     fn cls5_answers_match_captures() {
         // Index 0x05 (b0=0x22): host answer bundle, capture 235403.
         let [upd, resp] = cls5_answer_messages(5, 0x0140_0005, 0x22, 0x00);
@@ -6798,6 +7142,59 @@ mod tests {
             }),
             "the missing first fragment restores the bundle and its reply"
         );
+    }
+
+    #[test]
+    fn an_announce_answered_before_our_connect_is_still_registered() {
+        let mut fake = FakeStation::new(1007, "Stand-in");
+        let addr: SocketAddr = "127.0.0.1:9103".parse().unwrap();
+        fake.want_peer(1000, Some(addr), String::new());
+        let now = Instant::now();
+        {
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            peer.my_sig = [1, 2, 3, 4];
+            peer.peer_sig = [5, 6, 7, 8];
+        }
+        let mut out = Vec::new();
+        fake.on_message(1000, &[0x15, 1, 0, 0, 0, 0, 0], now, &mut out);
+        assert!(out.is_empty(), "our session is not up yet");
+        fake.peers.get_mut(&1000).expect("peer").my_connected = true;
+        fake.register_if_ready(1000, now, &mut out);
+        assert_eq!(out.len(), 1);
+        fake.register_if_ready(1000, now, &mut out);
+        assert_eq!(out.len(), 1, "once only");
+    }
+
+    #[test]
+    fn only_the_host_offers_a_session_clock() {
+        let clock_offered = |mut fake: FakeStation| {
+            fake.want_peer(1000, None, String::new());
+            let peer = fake.peers.get_mut(&1000).expect("peer");
+            peer.my_id = 7;
+            let mut out = Vec::new();
+            fake.send_established(1000, Instant::now(), &mut out);
+            let station = fake.peers[&1000].my_station;
+            let clock = fake
+                .handle_idx(station, CLASS_SESSION_CLOCK, 3)
+                .to_le_bytes();
+            out.iter()
+                .filter_map(|(_, datagram)| parse_packet(datagram))
+                .flat_map(|(packet, _)| packet.payload)
+                .collect::<Vec<u8>>()
+                .windows(4)
+                .any(|window| window == clock)
+        };
+        let config = SeatWarmerConfig {
+            mode: 0,
+            track: 4,
+            difficulty: 1,
+            grace: Duration::from_secs(4),
+        };
+        assert!(clock_offered(FakeStation::new_seat_warmer(
+            1024, "Stand-in", config
+        )));
+        assert!(!clock_offered(FakeStation::new(1025, "Stand-in 2")));
     }
 
     #[test]

@@ -640,8 +640,13 @@ standings vanished.
 | lap length, metres (5037.8 on Downtown) | `T+0x2C` |
 | laps completed | `A+0x3C` |
 | 2 in both races seen, maybe the number of laps (not confirmed) | `A+0x8C` |
-| race time, seconds (also `A+0xC0` in hundredths) | `A+0xBC` |
+| race time, seconds (also `A+0xC0` in hundredths); **not reliable**, see below | `A+0xBC` |
 | power amount (0..100; the overlay logs its level, in thirds, on change) | `B+8`, `B = [[L+0xD0]+0x2C]` (cPowerBar output, vtable `0xBA8680`; component vtable `0xBA8644` at `L+0xD0`, its update `0x43D0F0`) |
+
+`A+0xBC` stayed 0.000 on every car for whole races in some online races
+(seen 2026-12-22), while the same game sent the server lap times in its game
+mode data (103.43, 205.30, 307.37 s). So the game keeps time; where to read it
+instead is not known. The overlay hides its HUD in such a race.
 
 The distance rose with each car's driving (about 30–40 m/s). Ordering the
 cars by laps × lap length + distance matched the game's own ranking (the

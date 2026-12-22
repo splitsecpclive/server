@@ -99,6 +99,10 @@ struct Table {
     /// The track of the server-hosted lobby a player is in: no game hosts
     /// it to say so.
     hosted_tracks: HashMap<u32, u8>,
+    /// Guests a hosted lobby has given up on, until the lobby asks.
+    gone_guests: Vec<u32>,
+    /// What each game last sent another, by `(from, to)`.
+    sessions: HashMap<(u32, u32), Option<crate::fakestation::SentSession>>,
     /// The stand-in stations, when `SPLITSECPC_STANDIN_PEER` is on, by
     /// their account PID: ports to or from one are answered by it instead
     /// of forwarded.
@@ -1466,6 +1470,7 @@ impl RaceTunnel {
                 let url = format!("prudp:/address={};port={port}", self.ip);
                 let mut table = self.table.lock().expect("tunnel lock");
                 if let Some(fake) = table.fakes.get_mut(&seat) {
+                    fake.host_link(guest, standin, url.clone());
                     fake.host_other(standin, url);
                 }
             }
@@ -1475,6 +1480,57 @@ impl RaceTunnel {
                 );
             }
         }
+    }
+
+    /// Whether the lobby `seat` hosts is between races.
+    pub fn host_in_lobby(&self, seat: u32) -> bool {
+        let table = self.table.lock().expect("tunnel lock");
+        table
+            .fakes
+            .get(&seat)
+            .is_none_or(|fake| fake.host_in_lobby())
+    }
+
+    /// The stand-in leaves a hosted lobby that has real players enough.
+    pub fn host_standin_left(&mut self, seat: u32, standin: u32) {
+        let mut table = self.table.lock().expect("tunnel lock");
+        let outs = table
+            .fakes
+            .get_mut(&standin)
+            .map(|fake| fake.leave_lobby(Instant::now()))
+            .unwrap_or_default();
+        if !outs.is_empty() {
+            send_fake_outs(&mut table, standin, outs);
+        }
+        if let Some(fake) = table.fakes.get_mut(&seat) {
+            fake.forget_peer(standin);
+        }
+        table
+            .entered
+            .retain(|key, _| key.0 != standin && key.1 != standin);
+    }
+
+    /// Opens the ports between two real guests of a hosted lobby, and tells
+    /// the fake host the URL each reaches the other on.
+    pub fn host_guest(&mut self, seat: u32, other: u32, guest: u32) {
+        for (viewer, to) in [(guest, other), (other, guest)] {
+            match self.port(viewer, to) {
+                Ok(port) => {
+                    let url = format!("prudp:/address={};port={port}", self.ip);
+                    let mut table = self.table.lock().expect("tunnel lock");
+                    if let Some(fake) = table.fakes.get_mut(&seat) {
+                        fake.host_link(viewer, to, url);
+                    }
+                }
+                Err(error) => {
+                    log_warn!("Race tunnel: pairing PID {viewer} with PID {to} failed: {error}");
+                }
+            }
+        }
+    }
+
+    pub fn take_gone_guests(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.table.lock().expect("tunnel lock").gone_guests)
     }
 
     /// Drops the sessions a hosted lobby's stations had with a guest.
@@ -1837,8 +1893,20 @@ pub trait RaceTunnels: Send {
     fn set_standin_peers(&mut self, _present: &[u32]) {}
     /// `guest` joined the lobby `seat` hosts, where `standin` already is.
     fn host_standin(&mut self, _seat: u32, _standin: u32, _guest: u32) {}
+    /// Whether the lobby `seat` hosts is between races.
+    fn host_in_lobby(&self, _seat: u32) -> bool {
+        true
+    }
+    /// `standin` leaves the lobby `seat` hosts.
+    fn host_standin_left(&mut self, _seat: u32, _standin: u32) {}
+    /// Two real guests, `guest` the newcomer, are in a lobby `seat` hosts.
+    fn host_guest(&mut self, _seat: u32, _other: u32, _guest: u32) {}
     /// `guest` left a hosted lobby; `stations` are the ones still in it.
     fn host_guest_left(&mut self, _stations: &[u32], _guest: u32) {}
+    /// Guests a hosted lobby's host has given up on since the last call.
+    fn take_gone_guests(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
     /// A peer server's player and where its station URLs say its game is.
     fn add_peer_player(&mut self, _pid: u32, _urls: &[String]) {}
     /// The station URL on which a peer server's game reaches a stand-in.
@@ -1913,8 +1981,20 @@ impl RaceTunnels for RaceTunnel {
     fn host_standin(&mut self, seat: u32, standin: u32, guest: u32) {
         RaceTunnel::host_standin(self, seat, standin, guest);
     }
+    fn host_in_lobby(&self, seat: u32) -> bool {
+        RaceTunnel::host_in_lobby(self, seat)
+    }
+    fn host_standin_left(&mut self, seat: u32, standin: u32) {
+        RaceTunnel::host_standin_left(self, seat, standin);
+    }
+    fn host_guest(&mut self, seat: u32, other: u32, guest: u32) {
+        RaceTunnel::host_guest(self, seat, other, guest);
+    }
     fn host_guest_left(&mut self, stations: &[u32], guest: u32) {
         RaceTunnel::host_guest_left(self, stations, guest);
+    }
+    fn take_gone_guests(&mut self) -> Vec<u32> {
+        RaceTunnel::take_gone_guests(self)
     }
     fn add_peer_player(&mut self, pid: u32, urls: &[String]) {
         RaceTunnel::add_peer_player(self, pid, urls);
@@ -2473,6 +2553,35 @@ fn url_address(url: &str) -> Option<SocketAddr> {
     Some(SocketAddr::from((address, port)))
 }
 
+/// Closes a crashed game's connections to the other games in its name, so
+/// that they take it as having left.
+fn disconnect_games(table: &mut Table, left: &crate::fakestation::Gone) {
+    let gone = left.pid;
+    let theirs: Vec<(u32, crate::fakestation::SentSession)> = table
+        .sessions
+        .iter()
+        .filter(|((from, _), _)| *from == gone)
+        .filter_map(|(&(_, to), sent)| Some((to, (*sent)?)))
+        .collect();
+    table
+        .sessions
+        .retain(|&(from, to), _| from != gone && to != gone);
+    for (to, sent) in theirs {
+        // From the port the other game knows the gone one by.
+        let Some(port) = table.ports.get(&(to, gone)) else {
+            continue;
+        };
+        let Some(destination) = port.seen.or_else(|| table.players.get(&to).copied()) else {
+            continue;
+        };
+        for datagram in crate::fakestation::leave_datagrams(sent, left.station, &left.owned) {
+            let result = port.socket.send_to(&datagram, destination);
+            metrics::sent(metrics::RACE_TUNNEL, &result);
+        }
+        log_info!("Race tunnel: left PID {to} in the name of PID {gone}");
+    }
+}
+
 fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number: u16) {
     let (viewer, target) = key;
     let mut buffer = [0; 65535];
@@ -2507,20 +2616,53 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
                         .tick(Instant::now());
                     send_fake_outs(&mut table, fake_pid, outs);
                 }
-                let standings: Vec<(Uuid, String)> = table
+                let standings: Vec<(Uuid, (u8, u8), String)> = table
                     .fakes
                     .values_mut()
-                    .filter_map(|fake| fake.take_standings())
+                    .filter_map(|fake| {
+                        let (player, json) = fake.take_standings()?;
+                        Some((player, fake.seat_setup()?, json))
+                    })
                     .collect::<Vec<_>>()
                     .into_iter()
-                    .filter_map(|(player, json)| Some((*table.active.get(&player)?, json)))
+                    .filter_map(|(player, setup, json)| {
+                        Some((*table.active.get(&player)?, setup, json))
+                    })
                     .collect();
+                let gone: Vec<crate::fakestation::Gone> = table
+                    .fakes
+                    .values_mut()
+                    .flat_map(|fake| fake.take_gone())
+                    .collect();
+                for gone in &gone {
+                    disconnect_games(&mut table, gone);
+                }
+                table.gone_guests.extend(gone.iter().map(|gone| gone.pid));
+                // Only now: the standings above are the last track's.
+                let rotations: Vec<(Vec<u32>, u8)> = table
+                    .fakes
+                    .values_mut()
+                    .filter_map(|fake| fake.take_rotation())
+                    .collect();
+                for (pids, track) in rotations {
+                    for pid in pids {
+                        if let Some(fake) = table.fakes.get_mut(&pid) {
+                            fake.set_hosted_track(track);
+                        } else {
+                            table.hosted_tracks.insert(pid, track);
+                        }
+                    }
+                }
                 let accounts = table.accounts.clone();
                 drop(table);
-                for (id, json) in standings {
+                for (id, (mode, track), json) in standings {
                     let Some(accounts) = &accounts else {
                         continue;
                     };
+                    // No game hosts the lobby to say what it raced.
+                    if let Err(error) = accounts.match_track(id, mode, track) {
+                        log_warn!("Match history: {error}");
+                    }
                     match accounts.match_standings(id, &json) {
                         Ok(()) => log_info!("Match history: match {id} standings {json}"),
                         Err(error) => log_warn!("Match history: {error}"),
@@ -2782,6 +2924,10 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
             start_shown_lobbies(&mut table);
             continue;
         }
+        crate::fakestation::note_session(
+            &buffer[..length],
+            table.sessions.entry((viewer, target)).or_default(),
+        );
         // Station data naming the local player by their direct address is
         // retargeted to the tunnel port the receiver reaches them on (see
         // `rewrite_local_direct`); tunnel URLs from another viewer are

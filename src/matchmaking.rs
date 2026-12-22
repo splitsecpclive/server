@@ -723,18 +723,32 @@ impl Matchmaking {
     /// (when no real public lobby of that mode exists) and hands a ready one
     /// over to its guest, retiring the fake host and warming the guest's own
     /// lobby with fresh stand-ins once it appears.
-    /// A seat warmer that stays as host has a stand-in in its lobby before
-    /// anyone joins, so that a real guest is the third player and the game
-    /// starts its countdown.
+    /// A seat warmer that stays as host has a stand-in in its lobby while
+    /// there would be fewer than three with it: before anyone joins, so that
+    /// a real guest is the third player and the game starts its countdown,
+    /// and again, between races, when only one real player is left.
     fn seat_standin(&mut self, mode: u8) {
         let Some(seat) = self.seat_warmers.get(&mode).copied() else {
             return;
         };
-        let alone = self
-            .gatherings
-            .get(&seat.gathering)
-            .is_some_and(|lobby| lobby.participants == [seat.pid]);
-        if !alone || !self.standin_peer || self.race_tunnel.is_none() {
+        let Some(lobby) = self.gatherings.get(&seat.gathering) else {
+            return;
+        };
+        let guests: Vec<u32> = lobby
+            .participants
+            .iter()
+            .copied()
+            .filter(|&pid| pid != seat.pid)
+            .collect();
+        // Us and two others are the three; a stand-in is already one of them.
+        if guests.len() >= 2 || guests.iter().any(|&pid| self.is_standin(pid)) {
+            return;
+        }
+        let between_races = self
+            .race_tunnel
+            .as_ref()
+            .is_some_and(|tunnel| tunnel.host_in_lobby(seat.pid));
+        if !self.standin_peer || !between_races {
             return;
         }
         let seat_pids: Vec<u32> = self.seat_warmers.values().map(|seat| seat.pid).collect();
@@ -762,6 +776,10 @@ impl Matchmaking {
         if let Some(tunnel) = &mut self.race_tunnel {
             tunnel.forget_standin(standin.pid);
             tunnel.set_standin_peers(&[standin.pid, seat.pid]);
+            for &guest in &guests {
+                tunnel.host_standin(seat.pid, standin.pid, guest);
+                tunnel.host_guest(seat.pid, guest, standin.pid);
+            }
         }
         log_info!(
             "Lobby {}: added the stand-in {} (PID {}) beside its seat warmer",
@@ -772,6 +790,24 @@ impl Matchmaking {
     }
 
     pub fn tick_seat_warmer(&mut self) {
+        let gone = self
+            .race_tunnel
+            .as_mut()
+            .map(|tunnel| tunnel.take_gone_guests())
+            .unwrap_or_default();
+        for pid in gone {
+            let hosted: Vec<u32> = self
+                .gatherings
+                .iter()
+                .filter(|(_, lobby)| {
+                    self.is_seat_warmer(lobby.owner) && lobby.participants.contains(&pid)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in hosted {
+                self.leave(pid, id);
+            }
+        }
         let now = Instant::now();
         self.seat_warmer_rejoin
             .retain(|_, rejoin| now < rejoin.until);
@@ -2013,6 +2049,7 @@ impl Matchmaking {
             self.leave(pid, id);
         }
         if self.is_seat_warmer(owner)
+            && !crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST")
             && self.gatherings.get(&id).is_some_and(|gathering| {
                 gathering
                     .participants
@@ -2085,6 +2122,14 @@ impl Matchmaking {
         if owner != pid {
             self.notify(owner, pid, NOTIFY_JOIN, [id, pid], message);
         }
+        // Two real players and our own car make the three the game wants, so
+        // the stand-in of a hosted lobby makes way for the second.
+        if self.is_seat_warmer(owner)
+            && !self.is_standin(pid)
+            && crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST")
+        {
+            self.drop_hosted_standins(id);
+        }
         if self.is_seat_warmer(owner) && !self.is_standin(pid) {
             // Tell the fake host how its guest reaches the stand-in there.
             let standins: Vec<u32> = self.gatherings.get(&id).map_or_else(Vec::new, |lobby| {
@@ -2100,11 +2145,51 @@ impl Matchmaking {
                     tunnel.host_standin(owner, standin, pid);
                 }
             }
+            if crate::server::switched_on("SPLITSECPC_SEAT_WARMER_HOST") {
+                let guests: Vec<u32> = self.gatherings.get(&id).map_or_else(Vec::new, |lobby| {
+                    lobby
+                        .participants
+                        .iter()
+                        .copied()
+                        .filter(|&other| other != owner && other != pid && !self.is_standin(other))
+                        .collect()
+                });
+                if let Some(tunnel) = &mut self.race_tunnel {
+                    for other in guests {
+                        tunnel.host_guest(owner, other, pid);
+                    }
+                }
+            }
         }
         self.joining = Some(pid);
         self.refresh_standin(id);
         self.joining = None;
         Ok(())
+    }
+
+    fn drop_hosted_standins(&mut self, id: u32) {
+        let Some(lobby) = self.gatherings.get(&id) else {
+            return;
+        };
+        let owner = lobby.owner;
+        let (standins, real): (Vec<u32>, Vec<u32>) = lobby
+            .participants
+            .iter()
+            .copied()
+            .filter(|&pid| pid != owner)
+            .partition(|&pid| self.is_standin(pid));
+        if real.len() < 2 {
+            return;
+        }
+        for standin in standins {
+            if let Some(lobby) = self.gatherings.get_mut(&id) {
+                lobby.participants.retain(|&pid| pid != standin);
+            }
+            if let Some(tunnel) = &mut self.race_tunnel {
+                tunnel.host_standin_left(owner, standin);
+            }
+            log_info!("Lobby {id}: the stand-in PID {standin} left for a second player");
+        }
     }
 
     /// Ends a participation, telling the owner. False if there was none.

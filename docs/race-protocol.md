@@ -129,8 +129,9 @@ methods (**Read** from the retail executable: `_DOC_SessionClock`'s
 constructor registers AdjustTime, SyncRequest and SyncResponse in that
 order, IDs generated sequentially — 11, 12, 13 in captures). A pulse is
 a SyncRequest carrying one millisecond clock; the peer answers with a
-SyncResponse echoing that clock, then its own, then zero. The session
-clock settles only when every station's pulses are answered. Body
+SyncResponse echoing that clock, then its own, then zero. When a game
+sends them, and what it does with the answer, is under "What the game's own
+code does". Body
 (counts below exclude the type byte and the trailing checksum):
 
 | Bytes | Field |
@@ -475,7 +476,8 @@ not the power meter. Its 16 bytes (offset 6 on):
 
 | Bytes | Field | Status |
 |---|---|---|
-| 0–3 | a clock written at each lap and at the finish; finish gaps between cars match real time in microseconds (1.47 M for 1.5 s, 4.3 M for 4.0 s) | Likely |
+| bits 4–35 | the race time in seconds, a 32-bit float, written at the start, each lap and the finish (equal to the results screen to the hundredth, 2026-12-22) | Confirmed |
+| 8, bit 4 | set in the record a car without a finish gets as the race ends (two DNFs, one race) | Likely |
 | 4–7 | changes when a car crosses the line; the same in all eight cars at the finish (`f4e4d661`, seen 2026-12-08). The low nibble of byte 4 went from 3 to 4 for every car at the end of lap 1, so the fields are packed in bits, not bytes | |
 | 8, bits 5–7 | the car's takedowns: three pairs of takedowns matched three pairs of steps, gaps within 0.5 s; in a second race one car went 3, 5, 6, 7 with its takedown events (2026-12-08), the 7th a takedown event of kind 0 rather than 2 or 4 | Confirmed |
 | 8, bits 0–4 | 3 or 4 | |
@@ -540,6 +542,35 @@ throughout that lobby and 0 in most older captures; what it means is not
 known. A track and difficulty changed together arrived as two messages, the
 track first.
 
+### A third station that leaves
+
+What a recorded leaving guest sends each other game, on its own PRUDP
+sessions (race replay, two games):
+
+1. deletes (`0x04 <handle>`) of the objects it owns: live station (class 19),
+   chat participant (22), player setup (25), peer state (28);
+2. `0x02 <station> 04 04 00`, marking its station as leaving;
+3. DISCONNECT.
+
+It deletes neither its lobby slot (class 26) nor its station (class 3). The
+game hosting the room deals with those, which these two-game recordings do not
+show.
+
+**Verified** with the game (2026-12-22, a server stand-in leaving a lobby that
+a real player had already seen it in):
+
+- DISCONNECT alone left the station behind. A second player given the same
+  station number then got nothing from the first, and both showed `SYNCING`.
+- With a new number for the second player, steps 1-3 left a `SYNCING` row in
+  the first player's lobby, with or without also deleting the slot.
+- Deleting the slot and the station after step 2 removed the row. Whether the
+  slot delete is needed as well was not tried.
+
+A host also has to tell each guest of a later one (action `05`,
+duplicate_station_message): a real guest never opened a session to the
+stand-in when the host had not sent it (one run). Deleting a departed guest's station, slot, peer state and setup in
+the middle of a race crashed the other game (one run).
+
 ### A host who leaves
 
 **Seen** on 2026-12-08: when the host left a private lobby, the other game
@@ -570,6 +601,86 @@ Probably not sent at all (2026-12-07, every datagram in eight in-game captures,
   or how full their meter was. The only frequent message is the car update, so
   a meter that changes all the time is not streamed; a rare message carrying
   it is not ruled out.
+
+## What the game's own code does (clock, join, leave)
+
+**Read** 2026-12-22 from the retail executable: its code dumped from a
+running game (the file on disk is encrypted) and decompiled with Ghidra
+9.2.2. Addresses are offsets from `SplitSecond.exe`'s base. "Read" means
+it is what the code says; where a game was also seen doing it, that is
+noted.
+
+### SessionClock
+
+A station object (class 18) with three methods; handlers at `+0x6f6760`
+(SyncRequest) and `+0x6f6b50` (SyncResponse).
+
+* **One current clock per game.** A global (`+0x99b140`) points at it. The
+  constructor (`+0x6f6880` region, store at `+0x6f69a4`) always writes
+  itself there, so **the newest clock object wins**. The destructor
+  (`+0x6f6e00`) writes null there whichever object is destroyed.
+* **A new clock has no time.** Until its first answer it reads as 1.
+* **Only a copy asks.** When the object is added, a game that does not own
+  it starts a job (`+0x6f6da0`) that sends SyncRequest on the *current*
+  clock. The owner never asks.
+* **How often:** every 20 ms while fewer than 10 answers have been counted,
+  then every 2000 ms (matches the captures: a burst, then one per 2 s).
+* **The request carries the asker's raw local time**, not its session time.
+  So two games' request values differing says nothing about whether either
+  took up the session clock.
+* **The owner answers** only if it owns the object, with the echo, its
+  session time and a 4-byte value.
+* **The asker** estimates the owner's time plus half the round trip, smooths
+  the offset from its local time, and counts the answer. After 10 the clock
+  is marked synced; before that the "is the time ready" test (`+0x6f69e0`)
+  says no.
+
+So a station that is not the session's host must not create a
+SessionClock: the game switches to the new, unset one. **Seen:** a stand-in
+that came back to a lobby offered one; the guest stopped asking the host's
+clock, asked the stand-in's about 47 times a second, and its lobby
+countdown stood still. **Open:** why the stand-in's answers were not
+counted (their target handle and layout look like the host's).
+The server's stand-ins therefore create no SessionClock; only its host
+station does (not yet seen with the game).
+
+### Joining, on the host (`JobProcessJoinRequest`)
+
+`ReceivedRequest` -> `CheckStationState` -> (`AuthenticateRequest` ->)
+`CreateStation` -> `ApproveJoinOperation` -> `InitiateConnection` ->
+`CompleteConnection` -> `WelcomeStation` -> (`WaitValidURLs` ->)
+`SendWelcomeMessage` -> `PublishStation` -> `MigrateStation` ->
+`DuplicateOnSessionMaster` -> `WaitForParticipating` ->
+`AddStationToSession` -> `JoinSuccess`.
+
+* A game that is not in a position to accept (`CheckStationState`) goes to
+  `TransitiveJoinAttempt`, which sends a message and ends the job.
+* `WaitValidURLs` polls every 50 ms until each earlier station's addresses
+  are known.
+* After the welcome the host creates its copy of the new station and
+  migrates that station object.
+
+### Joining, on the joiner (`JobJoinSession`)
+
+`InitiateConnection` -> `SendGetParticipantsRequest` -> `SendJoinRequest`
+-> `WaitForResponse` (answer: welcome, disconnect, denied, test the
+connection, or failed; else a timeout) -> `ProcessWelcome` ->
+`WaitForJoinTermination` -> `JoinSuccess`.
+
+`WaitForJoinTermination` repeats every 50 ms until the session is in the
+joined state **and every participating station is known here**. A station
+the joiner is told about but never gets would hold the join there
+(inferred; not tried).
+
+### Leaving (`JobDisconnectStation`)
+
+`WaitForLastReference` / `QueueEOS` / `WaitForEOS` ->
+`InitiateDisconnection` -> `CompleteDisconnection`, with
+`DeleteMainReference` and `ReleaseSystemReferences` before them. These
+close the connection and drop references to the station. They do not show
+which lobby objects are deleted; for that, see "A third station that
+leaves", which is from a recording. `JobProcessFault` (a crashed station)
+was not located.
 
 ## Joining, starting and finishing (station to station)
 
