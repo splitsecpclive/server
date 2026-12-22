@@ -225,6 +225,8 @@ struct MatchView {
     #[serde(rename = "hasReplay")]
     has_replay: bool,
     players: Vec<MatchPlayerView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standings: Option<serde_json::Value>,
 }
 
 /// Where a match's replay file is, if this server has a replay folder and the file is still in it
@@ -253,6 +255,9 @@ fn match_view(row: MatchRow) -> MatchView {
         track: row.track,
         started_at: row.started_at,
         has_replay: row.replay_file.as_deref().and_then(stored_replay).is_some(),
+        standings: row
+            .standings
+            .and_then(|text| serde_json::from_str(&text).ok()),
         players: row
             .players
             .into_iter()

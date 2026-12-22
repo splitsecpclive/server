@@ -641,6 +641,9 @@ struct Peer {
     guest_urls: Vec<String>,
     /// When the guest completed the lobby join and the stay timer began.
     host_synced_at: Option<Instant>,
+    /// A stand-in has sent the guest the lobby: it is about to show the
+    /// countdown. Not saved.
+    lobby_shown: bool,
     /// Whether the host has sent its own PlayerDOHandles/PlayerSetup/etc.
     host_objects_sent: bool,
     /// Whether the guest's `0x14` was answered with `0x15` (host mode).
@@ -734,6 +737,7 @@ impl Peer {
             last_seen: now,
             guest_urls: Vec::new(),
             host_synced_at: None,
+            lobby_shown: false,
             host_objects_sent: false,
             host_announced_seen: false,
             host_join_seen: false,
@@ -932,7 +936,12 @@ pub struct FakeStation {
     host_others: Vec<(u32, String)>,
     hosted_track: Option<u8>,
     host_races: HashMap<u32, host_race::Race>,
+    /// How many AI cars a race we host has (`SPLITSECPC_SEAT_WARMER_AI`).
+    host_ai: u32,
     host_stamps: HashMap<u32, u32>,
+    /// A hosted race's standings, for the tunnel to record: the real player
+    /// whose match it is, and the JSON.
+    standings: Option<(u32, String)>,
 }
 
 impl FakeStation {
@@ -978,7 +987,12 @@ impl FakeStation {
             host_others: Vec::new(),
             hosted_track: None,
             host_races: HashMap::new(),
+            host_ai: std::env::var("SPLITSECPC_SEAT_WARMER_AI")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0),
             host_stamps: HashMap::new(),
+            standings: None,
         }
     }
 
@@ -1137,6 +1151,33 @@ impl FakeStation {
                 self.send_car_state_event(pid, u32::from(slot), state, now, out);
             }
         }
+    }
+
+    /// A seat warmer that stays as host and runs the race (`host_race.rs`).
+    fn hosts_races(&self) -> bool {
+        self.host_race_on && self.seat_warmer.is_some()
+    }
+
+    /// A hosted race's standings not yet recorded, once.
+    pub fn take_standings(&mut self) -> Option<(u32, String)> {
+        self.standings.take()
+    }
+
+    /// The players this stand-in has sent the lobby to: they are about to
+    /// see it there.
+    pub fn lobbies_shown(&self) -> Vec<u32> {
+        self.peers
+            .iter()
+            .filter(|(_, peer)| peer.established_sent)
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
+    /// A stand-in in our lobby has seen `pid` arrive. True the first time.
+    pub fn lobby_shown(&mut self, pid: u32) -> bool {
+        self.peers
+            .get_mut(&pid)
+            .is_some_and(|peer| !std::mem::replace(&mut peer.lobby_shown, true))
     }
 
     pub fn is_seat_warmer(&self) -> bool {
@@ -2544,6 +2585,9 @@ impl FakeStation {
                 // While hosting a race, everything the guest says but the
                 // clock packets: the game gives no other sign of why it
                 // backs out.
+                if self.host_races.contains_key(&pid) {
+                    self.host_race_mark(pid, message, now);
+                }
                 if self.host_races.contains_key(&pid) && message.len() != 30 {
                     log_debug!("Stand-in: host race in {} (PID {pid})", crate::hex(message));
                 }
@@ -3958,6 +4002,10 @@ impl FakeStation {
     /// publishing the host's own handle copies (matches 220-262)
     /// never did. Sent once per setup attempt.
     fn send_own_setup(&mut self, pid: u32, now: Instant, out: &mut Vec<Out>) {
+        // A host that runs the race has no car of its own.
+        if self.hosts_races() {
+            return;
+        }
         let station = self.station_of(pid);
         // The slot object is our own join-time create (index 1): a
         // real guest publishes its rematch bundle there too (match
@@ -4266,7 +4314,13 @@ impl FakeStation {
                     // kind-0x69 timer event is NOT sent here: it
                     // goes at peer state 9 (below), after the host's
                     // own stage-1, for clock-frame reasons.
-                    if value == 7 && self.room_host_pid != Some(pid) {
+                    // A server-run race (`hosted_track` marks its stand-in)
+                    // has no car for us or for the host to place.
+                    if value == 7
+                        && self.room_host_pid != Some(pid)
+                        && !self.hosts_races()
+                        && self.hosted_track.is_none()
+                    {
                         let send = {
                             let peer = self.peers.get_mut(&pid).expect("peer");
                             let send = !peer.load_events_sent;
@@ -5421,7 +5475,8 @@ impl FakeStation {
                 if self.host_race_on {
                     // Never "ready to leave": the lobby stays ours. The wait
                     // a public lobby usually has starts once the real guest
-                    // is in with a stand-in, three stations in all.
+                    // is in with a stand-in, three stations in all: the
+                    // game counts down only with three.
                     let is_standin =
                         |pid: u32| self.host_others.iter().any(|(other, _)| *other == pid);
                     let three = !self.host_others.is_empty()
@@ -5430,11 +5485,16 @@ impl FakeStation {
                                 .get(other)
                                 .is_some_and(|peer| peer.host_synced_at.is_some())
                         });
+                    // Counting down the moment the guest shows the lobby:
+                    // with three in it and no start time it shows 1004,
+                    // which its two digits draw as 10. The grace period is
+                    // only the fallback.
                     let waited = !is_standin(pid)
                         && three
-                        && self.peers[&pid]
-                            .host_synced_at
-                            .is_some_and(|synced| now.duration_since(synced) >= config.grace);
+                        && self.peers[&pid].host_synced_at.is_some_and(|synced| {
+                            self.peers[&pid].lobby_shown
+                                || now.duration_since(synced) >= config.grace
+                        });
                     if waited && !self.seat_warmer_left {
                         self.host_race_start(pid, now, &mut out);
                     }

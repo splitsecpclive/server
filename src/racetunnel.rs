@@ -1945,6 +1945,32 @@ impl RaceTunnels for RaceTunnel {
     }
 }
 
+/// A hosted lobby counts down the moment its stand-in, which the game
+/// connects to last, sends a player the lobby: with three in it and no start
+/// time the game shows 1004.
+fn start_shown_lobbies(table: &mut Table) {
+    let shown: Vec<u32> = table
+        .fakes
+        .values()
+        .filter(|fake| !fake.is_seat_warmer())
+        .flat_map(|fake| fake.lobbies_shown())
+        .collect();
+    let mut started = Vec::new();
+    for (&seat, fake) in table.fakes.iter_mut().filter(|(_, f)| f.is_seat_warmer()) {
+        for &player in &shown {
+            if fake.lobby_shown(player) {
+                started.push(seat);
+            }
+        }
+    }
+    for seat in started {
+        if let Some(fake) = table.fakes.get_mut(&seat) {
+            let outs = fake.tick(Instant::now());
+            send_fake_outs(table, seat, outs);
+        }
+    }
+}
+
 /// Sends what the stand-in station produced, each datagram through the
 /// port it shares with its destination player.
 fn send_fake_outs(table: &mut Table, fake_pid: u32, outs: Vec<crate::fakestation::Out>) {
@@ -2481,6 +2507,25 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
                         .tick(Instant::now());
                     send_fake_outs(&mut table, fake_pid, outs);
                 }
+                let standings: Vec<(Uuid, String)> = table
+                    .fakes
+                    .values_mut()
+                    .filter_map(|fake| fake.take_standings())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter_map(|(player, json)| Some((*table.active.get(&player)?, json)))
+                    .collect();
+                let accounts = table.accounts.clone();
+                drop(table);
+                for (id, json) in standings {
+                    let Some(accounts) = &accounts else {
+                        continue;
+                    };
+                    match accounts.match_standings(id, &json) {
+                        Ok(()) => log_info!("Match history: match {id} standings {json}"),
+                        Err(error) => log_warn!("Match history: {error}"),
+                    }
+                }
                 continue;
             }
             Err(error) => return log_error!("Race tunnel: receiving failed: {error}"),
@@ -2548,6 +2593,7 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
             }
             let outs = fake.on_datagram(real, from, &data, now);
             send_fake_outs(&mut table, target, outs);
+            start_shown_lobbies(&mut table);
             continue;
         }
         // Datagrams arriving on a port whose viewer is the stand-in come
@@ -2733,6 +2779,7 @@ fn forward(socket: UdpSocket, table: Arc<Mutex<Table>>, key: (u32, u32), number:
                 .expect("fake")
                 .on_datagram(real, from, &data, now);
             send_fake_outs(&mut table, fake_pid, outs);
+            start_shown_lobbies(&mut table);
             continue;
         }
         // Station data naming the local player by their direct address is

@@ -1,9 +1,10 @@
-# The server as race host (design study)
+# The server as race host
 
-Not implemented. What the server would have to do if a seat warmer stayed the
-host instead of leaving after the guest has synced (`race-protocol.md`,
-"Seat-warmer host station"), and handed the AI cars to the real players'
-games.
+An experiment (`SPLITSECPC_SEAT_WARMER_HOST=1`): a seat warmer stays the host
+instead of leaving after the guest has synced (`race-protocol.md`, "Seat-warmer
+host station"), and hands AI cars to the real player's game. What works is
+under "Tried with the game"; the sections before it are the study it was built
+from.
 
 ## Why
 
@@ -101,14 +102,25 @@ data for those cars, so it drives them and reports their laps.
    Built (`src/fakestation/host_race.rs`, `SPLITSECPC_SEAT_WARMER_HOST=1`),
    not yet tried with the game.
 2. Add AI slots and hand all of them to the guest. This answers 1 to 4.
-3. Finish, handback, results, rematch.
+   Built (`SPLITSECPC_SEAT_WARMER_AI=<count>`); tried once with one AI car,
+   see "One AI car" below.
+   The count allows one AI car first, then a full grid (five beside the
+   stand-in). Each car is a game mode updater, a car updater and a slot with
+   no peer state, player setup or name, as a recorded AI slot has; after the
+   guest's peer state 6 it gets a slot update and three registrations per car,
+   and all eight trucks.
+3. Finish, handback, results, rematch. Finish, results and standings work
+   (below). The handback and the next race are not handled.
 
 ## Tried with the game (2026-12-22)
 
-Step 1 works as far as the start: on a local server a stand-in joined the
-hosted lobby as station 2, the retail game (station 3) listed all three,
-counted 35 s down, locked at 5, went through setup and was racing (peer state
-9), as was the stand-in. One race, one machine.
+One retail game on Windows against a local server, with a stand-in as the third
+player and two AI cars. A whole race ran: the countdown showed 35 down to 0,
+three laps, results, and back to the lobby, with the standings stored. The grid
+was the player and the two AI cars; the server's parked car also shows in the
+in-race position list (below). One guest drove up to seven AI cars in an
+earlier run without the stand-in in the lobby, and five with it. Races of two
+real players have not been tried.
 
 What it took, beyond the messages a recorded host sends:
 
@@ -118,6 +130,57 @@ What it took, beyond the messages a recorded host sends:
 * State 1 with the countdown's end 30 s ahead, then state 2 at that time.
 * A stand-in still holding a session with the player from an earlier join has
   to drop it, or it never greets them.
+* The stand-in has to be in the lobby: a public lobby counts down with three.
+  Without it the countdown ran and the race ended about 15 s after the start.
+* The countdown message has to go out the moment the stand-in sends the guest
+  the lobby. With three listed and no start time the game shows `1004`, of
+  which the two-digit box shows `10`; sent on the next idle tick, 0.3 s later,
+  it was visible.
+* AI slots in the host's handle block 0 (`0x06800002` up). Blocks are per class
+  (`race-protocol.md`) and joiners get blocks 1 and 2 for slots; a slot handle
+  equal to the guest's own left that AI car unplaced and listed the guest twice.
+* A car's number is its slot's place in the room state. The server's car is 0,
+  as a host's is, then the players, then the AI cars; with the AI cars first,
+  the game gave the names to the wrong cars.
+* Position 0 (as tried) needs a car object. Left empty, or naming a slot with no car, the
+  guest stayed on "exchanging player data". The server therefore creates a car,
+  keeps it parked under the track and never places it.
+* The guest sends no peer state 11 before the results here, so the room goes to
+  9 once it is past 9, not when it says 11.
 
-Not handled: finishing, results, rematches, AI cars, a second real guest, and a
-restart during the race. The host's own car is parked under the track.
+### Standings
+
+Each car's game mode data changes its clock at the start and at each lap, the
+finish included. The server notes when each change arrives and orders the cars
+by laps, then by the time of the last one (`host_standings`), and stores the
+result in `matches.standings` (`migrations/0010_match_standings.sql`). Times
+are the server's arrival times, not the game's: in one race they were within
+0.3 s of the results screen. A car a lap down has no time. The row's `track`
+stays empty for a hosted race.
+
+### Open
+
+* The server's parked car is listed fourth in the in-race positions ("3rd/4"
+  with two AI cars). It was not on the results screen. Tried and not working:
+  deleting its car and game mode objects 8 s into the race, and also its slot
+  with position 0 then empty in a resent room state (the list did not change,
+  so it is fixed at load, assumed); leaving it out of the list so the guest is
+  car 0 (the race ended about 14 s after the start); position 0 empty or
+  without a car object (the guest waited at "exchanging player data").
+* **Why the server needs a car at all** (verified, Steam build, live process,
+  2026-12-22). In the online modes (6 and 7) the game's end-of-race update
+  (`0x446A30`, branch at `0x446B0E`) ends the race when exactly one human is in
+  it and has not finished. Position 0 was not the cause: every early ending was
+  a race whose only human car was the guest's. The server's car is the second
+  human. AI cars do not count: a probe at `0x446AD2` read `human=0` for an AI
+  slot sent with the human byte set, also with the server's name, peer state
+  and player setup in it (the guest echoes that slot with peer state and setup
+  zeroed). So a player and only AI cars cannot race online unless the game is
+  patched (assumed: no other way to make a car count as human was found).
+* After the race the lobby shows "game in progress" and no second countdown
+  starts; the recorded host's next-track setup is not sent.
+* The guest hands nothing back that the server acts on.
+* A second real guest, and a restart during the race, are not handled.
+* The guest creating a car at peer state 6 is answered as a recorded host
+  answers it; it also sends creates for the handed slot, car, game mode and
+  trucks, which the recorded guest did not. Why is not known.

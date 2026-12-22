@@ -90,6 +90,8 @@ pub struct MatchRow {
     pub players: Vec<MatchPlayerRow>,
     /// The private replay file's name, if one was stored (it may since have been removed).
     pub replay_file: Option<String>,
+    /// The finishing order as JSON, for a race the server ran.
+    pub standings: Option<String>,
 }
 
 /// A match still being recorded, as the live view shows it: its players and
@@ -233,6 +235,11 @@ pub trait Accounts: Send + Sync {
     /// The room-state stamp and difficulty a race's AI drivers were picked
     /// from, recorded at its first car update.
     fn match_ai(&self, _id: Uuid, _seed: u32, _difficulty: Option<u8>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The finishing order of a race the server ran, as a JSON array.
+    fn match_standings(&self, _id: Uuid, _standings: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -1342,6 +1349,18 @@ impl Accounts for Database {
             .map_err(|e| e.to_string())
     }
 
+    fn match_standings(&self, id: Uuid, standings: &str) -> Result<(), String> {
+        let _timer = query_timer();
+        let mut client = self.client.lock().map_err(|e| e.to_string())?;
+        client
+            .execute(
+                "UPDATE matches SET standings = $2::text::jsonb WHERE id = $1",
+                &[&id, &standings],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     fn match_ended(&self, id: Uuid, replay: Option<(&str, i64, [u8; 32])>) -> Result<(), String> {
         let _timer = query_timer();
         let mut client = self.client.lock().map_err(|e| e.to_string())?;
@@ -1377,7 +1396,7 @@ impl Accounts for Database {
                         to_char(m.started_at AT TIME ZONE 'UTC',
                                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                         p.pid, COALESCE(a.username, p.pid::text), p.car,
-                        m.replay_file
+                        m.replay_file, m.standings::text
                  FROM (SELECT * FROM matches WHERE ended_at IS NOT NULL
                        ORDER BY started_at DESC, id DESC LIMIT $1 OFFSET $2) m
                  JOIN match_players p ON p.match_id = m.id
@@ -1401,6 +1420,7 @@ impl Accounts for Database {
                     started_at: row.get(6),
                     players: Vec::new(),
                     replay_file: row.get(10),
+                    standings: row.get(11),
                 });
             }
             out.last_mut()
